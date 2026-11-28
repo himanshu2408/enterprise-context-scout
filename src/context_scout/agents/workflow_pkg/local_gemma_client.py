@@ -26,6 +26,7 @@ from context_scout.agents.llm_backend import (
     RedisGPUQuotaManager,
     detect_adapter_weight_format,
 )
+from context_scout.agents.mlx_process_cache import get_process_mlx_cache
 from context_scout.agents.workflow_pkg.code_pointer_fallback import CodePointerFallbackMixin
 from context_scout.agents.workflow_pkg.doc_brief_synthesizer import DocBriefSynthesizerMixin
 from context_scout.agents.workflow_pkg.models_and_parsing import (
@@ -33,13 +34,10 @@ from context_scout.agents.workflow_pkg.models_and_parsing import (
     _CLIENT_GPU_DEGRADED,
     _CLIENT_LAST_CHUNKS_FED,
     _PROCESS_MLX_CACHE,
-    _PROCESS_MLX_CACHE_LOCK,
     DEFAULT_LOCAL_GEMMA_MODEL,
-    MAX_LOADED_MLX_MODELS,
     MAX_SAFE_KV_SIZE,
     ModelUnavailableError,
     _decode_gemma4_json,
-    _release_metal_cache,
     _resolve_code_pointer_against_candidates,
     _resolve_default_domain,
     _strip_gemma4_thought_blocks,
@@ -115,7 +113,7 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         self.llm_backend: LLMBackendSPI | None = llm_backend
         self._manifest_cache: dict[str, DomainPackManifest] | None = None
         # Process-shared single-slot LRU cache prevents loading multiple ~15 GB models.
-        self._mlx_cache: OrderedDict[str, tuple[Any, Any]] = _PROCESS_MLX_CACHE
+        self._mlx_cache: OrderedDict[tuple[str, str], tuple[Any, Any]] = _PROCESS_MLX_CACHE
 
     @property
     def max_model_len(self) -> int:
@@ -200,7 +198,14 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             )
         return (decision.base_model_id, None, False, decision)
 
-    def decompose_query_json(self, prompt: str, fallback_plan: QueryPlan) -> QueryPlan:
+    def decompose_query_json(
+        self,
+        prompt: str,
+        fallback_plan: QueryPlan,
+        *,
+        domain_id: str | None = None,
+        principal: PrincipalContext | None = None,
+    ) -> QueryPlan:
         """Use Gemma-4 structured planning when live MLX is enabled; return fallback otherwise."""
         if self.offline_mode or not (self.use_live_mlx or self.is_online()):
             return fallback_plan
@@ -218,9 +223,19 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         )
         try:
             raw = (
-                self._call_in_process_mlx(planner_prompt, domain_id=None, max_tokens=320)
+                self._call_in_process_mlx(
+                    planner_prompt,
+                    domain_id=domain_id,
+                    max_tokens=320,
+                    principal=principal,
+                )
                 if self.use_live_mlx
-                else self._call_mlx_raw(planner_prompt, domain_id=None, max_tokens=320)
+                else self._call_mlx_raw(
+                    planner_prompt,
+                    domain_id=domain_id,
+                    max_tokens=320,
+                    principal=principal,
+                )
             )
             data = _decode_gemma4_json(raw)
             if not isinstance(data, dict):
@@ -294,43 +309,13 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         loader_fn: Callable[..., Any] | None = None,
     ) -> tuple[Any, Any]:
         """Loads at most MAX_LOADED_MLX_MODELS (~15 GB) across the entire process."""
-        if loader_fn is None:
-            import mlx_lm
-
-            load_fn: Callable[..., Any] = mlx_lm.load
-        else:
-            load_fn = loader_fn
-
-        with _PROCESS_MLX_CACHE_LOCK:
-            if cache_key in _PROCESS_MLX_CACHE:
-                _PROCESS_MLX_CACHE.move_to_end(cache_key)
-                return _PROCESS_MLX_CACHE[cache_key]
-
-            if len(_PROCESS_MLX_CACHE) >= MAX_LOADED_MLX_MODELS:
-                _PROCESS_MLX_CACHE.clear()
-                _release_metal_cache()
-
-            effective_adapter: str | None = None
-            if adapter_path and Path(adapter_path).exists():
-                weight_fmt = detect_adapter_weight_format(adapter_path)
-                if weight_fmt == "mlx_lm":
-                    effective_adapter = adapter_path
-                else:
-                    logger.warning(
-                        "Adapter at %s has format '%s' (incompatible with mlx-lm); "
-                        "serving clean base weights for %s",
-                        adapter_path,
-                        weight_fmt,
-                        mlx_model_id,
-                    )
-
-            if effective_adapter:
-                loaded: Any = load_fn(mlx_model_id, adapter_path=effective_adapter)
-            else:
-                loaded = load_fn(mlx_model_id)
-            model, tokenizer = loaded[0], loaded[1]
-            _PROCESS_MLX_CACHE[cache_key] = (model, tokenizer)
-            return model, tokenizer
+        return get_process_mlx_cache().get_or_load(
+            model_id=mlx_model_id,
+            adapter_path=adapter_path,
+            loader_fn=loader_fn,
+            weight_format_fn=detect_adapter_weight_format,
+            legacy_key=cache_key,
+        )
 
     def get_active_adapter(self, domain_id: str) -> AdapterSlot | None:
         """Retrieves active adapter slot from pool for zero-cost in-memory swapping."""
@@ -585,7 +570,7 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
 
         from context_scout.tuning.train_mlx_lora import GPUMutualExclusionLock
 
-        _base_model, adapter_path, _uses_lora, _route = self._resolve_domain_adapter(
+        _base_model, adapter_path, uses_lora, _route = self._resolve_domain_adapter(
             domain_id, principal=principal, runtime_backend="mlx_lm"
         )
         cache_key = f"{domain_id or 'base'}:{adapter_path or 'base_only'}"
@@ -600,12 +585,16 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             )
 
             user_text = prompt
-            code_prefix = (
-                "You are a local code scout. Return only a JSON array of "
-                "CodeSlicePointer objects.\nUser task: "
-            )
-            if user_text.startswith(code_prefix):
-                user_text = user_text[len(code_prefix) :]
+            if uses_lora and adapter_path:
+                for bench_prefix in (
+                    "You are a local code scout. Return only a JSON array of "
+                    "CodeSlicePointer objects.\nUser task: ",
+                    "You are a domain research specialist. Return only a verified "
+                    "research brief JSON.\nTask: ",
+                ):
+                    if user_text.startswith(bench_prefix):
+                        user_text = user_text[len(bench_prefix) :]
+                        break
 
             try:
                 formatted = tokenizer.apply_chat_template(

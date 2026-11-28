@@ -313,12 +313,21 @@ def _stratified_doc_search(
     per_facet_limit: int = 6,
     max_total: int = 12,
 ) -> list[DocChunkRecord]:
-    """Runs per-facet RRF retrieval and round-robin merges so no single facet starves others."""
-    queries: list[str] = (
-        [f.facet_query for f in plan.facets] if plan.facets else [plan.original_query]
-    )
-    if plan.original_query not in queries:
-        queries.append(plan.original_query)
+    """Runs holistic + per-facet RRF retrieval and round-robin merges without facet starvation."""
+    queries: list[str] = [plan.original_query]
+    core_subj = plan.core_subject.strip()
+    for f in plan.facets:
+        q_cand = (
+            f"{core_subj} {f.facet_query}".strip()
+            if (
+                len(f.key_terms) <= 2
+                and core_subj
+                and f.facet_query.lower() not in core_subj.lower()
+            )
+            else f.facet_query
+        )
+        if q_cand not in queries:
+            queries.append(q_cand)
 
     per_query_results: list[list[DocChunkRecord]] = []
     for q_text in queries:

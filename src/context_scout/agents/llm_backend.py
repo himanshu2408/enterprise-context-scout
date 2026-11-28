@@ -19,6 +19,18 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkab
 
 import yaml
 
+from context_scout.agents.mlx_process_cache import (
+    MAX_LOADED_MLX_MODELS as MAX_LOADED_MLX_MODELS,
+)
+from context_scout.agents.mlx_process_cache import (
+    ProcessMLXModelCache as ProcessMLXModelCache,
+)
+from context_scout.agents.mlx_process_cache import (
+    get_mlx_memory_snapshot as get_mlx_memory_snapshot,
+)
+from context_scout.agents.mlx_process_cache import (
+    get_process_mlx_cache as get_process_mlx_cache,
+)
 from context_scout.schemas.contracts import DomainPackManifest, PrincipalContext
 from context_scout.security.permission_mirror import _StdlibRESP2Client
 
@@ -944,6 +956,7 @@ class LLMBackendSPI(Protocol):
 __all__ = [
     "CROSS_REPO_TOKEN_CAP",
     "FEATURE_TOKEN_CAP",
+    "MAX_LOADED_MLX_MODELS",
     "MAX_MODEL_LEN_CLAMP_RATIO",
     "SINGLE_SYMBOL_TOKEN_CAP",
     "AdapterRouteDecision",
@@ -954,8 +967,11 @@ __all__ = [
     "GPUPriorityClass",
     "GPUQuotaLease",
     "LLMBackendSPI",
+    "ProcessMLXModelCache",
     "QuotaScope",
     "RedisGPUQuotaManager",
     "compute_adaptive_complexity_budget",
     "detect_adapter_weight_format",
+    "get_mlx_memory_snapshot",
+    "get_process_mlx_cache",
 ]

@@ -356,6 +356,23 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: Total passed tests across all batches was 0.", file=sys.stderr)
         return 1
 
+    if args.mode == "full":
+        summary_path = Path("/tmp/ecs_pytest_batches_summary.json")
+        summary_path.write_text(
+            json.dumps(
+                {
+                    "mode": args.mode,
+                    "workers": workers,
+                    "files": len(selected_files),
+                    "total_passed": total_passed,
+                    "total_elapsed_s": round(total_wall, 2),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
     print("\n=== Timing Leaderboard (Slowest 10 Batches) ===")
     for batch_id, chunk, elapsed, passed_count in sorted(completed_results, key=lambda x: -x[2])[
         :10

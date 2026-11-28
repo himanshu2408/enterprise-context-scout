@@ -753,7 +753,12 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             visible_files=visible_files,
         )
         effective_query = preflight_session.effective_query
-        query_plan = plan_query_with_llm(effective_query, self.local_client)
+        query_plan = plan_query_with_llm(
+            effective_query,
+            self.local_client,
+            domain_id=domain_id,
+            principal=principal,
+        )
         if domain_plugin is not None and hasattr(domain_plugin, "expand_query_plan"):
             query_plan = domain_plugin.expand_query_plan(query_plan)
 

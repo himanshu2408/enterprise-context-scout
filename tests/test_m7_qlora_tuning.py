@@ -777,3 +777,153 @@ class TestDomainAdaptersIntegration:
         assert report_dict["benchmark_mode"] == "simulated_mock_client"
         assert report_dict["is_empirical"] is False
         assert "Milestone 7 Simulated QLoRA Benchmark Report" in md_report
+
+    def test_ecs_203_gemma4_thought_stripping_and_empirical_metrics(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ECS-203: M7 benchmark strips Gemma-4 thought blocks and records empirical telemetry."""
+        from context_scout.tuning.benchmark import QLoRABenchmarkRunner
+
+        monkeypatch.setattr(
+            "context_scout.tuning.benchmark.get_mlx_memory_snapshot",
+            lambda: {
+                "mlx_peak_memory_mib": 15360.0,
+                "mlx_active_memory_mib": 14680.0,
+                "mlx_cache_memory_mib": 680.0,
+                "rss_mib": 15800.0,
+            },
+        )
+        code_payload = json.dumps(
+            [
+                {
+                    "repo_name": "enterprise-context-scout",
+                    "file_path": "src/context_scout/security/rbac.py",
+                    "qualified_symbol": "context_scout.security.rbac.PrincipalContext",
+                    "start_line": 1,
+                    "end_line": 40,
+                    "selection_reason": "ECS-203 empirical schema check",
+                    "modification_intent": "reference_only",
+                }
+            ]
+        )
+        research_payload = json.dumps(
+            {
+                "brief_title": "Empirical M7 Check",
+                "executive_summary": "Verified brief after thought-channel stripping.",
+                "core_findings_and_rules": ["Strict JSON extraction"],
+                "domain_constraints_and_caveats": [],
+                "known_risks_and_failure_modes": [],
+                "verified_citations": [],
+            }
+        )
+
+        class _LiveStyleClient(LocalGemmaClient):
+            def __init__(self) -> None:
+                super().__init__(offline_mode=False, use_live_mlx=True)
+                self.call_domains: list[str | None] = []
+
+            def complete(
+                self,
+                prompt: str,
+                domain_id: str | None = None,
+                system_instruction: str | None = None,
+                max_tokens: int = 1024,
+                *,
+                principal: object = None,
+                priority: object = None,
+            ) -> str:
+                del system_instruction, max_tokens, principal, priority
+                self.call_domains.append(domain_id)
+                if domain_id is None:
+                    return "<|channel>thought\nplanning...\n<channel|>not json"
+                if "CodeSlicePointer" in prompt:
+                    return f"<|channel>thought\nreasoning\n<channel|>```json\n{code_payload}\n```"
+                return f"<thought>internal</thought>\n```json\n{research_payload}\n```"
+
+        client = _LiveStyleClient()
+        runner = QLoRABenchmarkRunner(reports_dir=tmp_path, client=client)
+        report_dict, md_report = runner.run_benchmark()
+        assert report_dict["benchmark_mode"] == "empirical_mlx_metal_gpu"
+        assert report_dict["is_empirical"] is True
+        schema_m = report_dict["metrics"]["pydantic_schema_adherence_pass_rate"]
+        assert schema_m["before_zero_shot"] == 0.0
+        assert (
+            report_dict["metrics"]["ast_skeleton_localization_recall_at_5"]["before_base_model"]
+            == 0.0
+        )
+        perf = report_dict["metrics"]["latency_and_efficiency"]
+        assert perf["unified_memory_active_gb"] == 15.0
+        assert perf["mlx_memory_snapshot"]["mlx_peak_memory_mib"] == 15360.0
+        assert "before_p95_ms" in perf and "after_p95_ms" in perf
+        assert "Milestone 7 Empirical QLoRA Benchmark Report" in md_report
+        # Slot-batched ordering: all domain_id=None runs precede adapter-specific runs.
+        first_non_none = next(i for i, d in enumerate(client.call_domains) if d is not None)
+        assert all(d is not None for d in client.call_domains[first_non_none:])
+
+    def test_ecs_213_benchmark_routes_authorized_principal_without_mutating_domain_yaml(
+        self, tmp_path: Path
+    ) -> None:
+        """ECS-213: M7 benchmark supplies authorized principal & strips wrapper only on LoRA."""
+        from context_scout.agents.domain_registry import DomainRegistry
+        from context_scout.tuning.benchmark import QLoRABenchmarkRunner
+
+        seen_principals: list[tuple[str | None, object]] = []
+
+        class _PrincipalSpyClient(LocalGemmaClient):
+            def __init__(self) -> None:
+                super().__init__(offline_mode=True, use_live_mlx=False)
+
+            def complete(
+                self,
+                prompt: str,
+                domain_id: str | None = None,
+                system_instruction: str | None = None,
+                max_tokens: int = 1024,
+                *,
+                principal: object = None,
+                priority: object = None,
+            ) -> str:
+                del prompt, system_instruction, max_tokens, priority
+                seen_principals.append((domain_id, principal))
+                return "[]" if domain_id is None else '{"brief_title":"t","executive_summary":"s"}'
+
+        docs_manifest_before = Path("domains/enterprise_docs_scout/domain.yaml").read_text(
+            encoding="utf-8"
+        )
+        client = _PrincipalSpyClient()
+        runner = QLoRABenchmarkRunner(reports_dir=tmp_path, client=client)
+        report_dict, _ = runner.run_benchmark()
+        docs_manifest_after = Path("domains/enterprise_docs_scout/domain.yaml").read_text(
+            encoding="utf-8"
+        )
+        assert docs_manifest_after == docs_manifest_before
+        assert report_dict["metrics"]["latency_and_efficiency"]["rslora_latency_p50_ms"] >= 0.0
+
+        domain_principals = [p for d, p in seen_principals if d is not None]
+        assert domain_principals and all(p is not None for p in domain_principals)
+        disk_manifests = DomainRegistry(domains_dir=Path("domains")).load_all()
+        assert disk_manifests["enterprise_docs_scout"].lora_enabled is False
+        assert client._manifest_cache is not None
+        assert client._manifest_cache["enterprise_docs_scout"].lora_enabled is True
+        p0 = domain_principals[0]
+        assert hasattr(p0, "allowed_scopes")
+        # Both adapter routes resolve cleanly when trained weights are present on disk.
+        for dom_id in ("code_architecture_scout", "enterprise_docs_scout"):
+            adapter_file = (
+                Path("domains")
+                / dom_id
+                / "adapters"
+                / (
+                    "gemma4_26b_code_scout"
+                    if dom_id == "code_architecture_scout"
+                    else "gemma4_26b_enterprise_docs"
+                )
+                / "adapters.safetensors"
+            )
+            _base, ap, uses_lora, decision = client._resolve_domain_adapter(
+                dom_id,
+                principal=p0,  # type: ignore[arg-type]
+                runtime_backend="mlx_lm",
+            )
+            if adapter_file.is_file():
+                assert uses_lora is True and ap is not None, decision

@@ -877,12 +877,12 @@ def test_telemetry_roi_metrics_and_eval_reports(client: TestClient) -> None:
         assert "metrics" in m6
         assert m6.get("all_passed") is True
 
-        # Milestone 7 QLoRA benchmark report (tagged honestly when simulated)
+        # Milestone 7 QLoRA benchmark report (PR-10/ECS-200: empirical Apple Silicon Metal GPU)
         m7 = data["m7_qlora_benchmark_report"]
         assert m7 is not None
         assert "metrics" in m7 or "results" in m7 or "benchmarks" in m7
-        assert m7.get("benchmark_mode") == "simulated_mock_client"
-        assert m7.get("is_empirical") is False
+        assert m7.get("benchmark_mode") == "empirical_mlx_metal_gpu"
+        assert m7.get("is_empirical") is True
     finally:
         if is_in_memory:
             repo._telemetry.pop(trace_id, None)

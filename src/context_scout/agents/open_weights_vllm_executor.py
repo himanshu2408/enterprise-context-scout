@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -23,6 +22,7 @@ from context_scout.agents.llm_backend import (
     GPUPriorityClass,
     RedisGPUQuotaManager,
     compute_adaptive_complexity_budget,
+    get_process_mlx_cache,
 )
 from context_scout.agents.vllm_pkg.architecture_adapter import (
     _INLINE_THINK_RE as _INLINE_THINK_RE,
@@ -95,8 +95,9 @@ from context_scout.schemas.contracts import (
 
 logger = logging.getLogger(__name__)
 
-_MLX_MODEL_CACHE_LOCK = threading.Lock()
-_MLX_MODEL_CACHE: OrderedDict[tuple[str, str], tuple[Any, Any]] = OrderedDict()
+_SHARED_MLX_CACHE = get_process_mlx_cache()
+_MLX_MODEL_CACHE_LOCK = _SHARED_MLX_CACHE.lock
+_MLX_MODEL_CACHE: OrderedDict[tuple[str, str], tuple[Any, Any]] = _SHARED_MLX_CACHE.entries
 
 
 class OpenWeightsVLLMExecutor:
@@ -385,28 +386,12 @@ class OpenWeightsVLLMExecutor:
                 ) from exc
         assert load_fn is not None and gen_fn is not None
 
-        cache_key = (target_model, adapter_path or "")
-        with _MLX_MODEL_CACHE_LOCK:
-            if cache_key in _MLX_MODEL_CACHE:
-                _MLX_MODEL_CACHE.move_to_end(cache_key)
-                model, tokenizer = _MLX_MODEL_CACHE[cache_key]
-            else:
-                if len(_MLX_MODEL_CACHE) >= 1:
-                    _MLX_MODEL_CACHE.clear()
-                    self._release_mlx_metal_cache()
-                if adapter_path:
-                    loaded = load_fn(
-                        target_model,
-                        adapter_path=adapter_path,
-                        tokenizer_config={"trust_remote_code": False},
-                    )
-                else:
-                    loaded = load_fn(
-                        target_model,
-                        tokenizer_config={"trust_remote_code": False},
-                    )
-                model, tokenizer = loaded[0], loaded[1]
-                _MLX_MODEL_CACHE[cache_key] = (model, tokenizer)
+        model, tokenizer = _SHARED_MLX_CACHE.get_or_load(
+            target_model,
+            adapter_path,
+            loader_fn=load_fn,
+            tokenizer_config={"trust_remote_code": False},
+        )
 
         effective_messages: Sequence[Mapping[str, str]] = (
             self._ensure_structural_tag_instruction(messages, begin_tag=begin_tag, end_tag=end_tag)

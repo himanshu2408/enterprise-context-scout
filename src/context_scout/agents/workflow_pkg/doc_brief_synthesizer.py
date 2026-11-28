@@ -90,10 +90,10 @@ class DocBriefSynthesizerMixin:
     @staticmethod
     def _format_full_chunks_for_synthesis(
         chunks: list[DocChunkRecord],
-        max_total_chars: int = 24_000,
+        max_total_chars: int = 28_000,
         max_chunk_chars: int = 3_600,
-        max_chunks: int = 6,
-        max_per_doc: int = 2,
+        max_chunks: int = 8,
+        max_per_doc: int = 3,
         *,
         nonce: str | None = None,
     ) -> list[str]:
@@ -464,7 +464,7 @@ class DocBriefSynthesizerMixin:
             .lower()
             not in {"exclude", "demote"}
         ]
-        self._last_chunks_fed = min(6, len(fresh_chunks))
+        self._last_chunks_fed = min(8, len(fresh_chunks))
         chunks_by_id = {str(c.chunk_id): c for c in fresh_chunks}
         verified_citations = self._extract_verified_doc_citations(
             fresh_chunks,
@@ -568,11 +568,16 @@ class DocBriefSynthesizerMixin:
                 + (
                     "\n\nAdditional Grounding Rules:\n"
                     "- Include `sufficiency_verdict` ('sufficient' | 'partial' | 'insufficient') "
-                    "and `missing_aspects` (list of missing topics).\n"
+                    "and `missing_aspects` (list of missing sub-topics).\n"
                     "- Answer the user's question directly and thoroughly ONLY from the chunks "
                     "above.\n"
-                    "- If the chunks do NOT genuinely answer the user's question, set "
-                    '`sufficiency_verdict` to `"insufficient"` and explain what is missing.\n'
+                    "- Set `sufficiency_verdict` to `'sufficient'` when the chunks answer the "
+                    "core question, or `'partial'` when the chunks genuinely answer the core "
+                    "subject or majority of facets while leaving minor sub-details uncovered "
+                    "(listing those in `missing_aspects`).\n"
+                    "- Set `sufficiency_verdict` to `'insufficient'` ONLY when the chunks are "
+                    "off-topic, unrelated/decoy, or fail to address the core subject of the "
+                    "user's question.\n"
                 )
             )
             try:

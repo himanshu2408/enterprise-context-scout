@@ -1,0 +1,189 @@
+"""Thread-safe Process-Singleton MLX (model, tokenizer) Cache & Metal Memory Telemetry (ECS-202)."""
+
+from __future__ import annotations
+
+import gc
+import logging
+import os
+import platform
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Final
+
+logger = logging.getLogger(__name__)
+
+MAX_LOADED_MLX_MODELS: Final[int] = 1
+
+
+def release_metal_memory_cache(*, reset_peak: bool = False) -> None:
+    """Runs Python GC and clears Apple Silicon MLX Metal buffer caches."""
+    gc.collect()
+    try:
+        import mlx.core as mx
+
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+            mx.metal.clear_cache()
+        if reset_peak:
+            if hasattr(mx, "reset_peak_memory"):
+                mx.reset_peak_memory()
+            elif hasattr(mx, "metal") and hasattr(mx.metal, "reset_peak_memory"):
+                mx.metal.reset_peak_memory()
+    except Exception as exc:
+        logger.debug("MLX Metal cache release skipped (%s): %s", type(exc).__name__, exc)
+
+
+def get_mlx_memory_snapshot() -> dict[str, float]:
+    """Returns real Metal GPU active/peak/cache MiB plus process OS peak RSS MiB."""
+    import resource
+
+    raw_rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    rss_mib = (
+        round(raw_rss / (1024.0 * 1024.0), 2)
+        if platform.system() == "Darwin"
+        else round(raw_rss / 1024.0, 2)
+    )
+    active_mib = 0.0
+    peak_mib = 0.0
+    cache_mib = 0.0
+    try:
+        import mlx.core as mx
+
+        if hasattr(mx, "get_active_memory"):
+            active_mib = round(float(mx.get_active_memory()) / (1024.0 * 1024.0), 2)
+        if hasattr(mx, "get_peak_memory"):
+            peak_mib = round(float(mx.get_peak_memory()) / (1024.0 * 1024.0), 2)
+        if hasattr(mx, "get_cache_memory"):
+            cache_mib = round(float(mx.get_cache_memory()) / (1024.0 * 1024.0), 2)
+    except Exception as exc:
+        logger.debug("MLX memory snapshot unavailable (%s): %s", type(exc).__name__, exc)
+    return {
+        "active_mib": active_mib,
+        "peak_mib": peak_mib,
+        "cache_mib": cache_mib,
+        "active_plus_cache_peak_mib": round(peak_mib + cache_mib, 2),
+        "rss_mib": rss_mib,
+    }
+
+
+def normalize_mlx_adapter_key(
+    adapter_path: str | Path | None,
+    *,
+    weight_format_fn: Callable[[Path | str | None], str] | None = None,
+) -> str:
+    """Normalizes an MLX LoRA adapter directory path into a canonical cache key component."""
+    if not adapter_path:
+        return ""
+    cand = Path(adapter_path)
+    if not cand.exists():
+        return ""
+    if weight_format_fn is not None:
+        weight_fmt = weight_format_fn(cand)
+        if weight_fmt != "mlx_lm":
+            logger.warning(
+                "Adapter at %s has format '%s' (incompatible with mlx-lm); "
+                "serving clean base weights",
+                cand,
+                weight_fmt,
+            )
+            return ""
+    return str(cand.resolve())
+
+
+class ProcessMLXModelCache:
+    """Thread-safe process singleton caching `(model, tokenizer)` by `(model_id, adapter_path)`."""
+
+    def __init__(self, max_models: int = MAX_LOADED_MLX_MODELS) -> None:
+        self.max_models = max(1, int(max_models))
+        self.lock = threading.Lock()
+        self.entries: OrderedDict[tuple[str, str], tuple[Any, Any]] = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.last_load_ms = 0.0
+
+    def get_or_load(
+        self,
+        model_id: str,
+        adapter_path: str | Path | None = None,
+        *,
+        loader_fn: Callable[..., Any] | None = None,
+        tokenizer_config: dict[str, Any] | None = None,
+        weight_format_fn: Callable[[Path | str | None], str] | None = None,
+        legacy_key: str | None = None,
+    ) -> tuple[Any, Any]:
+        """Returns cached `(model, tokenizer)` or loads once and evicts stale slot cleanly."""
+        if loader_fn is None:
+            import mlx_lm
+
+            resolved_loader: Callable[..., Any] = mlx_lm.load
+        else:
+            resolved_loader = loader_fn
+
+        norm_adapter = normalize_mlx_adapter_key(adapter_path, weight_format_fn=weight_format_fn)
+        cache_key = (model_id, norm_adapter)
+
+        with self.lock:
+            if cache_key in self.entries:
+                self.hits += 1
+                self.entries.move_to_end(cache_key)
+                return self.entries[cache_key]
+
+            self.misses += 1
+            if len(self.entries) >= self.max_models:
+                self.evictions += len(self.entries)
+                self.entries.clear()
+                release_metal_memory_cache(reset_peak=True)
+
+            if os.environ.get("MLX_DISABLE_COMPILE") == "1":
+                try:
+                    import mlx.core as mx
+
+                    if hasattr(mx, "disable_compile"):
+                        mx.disable_compile()
+                except Exception as exc:
+                    logger.debug("mx.disable_compile skipped (%s)", type(exc).__name__)
+
+            t0 = time.perf_counter()
+            load_kwargs: dict[str, Any] = {}
+            if norm_adapter:
+                load_kwargs["adapter_path"] = norm_adapter
+            if tokenizer_config is not None:
+                load_kwargs["tokenizer_config"] = tokenizer_config
+            loaded: Any = resolved_loader(model_id, **load_kwargs)
+            self.last_load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            model, tokenizer = loaded[0], loaded[1]
+            self.entries[cache_key] = (model, tokenizer)
+            _ = legacy_key
+            return model, tokenizer
+
+    def clear(self) -> int:
+        """Evicts all cached MLX models and releases Metal buffer cache."""
+        with self.lock:
+            evicted = len(self.entries)
+            self.entries.clear()
+        if evicted > 0:
+            release_metal_memory_cache(reset_peak=True)
+        return evicted
+
+    def stats(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "loaded_keys": list(self.entries.keys()),
+                "hits": self.hits,
+                "misses": self.misses,
+                "evictions": self.evictions,
+                "last_load_ms": self.last_load_ms,
+            }
+
+
+_GLOBAL_PROCESS_MLX_CACHE: Final[ProcessMLXModelCache] = ProcessMLXModelCache()
+
+
+def get_process_mlx_cache() -> ProcessMLXModelCache:
+    """Returns the process-wide MLX `(model, tokenizer)` singleton cache."""
+    return _GLOBAL_PROCESS_MLX_CACHE

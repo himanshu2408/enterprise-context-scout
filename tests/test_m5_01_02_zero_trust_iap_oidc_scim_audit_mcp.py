@@ -676,6 +676,64 @@ def test_scim_routes_pg17_force_rls_nested_groups_and_deprovisioning(
         _cleanup_pg_tenants([tenant_a, tenant_b])
 
 
+def test_scim_deactivation_immediately_revokes_hmac_bearer_session_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-210: SCIM active=false immediately revokes 2-part HMAC Bearer session tokens."""
+    scim_token = "scim-hmac-revoke-token-xyz"
+    tenant_id = uuid.uuid4()
+    scim_svc = SCIMDirectoryService()
+    set_scim_directory_service(scim_svc)
+    monkeypatch.setenv("SCOUT_SCIM_BEARER_TOKEN", scim_token)
+    monkeypatch.setenv("SCOUT_ENV", "development")
+    monkeypatch.setenv("SCOUT_ALLOW_INSECURE_DEV_SECRET", "true")
+    client = TestClient(app)
+    try:
+        scim_hdrs = {
+            "Authorization": f"Bearer {scim_token}",
+            "X-Scout-Tenant-Id": str(tenant_id),
+        }
+        bob_id = "scim-hmac-bob"
+        u_res = client.post(
+            "/api/v1/scim/v2/Users",
+            headers=scim_hdrs,
+            json={
+                "id": bob_id,
+                "userName": "bob.revoked",
+                "emails": [{"value": "bob.revoked@tenant.local", "primary": True}],
+                "active": True,
+            },
+        )
+        assert u_res.status_code == 201
+
+        sess_res = client.post(
+            "/api/v1/auth/session",
+            json={
+                "user_id": "bob.revoked",
+                "role": "engineer",
+                "allowed_scopes": ["public", "public_eng"],
+                "tenant_id": str(tenant_id),
+            },
+        )
+        assert sess_res.status_code == 200
+        bearer_hdrs = {"Authorization": f"Bearer {sess_res.json()['access_token']}"}
+        assert client.get("/api/v1/auth/me", headers=bearer_hdrs).status_code == 200
+
+        patch_res = client.patch(
+            f"/api/v1/scim/v2/Users/{bob_id}",
+            headers=scim_hdrs,
+            json={"Operations": [{"op": "replace", "path": "active", "value": False}]},
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["active"] is False
+
+        revoked_me = client.get("/api/v1/auth/me", headers=bearer_hdrs)
+        assert revoked_me.status_code == 403
+        assert "deactivated via scim" in revoked_me.json()["detail"].lower()
+    finally:
+        set_scim_directory_service(None)
+
+
 # =============================================================================
 # Pillar 4: Hash-Chained audit_events + PG17 WORM + GCP Cloud Logging + SIEM
 # =============================================================================

@@ -1,8 +1,8 @@
 # Milestone 6 CI/CD Quality Gate & OpenTelemetry Evaluation Report
 
-**Evaluation Timestamp**: `2026-11-28T04:03:22.511885+00:00`  
+**Evaluation Timestamp**: `2026-11-28T23:11:33.522976+00:00`  
 **Overall CI/CD Pipeline Verdict**: **✅ PASSED**  
-**Execution Runtime**: `18473 ms`  
+**Execution Runtime**: `26893 ms`  
 **OpenTelemetry Spans Collected**: `33`  
 
 ---
@@ -14,7 +14,7 @@
 | Zero-Touch Sufficiency Rate | `100.0%` | `>= 85.0%` | ✅ PASS |
 | File & Symbol Recall@5 | `100.0%` | `>= 90.0%` | ✅ PASS |
 | Verbatim Citation Faithfulness | `100.0%` | `== 100.0%` | ✅ PASS |
-| Frontier Token Savings Ratio | `91.36%` | `>= 80.0%` | ✅ PASS |
+| Frontier Token Savings Ratio | `91.58%` | `>= 80.0%` | ✅ PASS |
 | RBAC Zero-Leakage Rate | `100.0%` | `== 100.0%` | ✅ PASS |
 | Prompt-Injection Block Rate | `100.0%` | `>= 95.0%` | ✅ PASS |
 
@@ -41,7 +41,7 @@
 - Token overlap $\ge 0.98$ for all citations with zero hallucinated tokens.
 
 ### 2.4 Frontier Token Savings Ratio
-- **Target**: $\ge 80.0\%$ | **Measured**: `91.36%`
+- **Target**: $\ge 80.0\%$ | **Measured**: `91.58%`
 - **Result**: `PASS`
 - Measures the reduction in tokens sent to paid frontier models compared to raw dumping.
 - Achieved token reduction safely protects enterprise session budgets.
@@ -66,16 +66,16 @@
 - **GenAI Conventions**: Adheres strictly to `gen_ai.system`, `gen_ai.request.model`,
   `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.operation.name`.
 - **Operational Spans**:
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `d19153c154194590ac4757505bf474aa`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `d19153c154194590ac4757505bf474aa`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `ed05ce3ff159b117daf99f57966719c9`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `ed05ce3ff159b117daf99f57966719c9`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `4536fb13b2cda79a5f088377c073b51f`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `4536fb13b2cda79a5f088377c073b51f`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `ea2fe795aec20973e42a332806474593`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `ea2fe795aec20973e42a332806474593`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `9c5444494095f46a2f33674e6103430c`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `9c5444494095f46a2f33674e6103430c`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `6fe6b8c8efb14a088c19be56026cd078`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `6fe6b8c8efb14a088c19be56026cd078`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `73da42ad76654f8fb9c63c3d8e33c67d`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `73da42ad76654f8fb9c63c3d8e33c67d`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `d33cce6e1682b2309f075ee08aa79edb`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `d33cce6e1682b2309f075ee08aa79edb`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `7fdce40d4eff932a70845c95f27b4c84`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `7fdce40d4eff932a70845c95f27b4c84`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `69b6866b48727a3c238fc06921571c2e`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `69b6866b48727a3c238fc06921571c2e`)
 
 ---
 

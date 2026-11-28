@@ -1,0 +1,575 @@
+{
+  "schema_version": "1.0",
+  "label": "v1.0.1_83024b8f",
+  "app_version": "1.0.1",
+  "git_sha": "83024b8f",
+  "captured_at_utc": "2026-11-28T19:39:30.259551+00:00",
+  "host_profile": {
+    "os_platform": "macOS-27.0.1-arm64-arm-64bit",
+    "cpu_arch": "arm64",
+    "cpu_brand": "Apple M5 Pro",
+    "logical_cores": 18,
+    "total_ram_gib": 48.0,
+    "python_version": "3.12.8",
+    "postgres_server_version": "PostgreSQL 17.12",
+    "mlx_version": "0.32.4",
+    "metal_gpu_available": true
+  },
+  "metadata": {
+    "live_mlx_samples": 3
+  },
+  "dimensions": {
+    "quality_and_grounding": {
+      "m6_sufficiency_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 85.0,
+        "description": ""
+      },
+      "file_recall_at_5_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 90.0,
+        "description": ""
+      },
+      "symbol_recall_at_5_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 90.0,
+        "description": ""
+      },
+      "citation_faithfulness_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "unscripted_eval_pass_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "authenticity_suite_pass_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "wiki_10k_table_lookup_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 95.0,
+        "description": ""
+      },
+      "wiki_10k_noise_rejection_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 95.0,
+        "description": ""
+      },
+      "wiki_10k_rbac_precision_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 100.0,
+        "description": ""
+      }
+    },
+    "security_and_governance": {
+      "eval01_zero_spend_abstention_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "eval01_clopper_pearson_95_lower_pct": {
+        "value": 99.0064,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 98.5,
+        "description": ""
+      },
+      "eval04_wrongful_refusal_pct": {
+        "value": 0.0,
+        "unit": "%",
+        "direction": "lower_better",
+        "sla_bound": 1.0,
+        "description": ""
+      },
+      "pg17_force_rls_tables": {
+        "value": 23.0,
+        "unit": "count",
+        "direction": "higher_better",
+        "sla_bound": 23.0,
+        "description": ""
+      },
+      "prompt_injection_block_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "ast_mutation_kill_rate_pct": {
+        "value": 88.67,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 85.0,
+        "description": ""
+      },
+      "open_dependabot_cves": {
+        "value": 0.0,
+        "unit": "count",
+        "direction": "lower_better",
+        "sla_bound": 0.0,
+        "description": ""
+      }
+    },
+    "latency_slas_ms": {
+      "health_live_p50_ms": {
+        "value": 1.268,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 50.0,
+        "description": ""
+      },
+      "health_live_p95_ms": {
+        "value": 3.689,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "health_ready_p50_ms": {
+        "value": 5.591,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "health_ready_p95_ms": {
+        "value": 21.652,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 250.0,
+        "description": ""
+      },
+      "pg17_hybrid_rrf_p50_ms": {
+        "value": 60.743,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "pg17_hybrid_rrf_p95_ms": {
+        "value": 75.915,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 350.0,
+        "description": ""
+      },
+      "pg17_hybrid_rrf_p99_ms": {
+        "value": 83.239,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 500.0,
+        "description": ""
+      },
+      "pg17_2hop_ast_cte_p50_ms": {
+        "value": 3.085,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "pg17_2hop_ast_cte_p95_ms": {
+        "value": 5.217,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 200.0,
+        "description": ""
+      },
+      "pg17_2hop_ast_cte_p99_ms": {
+        "value": 5.853,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 200.0,
+        "description": ""
+      },
+      "git_merkle_diff_p50_ms": {
+        "value": 5.018,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "git_merkle_diff_p95_ms": {
+        "value": 24.458,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 50.0,
+        "description": ""
+      },
+      "git_merkle_diff_p99_ms": {
+        "value": 42.378,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 100.0,
+        "description": ""
+      },
+      "guardrail_50kb_scan_ms": {
+        "value": 11.539,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 250.0,
+        "description": ""
+      },
+      "offline_sse_ttfe_ms": {
+        "value": 827.383,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 500.0,
+        "description": ""
+      },
+      "offline_sse_full_pack_ms": {
+        "value": 2583.427,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 5000.0,
+        "description": ""
+      },
+      "live_mlx_sse_ttfe_ms": {
+        "value": 5671.207,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "live_mlx_sse_full_pack_ms": {
+        "value": 16315.398,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      }
+    },
+    "concurrency_and_throughput": {
+      "concurrent_multitenant_burst_rps": {
+        "value": 119.37,
+        "unit": "rps",
+        "direction": "higher_better",
+        "sla_bound": 5.0,
+        "description": ""
+      },
+      "concurrent_error_pct": {
+        "value": 0.0,
+        "unit": "%",
+        "direction": "lower_better",
+        "sla_bound": 0.0,
+        "description": ""
+      },
+      "cross_tenant_leak_count": {
+        "value": 0.0,
+        "unit": "count",
+        "direction": "lower_better",
+        "sla_bound": 0.0,
+        "description": ""
+      },
+      "pg17_pool_checkout_wait_p95_ms": {
+        "value": 1.289,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 500.0,
+        "description": ""
+      },
+      "indexing_worker_files_per_sec": {
+        "value": 1604.16,
+        "unit": "files/s",
+        "direction": "higher_better",
+        "sla_bound": 5.0,
+        "description": ""
+      },
+      "indexing_worker_chunks_per_sec": {
+        "value": 3208.32,
+        "unit": "chunks/s",
+        "direction": "higher_better",
+        "sla_bound": 10.0,
+        "description": ""
+      }
+    },
+    "finops_and_token_economics": {
+      "frontier_token_savings_pct": {
+        "value": 91.36,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 80.0,
+        "description": ""
+      },
+      "median_context_pack_tokens": {
+        "value": 11604.9,
+        "unit": "tokens",
+        "direction": "lower_better",
+        "sla_bound": 18000.0,
+        "description": ""
+      },
+      "paid_tokens_on_abstention": {
+        "value": 0.0,
+        "unit": "tokens",
+        "direction": "lower_better",
+        "sla_bound": 0.0,
+        "description": ""
+      },
+      "estimated_frontier_usd_per_1k_queries": {
+        "value": 10.623,
+        "unit": "USD",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      }
+    },
+    "resource_and_container_footprint": {
+      "docker_api_image_mib": {
+        "value": 1896.16,
+        "unit": "MiB",
+        "direction": "lower_better",
+        "sla_bound": 2048.0,
+        "description": ""
+      },
+      "docker_worker_image_mib": {
+        "value": 1871.42,
+        "unit": "MiB",
+        "direction": "lower_better",
+        "sla_bound": 2048.0,
+        "description": ""
+      },
+      "docker_sidecar_image_mib": {
+        "value": 348.92,
+        "unit": "MiB",
+        "direction": "lower_better",
+        "sla_bound": 1024.0,
+        "description": ""
+      },
+      "docker_webui_image_mib": {
+        "value": 96.55,
+        "unit": "MiB",
+        "direction": "lower_better",
+        "sla_bound": 512.0,
+        "description": ""
+      },
+      "python_peak_rss_mib": {
+        "value": 13139.73,
+        "unit": "MiB",
+        "direction": "lower_better",
+        "sla_bound": 4096.0,
+        "description": ""
+      },
+      "metal_gpu_active_plus_cache_peak_mib": {
+        "value": 14336.8,
+        "unit": "MiB",
+        "direction": "lower_better",
+        "sla_bound": 24576.0,
+        "description": ""
+      },
+      "metal_gpu_tokens_per_sec": {
+        "value": 0.0,
+        "unit": "tok/s",
+        "direction": "higher_better",
+        "sla_bound": null,
+        "description": ""
+      }
+    },
+    "resilience_and_dr": {
+      "state_reconciler_items_per_sec": {
+        "value": 2929.53,
+        "unit": "items/s",
+        "direction": "higher_better",
+        "sla_bound": 20.0,
+        "description": ""
+      },
+      "alembic_downgrade_upgrade_ms": {
+        "value": 96.67,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 15000.0,
+        "description": ""
+      },
+      "worm_audit_verify_events_per_sec": {
+        "value": 185528.79,
+        "unit": "events/s",
+        "direction": "higher_better",
+        "sla_bound": 500.0,
+        "description": ""
+      },
+      "chaos_failover_rto_ms": {
+        "value": 25.0,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 1000.0,
+        "description": ""
+      },
+      "chaos_failover_rpo_lost_rows": {
+        "value": 0.0,
+        "unit": "rows",
+        "direction": "lower_better",
+        "sla_bound": 0.0,
+        "description": ""
+      },
+      "airgap_bundle_throughput_mb_s": {
+        "value": 1.0,
+        "unit": "MB/s",
+        "direction": "higher_better",
+        "sla_bound": 5.0,
+        "description": ""
+      }
+    },
+    "empirical_model_and_lora": {
+      "is_empirical_metal_gpu": {
+        "value": 0.0,
+        "unit": "flag",
+        "direction": "higher_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "base_zero_shot_json_validity_pct": {
+        "value": 16.67,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "rslora_zero_shot_json_validity_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 95.0,
+        "description": ""
+      },
+      "rslora_grounding_recall_at_5_pct": {
+        "value": 100.0,
+        "unit": "%",
+        "direction": "higher_better",
+        "sla_bound": 90.0,
+        "description": ""
+      },
+      "rslora_latency_p50_ms": {
+        "value": 11.57,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "rslora_latency_p95_ms": {
+        "value": 11.57,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "adapter_size_mib": {
+        "value": 9.506,
+        "unit": "MiB",
+        "direction": "lower_better",
+        "sla_bound": 64.0,
+        "description": ""
+      }
+    },
+    "webui_and_ux": {
+      "vite_bundle_raw_kib": {
+        "value": 340.42,
+        "unit": "KiB",
+        "direction": "lower_better",
+        "sla_bound": 1024.0,
+        "description": ""
+      },
+      "vite_bundle_gzip_kib": {
+        "value": 92.48,
+        "unit": "KiB",
+        "direction": "lower_better",
+        "sla_bound": 350.0,
+        "description": ""
+      },
+      "external_egress_requests": {
+        "value": 0.0,
+        "unit": "count",
+        "direction": "lower_better",
+        "sla_bound": 0.0,
+        "description": ""
+      },
+      "wcag_22_aa_pass_count": {
+        "value": 10.0,
+        "unit": "count",
+        "direction": "higher_better",
+        "sla_bound": 10.0,
+        "description": ""
+      },
+      "browser_sse_render_ms": {
+        "value": 0.0,
+        "unit": "ms",
+        "direction": "lower_better",
+        "sla_bound": 5000.0,
+        "description": ""
+      }
+    },
+    "engineering_and_supply_chain": {
+      "src_file_count": {
+        "value": 259.0,
+        "unit": "files",
+        "direction": "higher_better",
+        "sla_bound": null,
+        "description": ""
+      },
+      "src_max_file_loc": {
+        "value": 1185.0,
+        "unit": "LOC",
+        "direction": "lower_better",
+        "sla_bound": 1200.0,
+        "description": ""
+      },
+      "strict_mypy_file_count": {
+        "value": 402.0,
+        "unit": "files",
+        "direction": "higher_better",
+        "sla_bound": 390.0,
+        "description": ""
+      },
+      "signed_aibom_component_count": {
+        "value": 539.0,
+        "unit": "components",
+        "direction": "higher_better",
+        "sla_bound": 500.0,
+        "description": ""
+      },
+      "total_automated_tests": {
+        "value": 83.0,
+        "unit": "tests",
+        "direction": "higher_better",
+        "sla_bound": 1180.0,
+        "description": ""
+      },
+      "full_parallel_pytest_runtime_s": {
+        "value": 0.0,
+        "unit": "s",
+        "direction": "lower_better",
+        "sla_bound": 900.0,
+        "description": ""
+      },
+      "live_wire_smoke_checks_passed": {
+        "value": 16.0,
+        "unit": "checks",
+        "direction": "higher_better",
+        "sla_bound": 15.0,
+        "description": ""
+      }
+    }
+  }
+}

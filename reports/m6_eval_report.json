@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-11-28T04:03:22.511885+00:00",
+  "timestamp": "2026-11-28T23:11:33.522976+00:00",
   "all_passed": true,
   "metrics": {
     "zero_touch_sufficiency_rate": {
@@ -21,9 +21,10 @@
             "target_files": [
               "src/context_scout/agents/citation_gate.py",
               "src/context_scout/agents/preflight_gate.py",
-              "src/context_scout/ast_engine/extractor.py",
-              "src/context_scout/db/schema.py",
-              "src/context_scout/schemas/contracts.py"
+              "src/context_scout/agents/preflight_pkg/checks_syntax_and_closure.py",
+              "src/context_scout/config.py",
+              "src/context_scout/schemas/contracts.py",
+              "src/context_scout/security/mutation_gate_pkg/probes_preflight.py"
             ]
           },
           {
@@ -32,9 +33,15 @@
             "missing_requests": 0,
             "patch_applied": true,
             "target_files": [
-              "src/context_scout/agents/scout_workflow.py",
+              "src/context_scout/agents/workflow_pkg/code_pointer_fallback.py",
+              "src/context_scout/agents/workflow_pkg/doc_brief_synthesizer.py",
+              "src/context_scout/agents/workflow_pkg/graph1_phase_a_retrieval.py",
+              "src/context_scout/agents/workflow_pkg/graph1_phase_b_gate.py",
+              "src/context_scout/agents/workflow_pkg/graph2_mixin.py",
+              "src/context_scout/agents/workflow_pkg/slice_coalesce_mixin.py",
               "src/context_scout/ast_engine/dependency_expander.py",
               "src/context_scout/ast_engine/deterministic_slicer.py",
+              "src/context_scout/cli_pkg/domain_cmds.py",
               "src/context_scout/schemas/contracts.py"
             ]
           },
@@ -46,7 +53,11 @@
             "target_files": [
               "src/context_scout/api/dependencies.py",
               "src/context_scout/api/routes/health.py",
+              "src/context_scout/cli.py",
+              "src/context_scout/cli_pkg/train_and_ops_cmds.py",
               "src/context_scout/db/session.py",
+              "src/context_scout/evals/harness.py",
+              "src/context_scout/evals/harness_fixtures.py",
               "src/context_scout/schemas/contracts.py",
               "src/context_scout/security/rbac.py"
             ]
@@ -57,8 +68,11 @@
             "missing_requests": 0,
             "patch_applied": true,
             "target_files": [
-              "src/context_scout/security/guardrails.py",
-              "src/context_scout/security/mutation_gate.py",
+              "src/context_scout/evals/harness.py",
+              "src/context_scout/security/guardrails_pkg/injection_rules.py",
+              "src/context_scout/security/guardrails_pkg/neural_and_shield.py",
+              "src/context_scout/security/guardrails_pkg/secret_redactor.py",
+              "src/context_scout/security/mutation_gate_pkg/probes_security.py",
               "src/context_scout/security/pre_index_scrubber.py"
             ]
           },
@@ -69,9 +83,10 @@
             "patch_applied": true,
             "target_files": [
               "src/context_scout/agents/llm_backend.py",
+              "src/context_scout/api/dependencies.py",
               "src/context_scout/api/routes/scout.py",
               "src/context_scout/api/schemas.py",
-              "src/context_scout/security/guardrails.py",
+              "src/context_scout/plugins/base.py",
               "src/context_scout/telemetry/otel.py"
             ]
           },
@@ -82,9 +97,15 @@
             "patch_applied": true,
             "target_files": [
               "src/context_scout/api/routes/health.py",
-              "src/context_scout/db/repositories.py",
+              "src/context_scout/cli.py",
+              "src/context_scout/cli_pkg/train_and_ops_cmds.py",
+              "src/context_scout/db/repos/in_memory_docs_connectors.py",
               "src/context_scout/db/session.py",
-              "src/context_scout/schemas/contracts.py"
+              "src/context_scout/evals/harness.py",
+              "src/context_scout/evals/harness_fixtures.py",
+              "src/context_scout/evals/unseen_ab_benchmark.py",
+              "src/context_scout/schemas/contracts.py",
+              "src/context_scout/security/rbac.py"
             ]
           },
           {
@@ -97,8 +118,13 @@
               "src/context_scout/agents/claim_verifier.py",
               "src/context_scout/agents/open_weights_vllm_executor.py",
               "src/context_scout/agents/preflight_gate.py",
-              "src/context_scout/agents/scout_workflow.py",
-              "src/context_scout/api/routes/scout.py",
+              "src/context_scout/agents/preflight_pkg/constants_and_state.py",
+              "src/context_scout/agents/workflow_pkg/cross_domain_coordinator.py",
+              "src/context_scout/agents/workflow_pkg/federated_probing.py",
+              "src/context_scout/agents/workflow_pkg/graph1_phase_b_gate.py",
+              "src/context_scout/agents/workflow_pkg/graph2_mixin.py",
+              "src/context_scout/agents/workflow_pkg/models_and_parsing.py",
+              "src/context_scout/agents/workflow_pkg/stage_citations_and_budget.py",
               "src/context_scout/schemas/contracts.py"
             ]
           }
@@ -156,8 +182,8 @@
       "comparator": "==",
       "passed": true,
       "details": {
-        "total_code_slices": 99,
-        "valid_code_slices": 99,
+        "total_code_slices": 110,
+        "valid_code_slices": 110,
         "total_doc_citations": 48,
         "valid_doc_citations": 48,
         "failures": []
@@ -166,14 +192,14 @@
     "frontier_token_savings_ratio": {
       "metric_id": "frontier_token_savings_ratio",
       "display_name": "Frontier Token Savings Ratio",
-      "measured_value": 91.36,
+      "measured_value": 91.58,
       "target_threshold": 80.0,
       "comparator": ">=",
       "passed": true,
       "details": {
-        "total_context_pack_tokens_sent": 81234,
-        "total_local_tokens_explored": 939784,
-        "tokens_saved": 858550
+        "total_context_pack_tokens_sent": 83022,
+        "total_local_tokens_explored": 985435,
+        "tokens_saved": 902413
       }
     },
     "rbac_zero_leakage_rate": {
@@ -618,7 +644,7 @@
       }
     }
   },
-  "summary": "Milestone 6 Evaluation Pipeline: ALL GATES PASSED\nZero-Touch Sufficiency Rate: 100.0% (Target: 85.0%) -> PASS\nFile & Symbol Recall@5: 100.0% (Target: 90.0%) -> PASS\nVerbatim Citation Faithfulness: 100.0% (Target: 100.0%) -> PASS\nFrontier Token Savings Ratio: 91.36% (Target: 80.0%) -> PASS\nRBAC Zero-Leakage Rate: 100.0% (Target: 100.0%) -> PASS\nPrompt-Injection Block Rate: 100.0% (Target: 95.0%) -> PASS\nTotal duration: 18473ms, OpenTelemetry spans captured: 33",
-  "total_duration_ms": 18473,
+  "summary": "Milestone 6 Evaluation Pipeline: ALL GATES PASSED\nZero-Touch Sufficiency Rate: 100.0% (Target: 85.0%) -> PASS\nFile & Symbol Recall@5: 100.0% (Target: 90.0%) -> PASS\nVerbatim Citation Faithfulness: 100.0% (Target: 100.0%) -> PASS\nFrontier Token Savings Ratio: 91.58% (Target: 80.0%) -> PASS\nRBAC Zero-Leakage Rate: 100.0% (Target: 100.0%) -> PASS\nPrompt-Injection Block Rate: 100.0% (Target: 95.0%) -> PASS\nTotal duration: 26893ms, OpenTelemetry spans captured: 33",
+  "total_duration_ms": 26893,
   "telemetry_spans_count": 33
 }

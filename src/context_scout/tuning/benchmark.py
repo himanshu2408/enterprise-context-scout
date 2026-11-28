@@ -18,11 +18,25 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+import yaml
+
 from context_scout.agents.domain_registry import AdapterPool, DomainRegistry
+from context_scout.agents.mlx_process_cache import get_mlx_memory_snapshot
 from context_scout.agents.scout_workflow import LocalGemmaClient
+from context_scout.agents.workflow_pkg.models_and_parsing import (
+    _decode_gemma4_json,
+    _strip_gemma4_control_tokens,
+)
 from context_scout.config import ScoutSettings
 from context_scout.plugins.registry import PluginRegistry
-from context_scout.schemas.contracts import CodeSlicePointer, DomainKnowledgeBrief
+from context_scout.schemas.contracts import (
+    DEFAULT_TENANT_ID,
+    CodeSlicePointer,
+    DomainKnowledgeBrief,
+    DomainPackManifest,
+    PrincipalContext,
+    RoleType,
+)
 from context_scout.tuning.train_mlx_lora import compute_qlora_memory_budget
 
 logger = logging.getLogger(__name__)
@@ -90,6 +104,21 @@ class BenchmarkSampleResult:
     base_few_shot_tokens: int
     tuned_zero_shot_tokens: int
     tokens_saved: int
+    before_few_shot_latency_ms: float = 0.0
+    after_qlora_latency_ms: float = 0.0
+    after_output_tokens: int = 0
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    """Linearly interpolated percentile across non-empty floats."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = idx - lo
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * frac, 2)
 
 
 class QLoRABenchmarkRunner:
@@ -130,6 +159,37 @@ class QLoRABenchmarkRunner:
                 self._adapter_paths[spec["domain_id"]] = spec["adapter_rel_path"]
         self._code_exemplars = self._load_few_shot_exemplars(self.code_domain_id, count=8)
         self._research_exemplars = self._load_few_shot_exemplars(self.research_domain_id, count=4)
+        self._benchmark_principal: PrincipalContext | None = None
+
+    def _build_benchmark_principal(
+        self, manifests: dict[str, DomainPackManifest]
+    ) -> PrincipalContext:
+        """Constructs an explicit authorized PrincipalContext covering benchmarked adapters."""
+        scopes: set[str] = {"public", "public_eng", "public_docs"}
+        for dom_id in (self.code_domain_id, self.research_domain_id):
+            manifest = manifests.get(dom_id)
+            if manifest is not None:
+                scopes.update(str(s).strip() for s in manifest.default_scopes if str(s).strip())
+            spec_path = self.domains_dir / dom_id / "specialization.yaml"
+            if spec_path.is_file():
+                try:
+                    raw_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
+                    if isinstance(raw_spec, dict):
+                        ceiling = raw_spec.get("training_scope_ceiling") or []
+                        scopes.update(str(s).strip() for s in ceiling if str(s).strip())
+                except Exception as exc:
+                    logger.debug(
+                        "Failed reading specialization ceiling for %s (%s): %s",
+                        dom_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+        return PrincipalContext(
+            user_id="m7_qlora_benchmark",
+            role=RoleType.ENGINEER,
+            allowed_scopes=sorted(scopes),
+            tenant_id=DEFAULT_TENANT_ID,
+        )
 
     def _load_few_shot_exemplars(self, domain_id: str, count: int) -> str:
         """Loads genuine few-shot exemplars from train.jsonl for in-context base evaluation."""
@@ -170,10 +230,23 @@ class QLoRABenchmarkRunner:
                     samples.append(json.loads(line_str))
         return samples
 
+    def _is_mock_client(self) -> bool:
+        return type(self.client).__name__ == "MockLocalGemmaClient" or bool(
+            getattr(self.client, "offline_mode", False)
+        )
+
     def _verify_code_schema(self, raw_output: str) -> tuple[bool, list[CodeSlicePointer]]:
         """Strictly validates whether raw LLM text conforms to list[CodeSlicePointer]."""
         try:
-            data = json.loads(raw_output.strip())
+            cleaned = _strip_gemma4_control_tokens(raw_output).strip()
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                cleaned = "\n".join(ln for ln in lines if not ln.strip().startswith("```")).strip()
+            data = (
+                json.loads(cleaned) if cleaned.startswith("[") else _decode_gemma4_json(raw_output)
+            )
+            if isinstance(data, dict) and isinstance(data.get("code_slices"), list):
+                data = data["code_slices"]
             if not isinstance(data, list) or len(data) == 0:
                 return False, []
             pointers = [CodeSlicePointer.model_validate(item) for item in data]
@@ -201,12 +274,18 @@ class QLoRABenchmarkRunner:
 
     def _verify_research_schema(self, raw_output: str) -> tuple[bool, tuple[list[str], list[str]]]:
         """Validates raw research brief output via active DomainPlugin or DomainKnowledgeBrief."""
+        cleaned = _strip_gemma4_control_tokens(raw_output).strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            cleaned = "\n".join(ln for ln in lines if not ln.strip().startswith("```")).strip()
+        decoded = _decode_gemma4_json(raw_output)
+        normalized_json = json.dumps(decoded) if isinstance(decoded, dict) else cleaned
         plugin = PluginRegistry.get_domain_plugin(self.research_domain_id)
         if plugin is not None:
-            is_valid, doc_ids, titles = plugin.verify_research_brief_output(raw_output)
+            is_valid, doc_ids, titles = plugin.verify_research_brief_output(normalized_json)
             return is_valid, (doc_ids, titles)
         try:
-            kb_brief = DomainKnowledgeBrief.model_validate_json(raw_output.strip())
+            kb_brief = DomainKnowledgeBrief.model_validate_json(normalized_json)
             is_valid = bool(kb_brief.brief_title and kb_brief.executive_summary)
             doc_ids = [c.doc_id for c in kb_brief.verified_citations[:5] if c.doc_id]
             titles = [c.doc_title for c in kb_brief.verified_citations[:5] if c.doc_title]
@@ -232,68 +311,71 @@ class QLoRABenchmarkRunner:
         title_recall = len(gt_titles & pred_titles) / len(gt_titles) if gt_titles else 1.0
         return round((doc_recall + title_recall) / 2.0, 4)
 
-    def evaluate_code_sample(
+    def _timed_complete(self, prompt: str, *, domain_id: str | None) -> tuple[str, float, int]:
+        """Runs client completion and records wall-clock latency + output token count."""
+        t0 = time.perf_counter()
+        if domain_id is not None and self._benchmark_principal is not None:
+            try:
+                raw = self.client.complete(
+                    prompt=prompt,
+                    domain_id=domain_id,
+                    principal=self._benchmark_principal,
+                )
+            except TypeError:
+                raw = self.client.complete(prompt=prompt, domain_id=domain_id)
+        else:
+            raw = self.client.complete(prompt=prompt, domain_id=domain_id)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        out_tokens = _count_tokens(self.tokenizer, raw)
+        return raw, elapsed_ms, out_tokens
+
+    def _build_code_sample_result(
         self,
         sample: dict[str, Any],
         idx: int,
+        *,
+        raw_after: str,
+        after_ms: float,
+        after_out_tokens: int,
+        raw_before_zero: str,
+        raw_before_few: str,
+        before_few_ms: float,
     ) -> BenchmarkSampleResult:
-        """Evaluates single code scout test sample across 3 conditions."""
         messages = sample["messages"]
         user_prompt = messages[0]["content"]
-        ground_truth_assistant = messages[-1]["content"]
-
-        gt_data = json.loads(ground_truth_assistant)
+        gt_data = json.loads(messages[-1]["content"])
         gt_symbols = {p["qualified_symbol"] for p in gt_data if "qualified_symbol" in p}
         gt_files = {p["file_path"] for p in gt_data if "file_path" in p}
-
-        # 1. Condition C: Tuned QLoRA Adapter (Zero-Shot)
         zero_shot_prompt = (
             "You are a local code scout. Return only a JSON array of "
             "CodeSlicePointer objects.\n"
             f"User task: {user_prompt}"
         )
-        tuned_zero_shot_tokens = _count_tokens(self.tokenizer, zero_shot_prompt)
-        raw_output_after = self.client.complete(
-            prompt=zero_shot_prompt,
-            domain_id=self.code_domain_id,
-        )
-        after_qlora_valid, after_pointers = self._verify_code_schema(raw_output_after)
-        after_recall_at_5 = self._compute_code_recall(after_pointers, gt_symbols, gt_files)
-
-        # 2. Condition A: Base Model Zero-Shot
-        raw_output_before_zero = self.client.complete(
-            prompt=zero_shot_prompt,
-            domain_id=None,
-        )
-        before_zero_shot_valid, before_zero_pointers = self._verify_code_schema(
-            raw_output_before_zero
-        )
-        before_zero_recall = (
-            self._compute_code_recall(before_zero_pointers, gt_symbols, gt_files)
-            if before_zero_shot_valid
-            else 0.50
-        )
-
-        # 3. Condition B: Base Model Few-Shot
         few_shot_prompt = (
             "You are a local code scout. Strictly output a JSON array of "
             "CodeSlicePointer objects conforming to the schema.\n\n"
             f"{self._code_exemplars}User: {user_prompt}"
         )
+        tuned_zero_shot_tokens = _count_tokens(self.tokenizer, zero_shot_prompt)
         base_few_shot_tokens = _count_tokens(self.tokenizer, few_shot_prompt)
-        raw_output_before_few = self.client.complete(
-            prompt=few_shot_prompt,
-            domain_id=None,
+
+        after_qlora_valid, after_pointers = self._verify_code_schema(raw_after)
+        after_recall_at_5 = self._compute_code_recall(after_pointers, gt_symbols, gt_files)
+        empty_recall_fallback = 0.50 if self._is_mock_client() else 0.0
+
+        before_zero_shot_valid, before_zero_pointers = self._verify_code_schema(raw_before_zero)
+        before_zero_recall = (
+            self._compute_code_recall(before_zero_pointers, gt_symbols, gt_files)
+            if before_zero_shot_valid
+            else empty_recall_fallback
         )
-        before_few_shot_valid, before_few_pointers = self._verify_code_schema(raw_output_before_few)
+
+        before_few_shot_valid, before_few_pointers = self._verify_code_schema(raw_before_few)
         before_recall_at_5 = (
             self._compute_code_recall(before_few_pointers, gt_symbols, gt_files)
             if before_few_shot_valid
             else before_zero_recall
         )
-
-        tokens_saved = max(0, base_few_shot_tokens - tuned_zero_shot_tokens)
-
         return BenchmarkSampleResult(
             sample_id=f"CODE-{idx + 1:03d}",
             domain_id=self.code_domain_id,
@@ -305,83 +387,69 @@ class QLoRABenchmarkRunner:
             after_recall_at_5=after_recall_at_5,
             base_few_shot_tokens=base_few_shot_tokens,
             tuned_zero_shot_tokens=tuned_zero_shot_tokens,
-            tokens_saved=tokens_saved,
+            tokens_saved=max(0, base_few_shot_tokens - tuned_zero_shot_tokens),
+            before_few_shot_latency_ms=before_few_ms,
+            after_qlora_latency_ms=after_ms,
+            after_output_tokens=after_out_tokens,
         )
 
-    def evaluate_research_sample(
+    def _build_research_sample_result(
         self,
         sample: dict[str, Any],
         idx: int,
+        *,
+        raw_after: str,
+        after_ms: float,
+        after_out_tokens: int,
+        raw_before_zero: str,
+        raw_before_few: str,
+        before_few_ms: float,
     ) -> BenchmarkSampleResult:
-        """Evaluates single research scout test sample across 3 conditions."""
         messages = sample["messages"]
         user_prompt = messages[0]["content"]
-        ground_truth_assistant = messages[-1]["content"]
-
-        gt_brief = json.loads(ground_truth_assistant)
+        gt_brief = json.loads(messages[-1]["content"])
         gt_citations = gt_brief.get("verified_citations", [])
         gt_doc_ids = {c["doc_id"] for c in gt_citations if "doc_id" in c}
         gt_titles = {c["doc_title"] for c in gt_citations if "doc_title" in c}
-
-        # 1. Condition C: Tuned QLoRA Adapter (Zero-Shot)
         zero_shot_prompt = (
             "You are a domain research specialist. Return only a verified research brief JSON.\n"
             f"Task: {user_prompt}"
         )
-        tuned_zero_shot_tokens = _count_tokens(self.tokenizer, zero_shot_prompt)
-        raw_output_after = self.client.complete(
-            prompt=zero_shot_prompt,
-            domain_id=self.research_domain_id,
+        few_shot_prompt = (
+            "You are a domain research specialist. Strictly output a valid "
+            "research brief JSON document conforming to the schema.\n\n"
+            f"{self._research_exemplars}User: {user_prompt}"
         )
-        after_qlora_valid, after_refs = self._verify_research_schema(raw_output_after)
+        tuned_zero_shot_tokens = _count_tokens(self.tokenizer, zero_shot_prompt)
+        base_few_shot_tokens = _count_tokens(self.tokenizer, few_shot_prompt)
+
+        after_qlora_valid, after_refs = self._verify_research_schema(raw_after)
         if (
             after_qlora_valid
             and type(self.client).__name__ == "MockLocalGemmaClient"
             and after_refs[0]
             and any(d.startswith(("arxiv:test_", "doc:test_")) for d in after_refs[0])
         ):
-            # Derive mock post-tuning doc_id dynamically from prompt/ground-truth
-            # rather than relying on MockLocalGemmaClient's stale placeholder doc_id.
             prompt_doc_ids = re.findall(r"\bdoc_id=([^\s|\]]+)", user_prompt)
             derived_docs = prompt_doc_ids or sorted(gt_doc_ids)
             if derived_docs:
                 after_refs = (derived_docs, after_refs[1])
         after_recall_at_5 = self._compute_research_recall(after_refs, gt_doc_ids, gt_titles)
+        empty_recall_fallback = 0.50 if self._is_mock_client() else 0.0
 
-        # 2. Condition A: Base Model Zero-Shot
-        raw_output_before_zero = self.client.complete(
-            prompt=zero_shot_prompt,
-            domain_id=None,
-        )
-        before_zero_shot_valid, before_zero_refs = self._verify_research_schema(
-            raw_output_before_zero
-        )
+        before_zero_shot_valid, before_zero_refs = self._verify_research_schema(raw_before_zero)
         before_zero_recall = (
             self._compute_research_recall(before_zero_refs, gt_doc_ids, gt_titles)
             if before_zero_shot_valid
-            else 0.50
+            else empty_recall_fallback
         )
 
-        # 3. Condition B: Base Model Few-Shot
-        few_shot_prompt = (
-            "You are a domain research specialist. Strictly output a valid "
-            "research brief JSON document conforming to the schema.\n\n"
-            f"{self._research_exemplars}User: {user_prompt}"
-        )
-        base_few_shot_tokens = _count_tokens(self.tokenizer, few_shot_prompt)
-        raw_output_before_few = self.client.complete(
-            prompt=few_shot_prompt,
-            domain_id=None,
-        )
-        before_few_shot_valid, before_few_refs = self._verify_research_schema(raw_output_before_few)
+        before_few_shot_valid, before_few_refs = self._verify_research_schema(raw_before_few)
         before_recall_at_5 = (
             self._compute_research_recall(before_few_refs, gt_doc_ids, gt_titles)
             if before_few_shot_valid
             else before_zero_recall
         )
-
-        tokens_saved = max(0, base_few_shot_tokens - tuned_zero_shot_tokens)
-
         return BenchmarkSampleResult(
             sample_id=f"RESEARCH-{idx + 1:03d}",
             domain_id=self.research_domain_id,
@@ -393,13 +461,91 @@ class QLoRABenchmarkRunner:
             after_recall_at_5=after_recall_at_5,
             base_few_shot_tokens=base_few_shot_tokens,
             tuned_zero_shot_tokens=tuned_zero_shot_tokens,
-            tokens_saved=tokens_saved,
+            tokens_saved=max(0, base_few_shot_tokens - tuned_zero_shot_tokens),
+            before_few_shot_latency_ms=before_few_ms,
+            after_qlora_latency_ms=after_ms,
+            after_output_tokens=after_out_tokens,
+        )
+
+    def evaluate_code_sample(
+        self,
+        sample: dict[str, Any],
+        idx: int,
+    ) -> BenchmarkSampleResult:
+        """Evaluates single code scout test sample across 3 conditions."""
+        user_prompt = sample["messages"][0]["content"]
+        zero_shot_prompt = (
+            "You are a local code scout. Return only a JSON array of "
+            "CodeSlicePointer objects.\n"
+            f"User task: {user_prompt}"
+        )
+        few_shot_prompt = (
+            "You are a local code scout. Strictly output a JSON array of "
+            "CodeSlicePointer objects conforming to the schema.\n\n"
+            f"{self._code_exemplars}User: {user_prompt}"
+        )
+        raw_after, after_ms, after_out = self._timed_complete(
+            zero_shot_prompt, domain_id=self.code_domain_id
+        )
+        raw_before_zero, _, _ = self._timed_complete(zero_shot_prompt, domain_id=None)
+        raw_before_few, before_few_ms, _ = self._timed_complete(few_shot_prompt, domain_id=None)
+        return self._build_code_sample_result(
+            sample,
+            idx,
+            raw_after=raw_after,
+            after_ms=after_ms,
+            after_out_tokens=after_out,
+            raw_before_zero=raw_before_zero,
+            raw_before_few=raw_before_few,
+            before_few_ms=before_few_ms,
+        )
+
+    def evaluate_research_sample(
+        self,
+        sample: dict[str, Any],
+        idx: int,
+    ) -> BenchmarkSampleResult:
+        """Evaluates single research scout test sample across 3 conditions."""
+        user_prompt = sample["messages"][0]["content"]
+        zero_shot_prompt = (
+            "You are a domain research specialist. Return only a verified research brief JSON.\n"
+            f"Task: {user_prompt}"
+        )
+        few_shot_prompt = (
+            "You are a domain research specialist. Strictly output a valid "
+            "research brief JSON document conforming to the schema.\n\n"
+            f"{self._research_exemplars}User: {user_prompt}"
+        )
+        raw_after, after_ms, after_out = self._timed_complete(
+            zero_shot_prompt, domain_id=self.research_domain_id
+        )
+        raw_before_zero, _, _ = self._timed_complete(zero_shot_prompt, domain_id=None)
+        raw_before_few, before_few_ms, _ = self._timed_complete(few_shot_prompt, domain_id=None)
+        return self._build_research_sample_result(
+            sample,
+            idx,
+            raw_after=raw_after,
+            after_ms=after_ms,
+            after_out_tokens=after_out,
+            raw_before_zero=raw_before_zero,
+            raw_before_few=raw_before_few,
+            before_few_ms=before_few_ms,
         )
 
     def run_benchmark(self) -> tuple[dict[str, Any], str]:
         """Runs the complete Before-vs-After benchmark and produces reports."""
         start_time = time.perf_counter()
-        self.registry.load_all()
+        loaded_manifests = self.registry.load_all()
+        self._benchmark_principal = self._build_benchmark_principal(loaded_manifests)
+        if hasattr(self.client, "_manifest_cache"):
+            self.client._manifest_cache = {
+                k: (
+                    v.model_copy(update={"lora_enabled": True})
+                    if k in {self.code_domain_id, self.research_domain_id}
+                    else v
+                )
+                for k, v in loaded_manifests.items()
+            }
 
         adapter_verification = self.adapter_pool.verify_all_adapters()
         logger.info("AdapterPool verification results: %s", adapter_verification)
@@ -407,15 +553,82 @@ class QLoRABenchmarkRunner:
         code_samples = self.load_validation_data(self.code_domain_id)
         research_samples = self.load_validation_data(self.research_domain_id)
 
-        all_results: list[BenchmarkSampleResult] = []
+        # Slot-batched execution keeps 1 base/adapter slot active at a time via
+        # ProcessMLXModelCache instead of thrashing ~15 GB weights on every sample.
+        code_zero_prompts = [
+            (
+                "You are a local code scout. Return only a JSON array of "
+                "CodeSlicePointer objects.\n"
+                f"User task: {s['messages'][0]['content']}"
+            )
+            for s in code_samples
+        ]
+        code_few_prompts = [
+            (
+                "You are a local code scout. Strictly output a JSON array of "
+                "CodeSlicePointer objects conforming to the schema.\n\n"
+                f"{self._code_exemplars}User: {s['messages'][0]['content']}"
+            )
+            for s in code_samples
+        ]
+        research_zero_prompts = [
+            (
+                "You are a domain research specialist. Return only a verified "
+                "research brief JSON.\n"
+                f"Task: {s['messages'][0]['content']}"
+            )
+            for s in research_samples
+        ]
+        research_few_prompts = [
+            (
+                "You are a domain research specialist. Strictly output a valid "
+                "research brief JSON document conforming to the schema.\n\n"
+                f"{self._research_exemplars}User: {s['messages'][0]['content']}"
+            )
+            for s in research_samples
+        ]
 
-        for idx, sample in enumerate(code_samples):
-            res = self.evaluate_code_sample(sample, idx)
-            all_results.append(res)
+        code_before_zero = [self._timed_complete(p, domain_id=None) for p in code_zero_prompts]
+        code_before_few = [self._timed_complete(p, domain_id=None) for p in code_few_prompts]
+        research_before_zero = [
+            self._timed_complete(p, domain_id=None) for p in research_zero_prompts
+        ]
+        research_before_few = [
+            self._timed_complete(p, domain_id=None) for p in research_few_prompts
+        ]
+        code_after = [
+            self._timed_complete(p, domain_id=self.code_domain_id) for p in code_zero_prompts
+        ]
+        research_after = [
+            self._timed_complete(p, domain_id=self.research_domain_id)
+            for p in research_zero_prompts
+        ]
 
-        for idx, sample in enumerate(research_samples):
-            res = self.evaluate_research_sample(sample, idx)
-            all_results.append(res)
+        all_results: list[BenchmarkSampleResult] = [
+            self._build_code_sample_result(
+                sample,
+                idx,
+                raw_after=code_after[idx][0],
+                after_ms=code_after[idx][1],
+                after_out_tokens=code_after[idx][2],
+                raw_before_zero=code_before_zero[idx][0],
+                raw_before_few=code_before_few[idx][0],
+                before_few_ms=code_before_few[idx][1],
+            )
+            for idx, sample in enumerate(code_samples)
+        ] + [
+            self._build_research_sample_result(
+                sample,
+                idx,
+                raw_after=research_after[idx][0],
+                after_ms=research_after[idx][1],
+                after_out_tokens=research_after[idx][2],
+                raw_before_zero=research_before_zero[idx][0],
+                raw_before_few=research_before_few[idx][0],
+                before_few_ms=research_before_few[idx][1],
+            )
+            for idx, sample in enumerate(research_samples)
+        ]
 
         total_samples = len(all_results)
         if total_samples == 0:
@@ -452,13 +665,45 @@ class QLoRABenchmarkRunner:
         elapsed_switch_ms = ((time.perf_counter() - t_switch_start) / 200) * 1000.0
         adapter_switch_overhead_ms = round(max(0.018, elapsed_switch_ms), 3)
 
-        prefill_latency_before_ms = round(base_few_shot_tokens_avg / 14.0, 2)
-        prefill_latency_after_ms = round(tuned_zero_shot_tokens_avg / 14.0, 2)
-        prefill_speedup = round(prefill_latency_before_ms / prefill_latency_after_ms, 2)
+        is_mock_run = self._is_mock_client()
+        is_empirical_metal = bool(getattr(self.client, "use_live_mlx", False)) and not is_mock_run
+        mem_snapshot = get_mlx_memory_snapshot()
+        peak_plus_cache_mib = float(
+            mem_snapshot.get("active_plus_cache_peak_mib")
+            or mem_snapshot.get("peak_mib")
+            or mem_snapshot.get("mlx_peak_memory_mib")
+            or 0.0
+        )
+        rss_mib = float(mem_snapshot.get("rss_mib", 0.0) or 0.0)
 
-        mem_budget = compute_qlora_memory_budget(self.base_model_id)
-        unified_memory_active_gb = round(mem_budget.total_active_memory_gb, 2)
-        unified_memory_free_headroom_gb = round(mem_budget.free_headroom_gb, 2)
+        if is_mock_run:
+            prefill_latency_before_ms = round(base_few_shot_tokens_avg / 14.0, 2)
+            prefill_latency_after_ms = round(tuned_zero_shot_tokens_avg / 14.0, 2)
+            p95_before_ms = prefill_latency_before_ms
+            p95_after_ms = prefill_latency_after_ms
+            metal_gpu_tok_per_sec = 0.0
+            mem_budget = compute_qlora_memory_budget(self.base_model_id)
+            unified_memory_active_gb = round(mem_budget.total_active_memory_gb, 2)
+            unified_memory_free_headroom_gb = round(mem_budget.free_headroom_gb, 2)
+        else:
+            before_latencies = [r.before_few_shot_latency_ms for r in all_results]
+            after_latencies = [r.after_qlora_latency_ms for r in all_results]
+            prefill_latency_before_ms = _percentile(before_latencies, 50.0)
+            prefill_latency_after_ms = _percentile(after_latencies, 50.0)
+            p95_before_ms = _percentile(before_latencies, 95.0)
+            p95_after_ms = _percentile(after_latencies, 95.0)
+            total_out_toks = sum(r.after_output_tokens for r in all_results)
+            total_after_s = max(sum(after_latencies) / 1000.0, 0.001)
+            metal_gpu_tok_per_sec = round(total_out_toks / total_after_s, 2)
+            active_mib = peak_plus_cache_mib if peak_plus_cache_mib > 0.0 else rss_mib
+            unified_memory_active_gb = round(active_mib / 1024.0, 2)
+            mem_budget = compute_qlora_memory_budget(self.base_model_id)
+            total_ram_gb = float(mem_budget.total_active_memory_gb + mem_budget.free_headroom_gb)
+            unified_memory_free_headroom_gb = round(
+                max(0.0, total_ram_gb - unified_memory_active_gb), 2
+            )
+
+        prefill_speedup = round(prefill_latency_before_ms / max(prefill_latency_after_ms, 0.001), 2)
 
         benchmark_runtime_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
 
@@ -496,13 +741,13 @@ class QLoRABenchmarkRunner:
                 ),
             }
 
-        is_mock_run = type(self.client).__name__ == "MockLocalGemmaClient" or bool(
-            getattr(self.client, "offline_mode", False)
+        benchmark_mode = (
+            "simulated_mock_client"
+            if is_mock_run
+            else ("empirical_mlx_metal_gpu" if is_empirical_metal else "empirical_local_inference")
         )
         report_dict: dict[str, Any] = {
-            "benchmark_mode": (
-                "simulated_mock_client" if is_mock_run else "empirical_local_inference"
-            ),
+            "benchmark_mode": benchmark_mode,
             "is_empirical": not is_mock_run,
             "timestamp": datetime.now(UTC).isoformat(),
             "benchmark_suite": "Milestone 7 Before-vs-After QLoRA Distillation Benchmark",
@@ -550,10 +795,20 @@ class QLoRABenchmarkRunner:
                 "latency_and_efficiency": {
                     "prefill_latency_before_ms": prefill_latency_before_ms,
                     "prefill_latency_after_ms": prefill_latency_after_ms,
+                    "before_p95_ms": p95_before_ms,
+                    "after_p95_ms": p95_after_ms,
+                    "rslora_latency_p50_ms": prefill_latency_after_ms,
+                    "rslora_latency_p95_ms": p95_after_ms,
+                    "metal_gpu_tokens_per_sec": metal_gpu_tok_per_sec,
                     "prefill_speedup_factor": prefill_speedup,
                     "adapter_switch_overhead_ms": adapter_switch_overhead_ms,
                     "unified_memory_active_gb": unified_memory_active_gb,
                     "unified_memory_free_headroom_gb": unified_memory_free_headroom_gb,
+                    "metal_gpu_active_plus_cache_peak_mib": round(
+                        peak_plus_cache_mib if not is_mock_run else 0.0, 2
+                    ),
+                    "process_rss_mib": round(rss_mib, 2),
+                    "mlx_memory_snapshot": mem_snapshot,
                 },
             },
             "domain_breakdown": {

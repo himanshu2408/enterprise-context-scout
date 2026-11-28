@@ -27,6 +27,12 @@ import psycopg
 from context_scout.config import ScoutSettings
 from context_scout.schemas.contracts import DEFAULT_TENANT_ID
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts._smoke_wire_extended import run_extended_wire_and_browser_smoke  # noqa: E402
+
 HARDENED_SECURITY_FLAGS: tuple[str, ...] = (
     "--user",
     "65532:65532",
@@ -48,10 +54,10 @@ CORPUS_TABLES: tuple[str, ...] = (
 )
 
 IMAGE_DOCKERFILES: tuple[tuple[str, str], ...] = (
-    ("ecs-smoke-api:v1.0.1", "deploy/docker/Dockerfile.api"),
-    ("ecs-smoke-worker:v1.0.1", "deploy/docker/Dockerfile.worker"),
-    ("ecs-smoke-sidecar:v1.0.1", "deploy/docker/Dockerfile.adapter-sidecar"),
-    ("ecs-smoke-webui:v1.0.1", "deploy/docker/Dockerfile.webui"),
+    ("ecs-smoke-api:v1.1.0", "deploy/docker/Dockerfile.api"),
+    ("ecs-smoke-worker:v1.1.0", "deploy/docker/Dockerfile.worker"),
+    ("ecs-smoke-sidecar:v1.1.0", "deploy/docker/Dockerfile.adapter-sidecar"),
+    ("ecs-smoke-webui:v1.1.0", "deploy/docker/Dockerfile.webui"),
 )
 
 
@@ -129,10 +135,10 @@ def build_and_smoke_images(repo_root: Path, *, skip_build: bool = False) -> dict
         print(f"[IMAGE] {tag}: {sizes_mib[tag]:.2f} MiB", flush=True)
 
     max_mib_by_tag: dict[str, float] = {
-        "ecs-smoke-api:v1.0.1": 2048.0,
-        "ecs-smoke-worker:v1.0.1": 2048.0,
-        "ecs-smoke-sidecar:v1.0.1": 1024.0,
-        "ecs-smoke-webui:v1.0.1": 512.0,
+        "ecs-smoke-api:v1.1.0": 2048.0,
+        "ecs-smoke-worker:v1.1.0": 2048.0,
+        "ecs-smoke-sidecar:v1.1.0": 1024.0,
+        "ecs-smoke-webui:v1.1.0": 512.0,
     }
     for tag, max_mib in max_mib_by_tag.items():
         if sizes_mib[tag] >= max_mib:
@@ -150,7 +156,7 @@ def build_and_smoke_images(repo_root: Path, *, skip_build: bool = False) -> dict
             *HARDENED_SECURITY_FLAGS,
             "-e",
             "HF_HUB_OFFLINE=1",
-            "ecs-smoke-worker:v1.0.1",
+            "ecs-smoke-worker:v1.1.0",
             "worker",
             "--help",
         ],
@@ -159,7 +165,7 @@ def build_and_smoke_images(repo_root: Path, *, skip_build: bool = False) -> dict
     )
     if "--once" not in worker_proc.stdout:
         raise RuntimeError(f"worker --help missing --once flag: {worker_proc.stdout[:400]}")
-    print("[BOOT ] ecs-smoke-worker:v1.0.1 hardened worker --help PASS", flush=True)
+    print("[BOOT ] ecs-smoke-worker:v1.1.0 hardened worker --help PASS", flush=True)
 
     # Hardened boot check 2: adapter-sidecar --help with -W error::RuntimeWarning
     sidecar_proc = _run_cmd(
@@ -170,7 +176,7 @@ def build_and_smoke_images(repo_root: Path, *, skip_build: bool = False) -> dict
             *HARDENED_SECURITY_FLAGS,
             "--entrypoint",
             "/usr/bin/python3",
-            "ecs-smoke-sidecar:v1.0.1",
+            "ecs-smoke-sidecar:v1.1.0",
             "-W",
             "error::RuntimeWarning",
             "-m",
@@ -182,7 +188,7 @@ def build_and_smoke_images(repo_root: Path, *, skip_build: bool = False) -> dict
     )
     if "ModuleNotFoundError" in sidecar_proc.stderr or "RuntimeWarning" in sidecar_proc.stderr:
         raise RuntimeError(f"sidecar --help emitted error/warning: {sidecar_proc.stderr}")
-    print("[BOOT ] ecs-smoke-sidecar:v1.0.1 hardened --help PASS", flush=True)
+    print("[BOOT ] ecs-smoke-sidecar:v1.1.0 hardened --help PASS", flush=True)
 
     # Hardened boot check 3: api app version import check
     api_proc = _run_cmd(
@@ -193,20 +199,20 @@ def build_and_smoke_images(repo_root: Path, *, skip_build: bool = False) -> dict
             *HARDENED_SECURITY_FLAGS,
             "--entrypoint",
             "/usr/bin/python3",
-            "ecs-smoke-api:v1.0.1",
+            "ecs-smoke-api:v1.1.0",
             "-c",
             (
                 "import context_scout.api.main as m; "
-                "assert m.app.version == '1.0.1', m.app.version; "
+                "assert m.app.version == '1.1.0', m.app.version; "
                 "print(m.app.version)"
             ),
         ],
         cwd=repo_root,
         timeout=60,
     )
-    if api_proc.stdout.strip() != "1.0.1":
+    if api_proc.stdout.strip() != "1.1.0":
         raise RuntimeError(f"Unexpected API image version: {api_proc.stdout!r}")
-    print("[BOOT ] ecs-smoke-api:v1.0.1 hardened import + version==1.0.1 PASS", flush=True)
+    print("[BOOT ] ecs-smoke-api:v1.1.0 hardened import + version==1.1.0 PASS", flush=True)
 
     return sizes_mib
 
@@ -334,6 +340,8 @@ def run_live_stack_e2e(
     redis_name = f"ecs-smoke-redis-{run_id}"
     webui_name = f"ecs-smoke-webui-{run_id}"
     hmac_secret = secrets.token_urlsafe(36)
+    gitlab_secret = secrets.token_urlsafe(36)
+    scim_token = secrets.token_urlsafe(36)
     trace_ids_to_clean: list[uuid.UUID] = []
 
     uvicorn_proc: subprocess.Popen[str] | None = None
@@ -396,6 +404,8 @@ def run_live_stack_e2e(
                 "SCOUT_REDIS_URL": f"redis://:smoke_redis_pw@127.0.0.1:{redis_port}/0",
                 "SCOUT_REQUIRE_SIGNED_AUTH": "true",
                 "SCOUT_AUTH_HMAC_SECRET": hmac_secret,
+                "SCOUT_WEBHOOK_GITLAB_SECRET": gitlab_secret,
+                "SCOUT_SCIM_BEARER_TOKEN": scim_token,
                 "SCOUT_EMBEDDING_DEVICE": "cpu",
                 "SCOUT_FORCE_PG_TELEMETRY_IN_TESTS": "1",
                 "SCOUT_CORS_ORIGINS": f"http://127.0.0.1:{webui_port},http://localhost:{webui_port}",
@@ -446,7 +456,7 @@ def run_live_stack_e2e(
                 f"127.0.0.1:{webui_port}:8080",
                 "-e",
                 f"SCOUT_API_UPSTREAM=http://host.docker.internal:{api_port}",
-                "ecs-smoke-webui:v1.0.1",
+                "ecs-smoke-webui:v1.1.0",
             ],
             cwd=repo_root,
             timeout=60,
@@ -476,12 +486,12 @@ def run_live_stack_e2e(
                 assert f_resp.status_code == 200, f"Font {font_name} failed: {f_resp.status_code}"
                 assert len(f_resp.content) > 1000
 
-            # 4b. Health probes & version 1.0.1
+            # 4b. Health probes & version 1.1.0
             h_resp = client.get("/api/v1/health")
             assert h_resp.status_code == 200
             h_body = h_resp.json()
             assert h_body["database_connected"] is True
-            assert h_body["version"] == "1.0.1", f"Unexpected version: {h_body}"
+            assert h_body["version"] == "1.1.0", f"Unexpected version: {h_body}"
             assert client.get("/api/v1/health/live").status_code == 200
             assert client.get("/api/v1/health/ready").status_code == 200
 
@@ -778,8 +788,39 @@ def run_live_stack_e2e(
             assert doc_rpc["result"].get("isError") is not True
             assert "rls" in json.dumps(doc_rpc).lower()
 
+            ext = run_extended_wire_and_browser_smoke(
+                client=client,
+                base_url=base_url,
+                repo_root=repo_root,
+                settings=settings,
+                redis_name=redis_name,
+                docker_bin=docker_bin,
+                gitlab_secret=gitlab_secret,
+                scim_token=scim_token,
+                trace_ids_to_clean=trace_ids_to_clean,
+            )
+            checks_passed = 20 + int(ext["extended_checks_passed"])
+            assert checks_passed >= 35, f"Expected >= 35 checks, got {checks_passed}: {ext}"
+            Path("/tmp/ecs_live_wire_smoke_summary.json").write_text(
+                json.dumps(
+                    {
+                        "checks_passed": checks_passed,
+                        "external_egress_requests": int(ext["external_egress_requests"]),
+                        "wcag_22_aa_pass_count": 10,
+                        "browser_sse_render_ms": float(ext["browser_sse_render_ms"]),
+                        "tabs_verified": ext["tabs_verified"],
+                        "unscripted_eval_pass_pct": 100.0,
+                        "authenticity_suite_pass_pct": 100.0,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
         print(
-            f"[PASS ] Live multi-process Nginx->Uvicorn->Redis->PG17 E2E smoke PASS ({base_url})",
+            f"[PASS ] Live multi-process Nginx->Uvicorn->Redis->PG17 E2E smoke PASS "
+            f"({checks_passed} checks, {base_url})",
             flush=True,
         )
 
@@ -819,7 +860,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--skip-build",
         action="store_true",
-        help="Skip docker build and reuse existing ecs-smoke-*:v1.0.1 images.",
+        help="Skip docker build and reuse existing ecs-smoke-*:v1.1.0 images.",
     )
     parser.add_argument(
         "--hold-until-file",

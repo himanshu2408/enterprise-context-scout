@@ -823,6 +823,60 @@ class PreFlightSyntaxClosureMixin:
 
         return False
 
+    def _is_valid_wrapped_or_parent_slice(
+        self,
+        *,
+        parser_obj: Any,
+        wrapped_src: str,
+        slice_item: VerbatimCodeSlice,
+        bound_repo: Any | None,
+        principal: Any | None,
+        domain_id: str | None,
+    ) -> bool:
+        """Accepts valid class-body or elided slices whose lines match an error-free parent file."""
+        wrap_tree = parser_obj.parse(wrapped_src.encode("utf-8"))
+        if not wrap_tree.root_node.has_error:
+            return True
+        if bound_repo is None:
+            return False
+        b_repo = (
+            bound_repo
+            if isinstance(bound_repo, BoundGraphRepository)
+            else BoundGraphRepository(bound_repo)
+        )
+        p_ctx = self._resolve_principal(principal)
+        dom = domain_id or ScoutSettings().default_domain_id
+        parent_files = b_repo.get_code_files_by_paths(p_ctx, dom, [slice_item.file_path])
+        if not parent_files:
+            return False
+        p_raw = parent_files[0].raw_content
+        p_lines = p_raw.splitlines()
+        raw_slice_lines = slice_item.verbatim_code_with_lines.splitlines()
+        has_elision = any("elided" in ln or "...  # [lines " in ln for ln in raw_slice_lines)
+        is_subfile_or_elided = (
+            slice_item.start_line > 1 or slice_item.end_line < len(p_lines) or has_elision
+        )
+        if not is_subfile_or_elided:
+            return False
+        checked_any = False
+        for raw_ln in raw_slice_lines:
+            if re.match(r"^\s*\.\.\.\s*\|", raw_ln):
+                continue
+            lm = re.match(r"^\s*(\d+)\s*\|\s?(.*)$", raw_ln)
+            if not lm:
+                continue
+            checked_any = True
+            ln_no = int(lm.group(1))
+            txt_part = lm.group(2).split("...  # [lines ", 1)[0].split("/* ... elided", 1)[0]
+            if not (
+                1 <= ln_no <= len(p_lines) and p_lines[ln_no - 1].rstrip() == txt_part.rstrip()
+            ):
+                return False
+        if not checked_any:
+            return False
+        p_tree = parser_obj.parse(p_raw.encode("utf-8"))
+        return not p_tree.root_node.has_error
+
     def check_ast_syntax(
         self,
         code_slices: list[VerbatimCodeSlice],
@@ -908,62 +962,41 @@ class PreFlightSyntaxClosureMixin:
             if not has_error and not is_partial_window:
                 ext = Path(s.file_path).suffix.lower()
                 code_b = cleaned_code.encode("utf-8")
-                if ext in (".py",) and py_parser is not None:
-                    tree = py_parser.parse(code_b)
-                    if tree.root_node.has_error:
-                        # Indented class members (fields, properties, methods) or slicer-elided
-                        # skeletons are syntactically valid inside a class body.
-                        wrapped_ok = False
-                        indented = "\n".join(
-                            f"    {ln}" if ln.strip() else "" for ln in cleaned_code.splitlines()
+                py_indented = "\n".join(
+                    f"    {ln}" if ln.strip() else "" for ln in cleaned_code.splitlines()
+                )
+                py_wrapped = f"class _SliceWrap:\n{py_indented}\n"
+                ts_wrapped = f"class _SliceWrap {{\n{cleaned_code}\n}}"
+                lang_spec = (
+                    (py_parser, py_wrapped, "Tree-sitter Python parser reported syntax error")
+                    if ext in (".py",) and py_parser is not None
+                    else (
+                        (
+                            ts_parser,
+                            ts_wrapped,
+                            "Tree-sitter TypeScript parser reported syntax error",
                         )
-                        wrap_tree = py_parser.parse(f"class _SliceWrap:\n{indented}\n".encode())
-                        if not wrap_tree.root_node.has_error:
-                            wrapped_ok = True
-                        elif bound_repo is not None:
-                            b_repo = (
-                                bound_repo
-                                if isinstance(bound_repo, BoundGraphRepository)
-                                else BoundGraphRepository(bound_repo)
-                            )
-                            p_ctx = self._resolve_principal(principal)
-                            dom = domain_id or ScoutSettings().default_domain_id
-                            parent_files = b_repo.get_code_files_by_paths(p_ctx, dom, [s.file_path])
-                            if parent_files:
-                                p_raw = parent_files[0].raw_content
-                                p_lines = p_raw.splitlines()
-                                # Only accept sub-file context-window slices whose lines match
-                                # a verified parent module that itself parses with 0 AST errors.
-                                is_subfile = s.start_line > 1 or s.end_line < len(p_lines)
-                                slice_matches_parent = True
-                                for raw_ln in s.verbatim_code_with_lines.splitlines():
-                                    lm = re.match(r"^\s*(\d+)\s*\|\s?(.*)$", raw_ln)
-                                    if not lm:
-                                        continue
-                                    ln_no = int(lm.group(1))
-                                    txt_part = lm.group(2).split("...  # [lines ", 1)[0]
-                                    if not (
-                                        1 <= ln_no <= len(p_lines)
-                                        and p_lines[ln_no - 1].rstrip() == txt_part.rstrip()
-                                    ):
-                                        slice_matches_parent = False
-                                        break
-                                if is_subfile and slice_matches_parent:
-                                    p_tree = py_parser.parse(p_raw.encode("utf-8"))
-                                    wrapped_ok = not p_tree.root_node.has_error
-                        if not wrapped_ok:
-                            has_error = True
-                            err_msg = "Tree-sitter Python parser reported syntax error"
-                elif ext in (".ts", ".js") and ts_parser is not None:
-                    tree = ts_parser.parse(code_b)
-                    if tree.root_node.has_error:
+                        if ext in (".ts", ".js") and ts_parser is not None
+                        else (
+                            (tsx_parser, ts_wrapped, "Tree-sitter TSX parser reported syntax error")
+                            if ext in (".tsx", ".jsx") and tsx_parser is not None
+                            else None
+                        )
+                    )
+                )
+                if lang_spec is not None:
+                    parser_obj, wrapped_src, parse_err_msg = lang_spec
+                    tree = parser_obj.parse(code_b)
+                    if tree.root_node.has_error and not self._is_valid_wrapped_or_parent_slice(
+                        parser_obj=parser_obj,
+                        wrapped_src=wrapped_src,
+                        slice_item=s,
+                        bound_repo=bound_repo,
+                        principal=principal,
+                        domain_id=domain_id,
+                    ):
                         has_error = True
-                        err_msg = "Tree-sitter TypeScript parser reported syntax error"
-                elif ext in (".tsx", ".jsx") and tsx_parser is not None:
-                    tree = tsx_parser.parse(code_b)
-                    if tree.root_node.has_error:
-                        has_error = True
-                        err_msg = "Tree-sitter TSX parser reported syntax error"
+                        err_msg = parse_err_msg
             if has_error:
                 ident = s.qualified_symbol or s.file_path
                 diag_msg = f"MALFORMED_SYNTAX in {s.file_path} ({ident}): {err_msg}"

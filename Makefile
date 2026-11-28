@@ -1,7 +1,7 @@
-.PHONY: install lint format-check typecheck test-fast test-full test-ui iac-verify demo-seed verify-backend ci
+.PHONY: install lint format-check typecheck test-fast test-full test-ui iac-verify demo-seed verify-backend baseline-capture baseline-compare ci
 
 PY_DIRS := src tests scripts examples
-STRICT_MYPY_TARGETS := src tests scripts/ci_pytest_shard.py scripts/run_test_batches.py scripts/generate_aibom.py scripts/clean_and_enrich_corpus.py scripts/smoke_e2e_live_stack.py
+STRICT_MYPY_TARGETS := src tests scripts examples
 PER_FILE_TIMEOUT_S := 120
 
 define _TEST_FULL_PY
@@ -102,5 +102,11 @@ demo-seed:
 
 verify-backend:
 	uv run context-scout verify-backend --postgres --fail-under-threshold
+
+baseline-capture:
+	SCOUT_ALLOW_EXTERNAL_CLOUD_EGRESS=false CONTEXT_SCOUT_USE_LIVE_MLX=1 uv run python scripts/enterprise_baseline.py run --capture-only
+
+baseline-compare:
+	SCOUT_ALLOW_EXTERNAL_CLOUD_EGRESS=false CONTEXT_SCOUT_USE_LIVE_MLX=1 uv run python scripts/enterprise_baseline.py run --compare-previous --enforce-slas --require-empirical-m7
 
 ci: lint format-check typecheck test-fast test-ui

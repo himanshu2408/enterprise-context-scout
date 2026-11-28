@@ -319,6 +319,25 @@ def _git_blob_sha(content: str) -> str:
     return hashlib.sha1(header + raw).hexdigest()
 
 
+def _discover_code_arch_disk_files(repo_root: Path) -> list[tuple[Path, str]]:
+    """Returns `(path, language)` pairs for all code_architecture_scout tracked files."""
+    files: list[tuple[Path, str]] = []
+    for py_file in sorted((repo_root / "src" / "context_scout").rglob("*.py")):
+        if py_file.is_file() and "__pycache__" not in py_file.parts:
+            files.append((py_file, "python"))
+    tf_root = repo_root / "deploy" / "terraform"
+    if tf_root.is_dir():
+        for tf_file in sorted(tf_root.rglob("*.tf")):
+            if tf_file.is_file() and ".terraform" not in tf_file.parts:
+                files.append((tf_file, "terraform"))
+    helm_root = repo_root / "deploy" / "helm" / "context-scout"
+    if helm_root.is_dir():
+        for yaml_file in sorted(helm_root.rglob("*.yaml")):
+            if yaml_file.is_file():
+                files.append((yaml_file, "yaml"))
+    return files
+
+
 def _detect_code_arch_drift(
     conn: psycopg.Connection[tuple[object, ...]],
     repo_root: Path,
@@ -331,12 +350,12 @@ def _detect_code_arch_drift(
             "WHERE domain_id = 'code_architecture_scout' AND repo_name = 'enterprise-context-scout'"
         ).fetchall()
     }
-    disk_files = sorted((repo_root / "src" / "context_scout").rglob("*.py"))
+    disk_files = _discover_code_arch_disk_files(repo_root)
     disk_blobs = {
-        py_file.relative_to(repo_root).as_posix(): _git_blob_sha(
-            py_file.read_text(encoding="utf-8", errors="replace")
+        disk_path.relative_to(repo_root).as_posix(): _git_blob_sha(
+            disk_path.read_text(encoding="utf-8", errors="replace")
         )
-        for py_file in disk_files
+        for disk_path, _lang in disk_files
     }
     deleted_paths = set(db_blobs) - set(disk_blobs)
     stale_or_new = {rel for rel, sha in disk_blobs.items() if db_blobs.get(rel) != sha}
@@ -361,9 +380,14 @@ def _seed_code_architecture_scout(
 
     existing_paths = db_paths - set(purge_paths)
     extractor = ASTExtractor()
-    all_files = sorted((repo_root / "src" / "context_scout").rglob("*.py"))
+    all_files = _discover_code_arch_disk_files(repo_root)
     commit_sha = hashlib.sha1(b"m0-03-code-arch-seed").hexdigest()[:40]
-    scopes = ["public_eng", "repo:code_architecture_scout"]
+    scopes = [
+        "public",
+        "public_eng",
+        "repo:code_architecture_scout",
+        "domain:code_architecture_scout",
+    ]
 
     global_symbol_map: dict[str, UUID] = {}
     short_name_map: dict[str, list[UUID]] = defaultdict(list)
@@ -378,11 +402,11 @@ def _seed_code_architecture_scout(
 
     parsed_files: list[tuple[list[Any], dict[str, UUID]]] = []
 
-    for py_file in all_files:
-        rel_path = py_file.relative_to(repo_root).as_posix()
+    for disk_file, lang in all_files:
+        rel_path = disk_file.relative_to(repo_root).as_posix()
         if rel_path in existing_paths:
             continue
-        raw_content = py_file.read_text(encoding="utf-8", errors="replace")
+        raw_content = disk_file.read_text(encoding="utf-8", errors="replace")
         file_id = uuid5(NAMESPACE_URL, f"{domain_id}:{rel_path}")
         file_rec = CodeFileRecord(
             file_id=file_id,
@@ -391,14 +415,17 @@ def _seed_code_architecture_scout(
             file_path=rel_path,
             git_commit_sha=commit_sha,
             git_blob_sha=_git_blob_sha(raw_content),
-            language="python",
+            language=lang,
             allowed_scopes=scopes,
             raw_content=raw_content,
-            line_count=len(raw_content.splitlines()),
+            line_count=max(1, len(raw_content.splitlines())),
         )
         repo.insert_code_file(conn, file_rec)
 
-        symbols, edges = extractor.parse_source(raw_content, "python", file_path=rel_path)
+        try:
+            symbols, edges = extractor.parse_source(raw_content, lang, file_path=rel_path)
+        except Exception:
+            symbols, edges = [], []
         file_sym_map: dict[str, UUID] = {}
         for parsed_sym in symbols:
             sym_id = uuid5(

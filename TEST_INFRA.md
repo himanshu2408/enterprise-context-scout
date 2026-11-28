@@ -1,8 +1,8 @@
-# Dual-Track E2E Test Infrastructure & Statistical Evaluation Specification (`v1.0.1`)
+# Dual-Track E2E Test Infrastructure & Statistical Evaluation Specification (`v1.1.0`)
 
-> **Document Version:** `1.0.1`  
-> **Target System:** Enterprise Context Scout (`v1.0.1`)  
-> **Last Updated:** 2026-11-28  
+> **Document Version:** `1.1.0`  
+> **Target System:** Enterprise Context Scout (`v1.1.0`)  
+> **Last Updated:** 2026-11-29  
 > **Standard:** Zero-skip verification (`0 failed, 0 skipped`) with exact Wilson / Clopper-Pearson confidence bounds and zero synthetic-as-production misrepresentation
 
 ---
@@ -16,13 +16,13 @@ Enterprise Context Scout enforces a zero-skip, multi-layer verification pyramid 
 1. **Zero-Skip & Zero-Fake-Fallback Integrity:** Tests never bypass PostgreSQL RLS via mocks in live database gates, never skip suites via `-k "not ..."`, and never weaken assertions to turn CI green.
 2. **Strict Tenant Isolation in Shared-State Tests:** Every database integration test provisions unique per-test `tenant_id` UUIDs (never mutating `DEFAULT_TENANT_ID`) and runs canary checks confirming cleanup leaves unrelated rows untouched.
 3. **Dual-Track Methodology:**
-   - **Deterministic Engineering Track:** `85` Python `pytest` modules (`1099` `-m "not live"` tests + `2` live Metal GPU MLX semantic evals) + `11` TypeScript `vitest` suites (`83` tests) covering `23/23` PG17 `FORCE RLS` tables (`0001`–`0024`), 12-language AST/SCIP parsers, transitive connector ACLs, `<60s` artifact purge, 3-graph ADK orchestration, BYO-LLM/multi-LoRA safety, 60-case headless backend & Stateless HTTP MCP middleware authenticity, `OWASP ASI01`–`ASI10`, Schemathesis OpenAPI fuzzing, live 4-container E2E stack (`scripts/smoke_e2e_live_stack.py`), and PITR DR.
+   - **Deterministic Engineering Track:** `89` Python `pytest` modules (`1132` `-m "not live"` tests + `90` live Metal GPU & open-access arXiv tests) + `11` TypeScript `vitest` suites (`83` tests) covering `23/23` PG17 `FORCE RLS` tables (`0001`–`0024`), 12-language AST/SCIP parsers, transitive connector ACLs, `<60s` artifact purge, 3-graph ADK orchestration, BYO-LLM/multi-LoRA safety, 60-case live Metal GPU `verify-backend` middleware authenticity, `OWASP ASI01`–`ASI10`, Schemathesis & Hypothesis fuzzing, `41`-check live 4-container + headless Chromium CDP smoke (`scripts/smoke_e2e_live_stack.py`), concurrent soak & PITR DR.
    - **Statistical Evaluation Track:** Exact 95% Wilson and Clopper-Pearson confidence bounds across retrieval recall, citation faithfulness, 10K-page wiki freshness/conflict resolution, token economics, and mutation kill rates.
 4. **Claim Hygiene:** Every reported rate includes raw counts ($k / N$), confidence interval, execution environment, and explicit disclosure of synthetic vs. real public corpora.
 
 ---
 
-## 2. Verification Pyramid & Suite Layout (`v1.0.1`)
+## 2. Verification Pyramid & Suite Layout (`v1.1.0`)
 
 ```text
 enterprise-context-scout/
@@ -35,9 +35,11 @@ enterprise-context-scout/
 │   ├── datasets/                                  # EVAL-01..EVAL-05 (unanswerable, stale, collision, answerable, BPE token A/B)
 │   └── scale_ladder/fixtures.py                   # Scale Ladder Tiers 1–3 (10 / 100 / 500 repos)
 ├── scripts/
-│   ├── run_test_batches.py                        # Parallel 15-batch full pytest orchestrator
-│   └── smoke_e2e_live_stack.py                    # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 E2E smoke
-├── tests/                                         # 85 Python test modules (1099 `-m "not live"` + live MLX tests)
+│   ├── enterprise_baseline.py                     # 10-dimension baseline capture, longitudinal diff & SLA CLI
+│   ├── run_test_batches.py                        # Parallel 18-batch full pytest orchestrator
+│   └── smoke_e2e_live_stack.py                    # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 & CDP smoke
+├── tests/                                         # 89 Python test modules (1132 `-m "not live"` + 90 live tests)
+│   ├── e2e/                                       # Live CLI/worker E2E & concurrent soak + chaos failover suites
 │   ├── test_backend_middleware_authenticity.py    # 60-case 5-category backend & Stateless HTTP MCP middleware suite
 │   ├── test_m1_alembic_rls_pools.py               # Alembic 0001–0024, Squawk PG17, 23/23 FORCE RLS
 │   ├── test_postgres_rls_live.py                  # Live PG17 cross-tenant isolation & HNSW iterative scan
@@ -51,7 +53,9 @@ enterprise-context-scout/
 │   ├── test_l9_mixed_tenant_50_sse_mcp_concurrency.py # 50 concurrent mixed-tenant SSE + MCP sessions
 │   ├── test_m6_01_containers_helm_tf_aibom.py     # Containers, Helm, 4-cloud Terraform parity, 544-component AI-BOM
 │   ├── test_m6_02_pitr_reconciler_and_chaos_dr.py # Redis quota failover, vLLM outage fallback, PITR DR
-│   └── test_release_readiness_and_seed_demo.py    # 1.0.1 version alignment, seed-demo, tracked-file hygiene
+│   ├── test_enterprise_baseline_ledger.py         # 10-dimension EnterpriseBaselineSnapshot schema, diff & SLA checks
+│   ├── test_property_invariants_fuzz.py           # Hypothesis property-based invariants (RRF, HTML5 guard, slicer, pricing)
+│   └── test_release_readiness_and_seed_demo.py    # 1.1.0 version alignment, seed-demo, tracked-file hygiene
 └── web-ui/src/__tests__/                          # 11 Vitest suites (83 tests, incl. WCAG 2.2 AA axe audit)
 ```
 
@@ -60,9 +64,10 @@ enterprise-context-scout/
 ## 3. Primary Verification Commands
 
 ```bash
-# 1. Full zero-skip verification gate (ruff, mypy --strict, Squawk PG17, 15-batch pytest, web-ui)
+# 1. Full zero-skip verification gate & 10-dimension enterprise baseline comparison
 uv run python scripts/run_test_batches.py --mode full --workers 4
 uv run python scripts/smoke_e2e_live_stack.py
+uv run python scripts/enterprise_baseline.py verify --enforce-slas --require-empirical-m7
 bash .agents/skills/gate-verify/scripts/run_compact_gates.sh --scope all
 
 # 2. Headless backend & Stateless HTTP MCP middleware authenticity suite (60 cases, 5 categories)
@@ -121,7 +126,7 @@ npm --prefix web-ui run lint && npm --prefix web-ui run typecheck && npm --prefi
 ## 6. Quality & Release Gates
 
 All release candidates must pass [`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) gates `L1`–`L12`:
-1. `uv run ruff check src tests scripts evals examples && uv run ruff format --check src tests scripts evals examples && uv run mypy --strict src tests scripts/ci_pytest_shard.py scripts/run_test_batches.py scripts/generate_aibom.py scripts/clean_and_enrich_corpus.py scripts/smoke_e2e_live_stack.py` (`0` errors).
+1. `uv run ruff check src tests scripts evals examples && uv run ruff format --check src tests scripts evals examples && uv run mypy --strict src tests scripts examples` (`0` errors across `408` mypy strict files).
 2. `squawk --pg-version=17.0` (`0` DDL lock violations across Alembic `0002`–`0024`) and `23/23` PG17 `FORCE RLS` catalog verification.
-3. Full zero-skip 15-batch `pytest` (`uv run python scripts/run_test_batches.py --mode full --workers 4`) + `web-ui` lint/typecheck/vitest/build + live container smoke (`scripts/smoke_e2e_live_stack.py`).
+3. Full zero-skip 18-batch `pytest` (`uv run python scripts/run_test_batches.py --mode full --workers 4`) + `web-ui` lint/typecheck/vitest/build + live container/CDP smoke (`scripts/smoke_e2e_live_stack.py`).
 4. Zero internal build-scaffolding identifiers across all tracked files (`tests/test_release_readiness_and_seed_demo.py::test_tracked_files_contain_zero_internal_build_scaffolding_identifiers`).
