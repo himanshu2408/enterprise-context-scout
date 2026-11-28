@@ -160,3 +160,59 @@ def test_parallel_bootstrap_preserves_active_eval_domain_under_advisory_lock(
     finally:
         with psycopg.connect(settings.db_admin_url) as conn:
             cleanup_ephemeral_pg_domain(conn, active_eval)
+
+
+def test_cleanup_ephemeral_domain_preserves_tenant_audit_hash_chain() -> None:
+    """PR-9 (ECS-193): domain_ids cleanup must never punch holes in per-tenant audit_events."""
+    from tests.fixtures.pg_isolation import cleanup_pg_tenants_and_eval_domains
+
+    from context_scout.db.session import PoolRole, RLSConnectionManager
+    from context_scout.schemas.contracts import PrincipalContext, RoleType
+    from context_scout.security.audit_chain import AuditEventChainService
+
+    settings = ScoutSettings()
+    iso_tenant = uuid.uuid4()
+    eval_dom = make_ephemeral_pg_domain_id("audit_chain_canary")
+    principal = PrincipalContext(
+        user_id="audit_canary",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=["audit:compliance", "public", f"domain:{eval_dom}"],
+        tenant_id=iso_tenant,
+    )
+    mgr = RLSConnectionManager(settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION)
+    audit_repo = AuditEventChainService(connection_manager=mgr)
+    try:
+        with psycopg.connect(settings.db_admin_url) as admin_conn:
+            create_ephemeral_pg_domain(admin_conn, domain_id=eval_dom, tenant_id=iso_tenant)
+
+        audit_repo.record_event(
+            principal=principal,
+            domain_id="code_architecture_scout",
+            event_type="scout.query",
+            resource_uri="domain://code_architecture_scout",
+        )
+        audit_repo.record_event(
+            principal=principal,
+            domain_id=eval_dom,
+            event_type="scout.query",
+            resource_uri=f"domain://{eval_dom}",
+        )
+        audit_repo.record_event(
+            principal=principal,
+            domain_id="code_architecture_scout",
+            event_type="scout.query",
+            resource_uri="domain://code_architecture_scout",
+        )
+
+        with psycopg.connect(settings.db_admin_url) as admin_conn:
+            deleted = cleanup_ephemeral_pg_domain(admin_conn, eval_dom)
+            assert deleted["domain_packs"] == 1
+            assert deleted["audit_events"] == 0
+
+        report = audit_repo.verify_chain_integrity(principal)
+        assert report.valid is True, report.reason
+        assert report.checked_count == 3
+    finally:
+        mgr.close()
+        with psycopg.connect(settings.db_admin_url) as admin_conn:
+            cleanup_pg_tenants_and_eval_domains(admin_conn, tenant_ids=(iso_tenant,))

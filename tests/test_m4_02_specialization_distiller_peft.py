@@ -1686,12 +1686,12 @@ class TestM402ASTHygieneAndSecurity:
 
     @pytest.mark.postgres
     def test_tuning_modules_ast_hygiene(self) -> None:
-        targets = (
-            REPO_ROOT / "src" / "context_scout" / "tuning" / "specialization_compiler.py",
-            REPO_ROOT / "src" / "context_scout" / "tuning" / "teacher_distiller.py",
-            REPO_ROOT / "src" / "context_scout" / "tuning" / "train_peft_lora.py",
-            REPO_ROOT / "src" / "context_scout" / "tuning" / "train_mlx_lora.py",
+        targets = tuple(
+            p
+            for p in sorted((REPO_ROOT / "src" / "context_scout" / "tuning").rglob("*.py"))
+            if "__pycache__" not in p.parts
         )
+        assert len(targets) >= 12
         for py_path in targets:
             src_text = py_path.read_text(encoding="utf-8")
             assert "<start_of_turn>" not in src_text

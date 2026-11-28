@@ -210,7 +210,7 @@ def test_unhydratable_pointer_abstains_cleanly_without_placeholder_sha() -> None
             seen_commit_shas.append(sl.git_commit_sha)
         return real_validate(*args, **kwargs)
 
-    wf.validator.validate = _spy_validate  # type: ignore[method-assign]
+    wf.validator.validate = _spy_validate
     res = wf.run(
         user_prompt="Inspect GhostHandler in src/does_not_exist/ghost.py",
         principal=principal,
@@ -764,29 +764,46 @@ def test_pr7_evals_consolidation_and_bloat_retirement() -> None:
     assert roadmap.stat().st_size < 5120
 
 
-def test_pr8_decomposed_modules_stay_under_1200_loc() -> None:
-    """PR-8 (ECS-164..170): Every module in decomposed packages stays <= 1,200 LOC."""
+def test_all_src_modules_stay_under_1200_loc() -> None:
+    """PR-8/PR-9 (ECS-164..191): Every module under src/ (excl. alembic versions) <= 1,200 LOC."""
     src_pkg = REPO_ROOT / "src" / "context_scout"
     oversized: list[str] = []
     checked_count = 0
-    for sub in ("db", "security", "ops", "retrieval", "ast_engine"):
-        for py_path in sorted((src_pkg / sub).rglob("*.py")):
-            if "migrations" in py_path.parts and "versions" in py_path.parts:
-                continue
-            if "__pycache__" in py_path.parts:
-                continue
-            checked_count += 1
-            loc = len(py_path.read_text(encoding="utf-8").splitlines())
-            if loc > 1200:
-                oversized.append(f"{py_path.relative_to(REPO_ROOT).as_posix()}: {loc} LOC")
+    for py_path in sorted(src_pkg.rglob("*.py")):
+        if "migrations" in py_path.parts and "versions" in py_path.parts:
+            continue
+        if "__pycache__" in py_path.parts:
+            continue
+        checked_count += 1
+        loc = len(py_path.read_text(encoding="utf-8").splitlines())
+        if loc > 1200:
+            oversized.append(f"{py_path.relative_to(REPO_ROOT).as_posix()}: {loc} LOC")
 
-    assert checked_count >= 40
+    assert checked_count >= 120
     assert oversized == [], "Modules exceeding 1,200 LOC cap:\n" + "\n".join(oversized)
 
-    # Verify 100% backward-compatible public imports across all 6 facades
+    # Verify 100% backward-compatible public imports across all PR-8 & PR-9 facades
+    from context_scout.agents.gemini_executor import GeminiImplementationExecutor
+    from context_scout.agents.intent_router import QueryIntentClassifier
+    from context_scout.agents.open_weights_vllm_executor import OpenWeightsVLLMExecutor
+    from context_scout.agents.preflight_gate import BoundGraphRepository, PreFlightValidator
+    from context_scout.agents.scout_workflow import (
+        FederatedScoutCoordinator,
+        LocalGemmaClient,
+        ScoutWorkflow,
+    )
     from context_scout.ast_engine.extractor import ASTExtractor, ParseDiagnostics
+    from context_scout.cli import cmd_seed_demo
     from context_scout.db.repositories import InMemoryRLSRepository, PostgresRLSRepository
+    from context_scout.evals.backend_authenticity_suite import run_backend_authenticity_suite
+    from context_scout.evals.harness import EvaluationHarness
+    from context_scout.evals.unseen_ab_benchmark import UnseenRepoABBenchmarkRunner
+    from context_scout.ingestion.doc_parser import PdfDocParser
+    from context_scout.ingestion.git_merkle_indexer import GitMerkleIndexer
+    from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
     from context_scout.ops.state_reconciler import StateReconciler, StateReconciliationReport
+    from context_scout.plugins.connectors.confluence import ConfluenceConnectorPlugin
+    from context_scout.plugins.connectors.jira import JiraConnectorPlugin
     from context_scout.retrieval.zoekt_client import (
         LocalTrigramZoektIndex,
         RepoACLBitmapRegistry,
@@ -798,23 +815,46 @@ def test_pr8_decomposed_modules_stay_under_1200_loc() -> None:
         ShieldGemmaGuardrail,
     )
     from context_scout.security.mutation_gate import ASTMutationGateRunner
+    from context_scout.serving.adapter_sync_sidecar import AdapterSyncSidecar
+    from context_scout.tuning.teacher_distiller import TeacherDistiller
+    from context_scout.tuning.train_peft_lora import PEFTRsLoRATrainer
 
     assert all(
         sym is not None
         for sym in (
+            AdapterSyncSidecar,
             ASTExtractor,
-            ParseDiagnostics,
+            ASTMutationGateRunner,
+            BoundGraphRepository,
+            ConfluenceConnectorPlugin,
+            EvaluationHarness,
+            FederatedScoutCoordinator,
+            GeminiImplementationExecutor,
+            GitMerkleIndexer,
             InMemoryRLSRepository,
-            PostgresRLSRepository,
-            StateReconciler,
-            StateReconciliationReport,
+            JiraConnectorPlugin,
+            LocalGemmaClient,
             LocalTrigramZoektIndex,
-            RepoACLBitmapRegistry,
-            ZoektGrpcJsonClient,
+            OpenWeightsVLLMExecutor,
+            PEFTRsLoRATrainer,
+            ParseDiagnostics,
+            PdfDocParser,
+            PostgresRLSRepository,
+            PostgresScoutGraphAdapter,
+            PreFlightValidator,
             PromptInjectionSanitizer,
+            QueryIntentClassifier,
+            RepoACLBitmapRegistry,
+            ScoutWorkflow,
             SecretRedactor,
             ShieldGemmaGuardrail,
-            ASTMutationGateRunner,
+            StateReconciler,
+            StateReconciliationReport,
+            TeacherDistiller,
+            UnseenRepoABBenchmarkRunner,
+            ZoektGrpcJsonClient,
+            cmd_seed_demo,
+            run_backend_authenticity_suite,
         )
     )
 
@@ -823,3 +863,27 @@ def test_pr8_seed_demo_quick_includes_top_level_config_py() -> None:
     """PR-8 (ECS-171): cmd_seed_demo quick=True must index top-level config.py (DomainConfig)."""
     cli_src = (REPO_ROOT / "src" / "context_scout" / "cli.py").read_text(encoding="utf-8")
     assert 'for top_py in ("__init__.py", "config.py"):' in cli_src
+
+
+def test_pr9_cmd_init_domain_honors_cli_persist_monkeypatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR-9 (ECS-192): cmd_init_domain honors context_scout.cli.persist_custom_domain_to_pg."""
+    from context_scout.cli import cmd_init_domain
+
+    calls: list[dict[str, Any]] = []
+
+    def _spy_persist(**kwargs: Any) -> tuple[int, int, int, int]:
+        calls.append(kwargs)
+        return (0, 0, 0, 0)
+
+    monkeypatch.setattr("context_scout.cli.persist_custom_domain_to_pg", _spy_persist)
+    out = cmd_init_domain(
+        domain_id="eval_pr9_spy_test",
+        kind="knowledge",
+        domains_dir=tmp_path / "domains",
+    )
+    assert out["domain_id"] == "eval_pr9_spy_test"
+    assert len(calls) == 1
+    assert calls[0]["domain_id"] == "eval_pr9_spy_test"
