@@ -21,7 +21,11 @@ from context_scout.security.mutation_gate_pkg.probes_agents import (
     _probe_adapter_router,
     _probe_claim_verifier,
 )
-from context_scout.security.mutation_gate_pkg.probes_preflight import _probe_preflight_gate
+from context_scout.security.mutation_gate_pkg.probes_preflight import (
+    _probe_preflight_gate,
+    _probe_preflight_gates,
+    _probe_preflight_syntax_closure,
+)
 from context_scout.security.mutation_gate_pkg.probes_security import (
     _probe_guardrails_injection_rules,
     _probe_guardrails_model_armor,
@@ -118,16 +122,26 @@ _DEFAULT_TARGETS: Final[tuple[_TargetModuleConfig, ...]] = (
     ),
     _TargetModuleConfig(
         scope_name="preflight_gate",
-        relpath="src/context_scout/agents/preflight_gate.py",
+        relpath="src/context_scout/agents/preflight_pkg/checks_syntax_and_closure.py",
+        targets=(("PreFlightSyntaxClosureMixin", "check_ast_syntax"),),
+        probe_fn=_probe_preflight_syntax_closure,
+    ),
+    _TargetModuleConfig(
+        scope_name="preflight_gate",
+        relpath="src/context_scout/agents/preflight_pkg/checks_rrf_scopes_provenance_freshness.py",
         targets=(
-            ("PreFlightValidator", "check_rrf_threshold"),
-            ("PreFlightValidator", "check_ast_syntax"),
-            ("PreFlightValidator", "check_principal_scopes"),
-            ("PreFlightValidator", "check_cryptographic_provenance"),
-            ("PreFlightValidator", "check_document_freshness"),
-            ("PreFlightValidator", "check_citations"),
-            ("PreFlightValidator", "evaluate_gate"),
+            ("PreFlightGatesMixin", "check_rrf_threshold"),
+            ("PreFlightGatesMixin", "check_principal_scopes"),
+            ("PreFlightGatesMixin", "check_cryptographic_provenance"),
+            ("PreFlightGatesMixin", "check_document_freshness"),
+            ("PreFlightGatesMixin", "check_citations"),
         ),
+        probe_fn=_probe_preflight_gates,
+    ),
+    _TargetModuleConfig(
+        scope_name="preflight_gate",
+        relpath="src/context_scout/agents/preflight_gate.py",
+        targets=(("PreFlightValidator", "evaluate_gate"),),
         probe_fn=_probe_preflight_gate,
     ),
     _TargetModuleConfig(

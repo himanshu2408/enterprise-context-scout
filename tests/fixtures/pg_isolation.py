@@ -90,7 +90,7 @@ ALL_RLS_TABLES_FK_DELETE_ORDER: Final[tuple[str, ...]] = (
 )
 
 _TENANT_TABLES_CHILD_TO_PARENT: Final[tuple[str, ...]] = tuple(
-    t for t in ALL_RLS_TABLES_FK_DELETE_ORDER if t != "repo_commits"
+    t for t in ALL_RLS_TABLES_FK_DELETE_ORDER if t not in {"repo_commits", "audit_events"}
 )
 
 

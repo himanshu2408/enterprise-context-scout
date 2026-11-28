@@ -253,51 +253,69 @@ class TestProductionPathStaticASTVerification:
 
     def test_scout_workflow_ast_has_zero_forbidden_simulation_symbols(self) -> None:
         """Scout workflow must contain 0 calls, 0 imports, and 0 definitions of simulators."""
-        workflow_path = (
-            Path(__file__).resolve().parent.parent
-            / "src"
-            / "context_scout"
-            / "agents"
-            / "scout_workflow.py"
-        )
-        assert workflow_path.exists(), f"scout_workflow.py not found at {workflow_path}"
+        agents_dir = Path(__file__).resolve().parent.parent / "src" / "context_scout" / "agents"
+        workflow_files = [
+            agents_dir / "scout_workflow.py",
+            *sorted(
+                p
+                for p in (agents_dir / "workflow_pkg").glob("*.py")
+                if "__pycache__" not in p.parts
+            ),
+        ]
+        assert workflow_files[0].exists(), f"scout_workflow.py not found at {workflow_files[0]}"
 
-        tree = ast.parse(workflow_path.read_text(encoding="utf-8"))
         violations: list[str] = []
+        for workflow_path in workflow_files:
+            rel_name = workflow_path.relative_to(agents_dir).as_posix()
+            tree = ast.parse(workflow_path.read_text(encoding="utf-8"))
 
-        for node in ast.walk(tree):
-            # 1. Check imports: from ... import ...
-            if isinstance(node, ast.ImportFrom):
-                if node.module and any(f in node.module for f in self.FORBIDDEN_SIMULATION_SYMBOLS):
-                    violations.append(f"ImportFrom module '{node.module}' at line {node.lineno}")
-                for alias in node.names:
-                    if alias.name in self.FORBIDDEN_SIMULATION_SYMBOLS:
-                        violations.append(f"ImportFrom name '{alias.name}' at line {node.lineno}")
-            # 2. Check imports: import ...
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if any(f in alias.name for f in self.FORBIDDEN_SIMULATION_SYMBOLS):
-                        violations.append(f"Import module '{alias.name}' at line {node.lineno}")
-            # 3. Check function calls: func(...) or obj.func(...)
-            elif isinstance(node, ast.Call):
-                if (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in self.FORBIDDEN_SIMULATION_SYMBOLS
-                ):
-                    violations.append(f"Call Name '{node.func.id}' at line {node.lineno}")
-                elif (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in self.FORBIDDEN_SIMULATION_SYMBOLS
-                ):
-                    violations.append(f"Call Attr '{node.func.attr}' at line {node.lineno}")
-            # 4. Check function/method definitions: def func(...)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name in self.FORBIDDEN_SIMULATION_SYMBOLS:
-                    violations.append(f"FunctionDef '{node.name}' at line {node.lineno}")
+            for node in ast.walk(tree):
+                # 1. Check imports: from ... import ...
+                if isinstance(node, ast.ImportFrom):
+                    if node.module and any(
+                        f in node.module for f in self.FORBIDDEN_SIMULATION_SYMBOLS
+                    ):
+                        violations.append(
+                            f"{rel_name}: ImportFrom module '{node.module}' at line {node.lineno}"
+                        )
+                    for alias in node.names:
+                        if alias.name in self.FORBIDDEN_SIMULATION_SYMBOLS:
+                            violations.append(
+                                f"{rel_name}: ImportFrom name '{alias.name}' at line {node.lineno}"
+                            )
+                # 2. Check imports: import ...
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if any(f in alias.name for f in self.FORBIDDEN_SIMULATION_SYMBOLS):
+                            violations.append(
+                                f"{rel_name}: Import module '{alias.name}' at line {node.lineno}"
+                            )
+                # 3. Check function calls: func(...) or obj.func(...)
+                elif isinstance(node, ast.Call):
+                    if (
+                        isinstance(node.func, ast.Name)
+                        and node.func.id in self.FORBIDDEN_SIMULATION_SYMBOLS
+                    ):
+                        violations.append(
+                            f"{rel_name}: Call Name '{node.func.id}' at line {node.lineno}"
+                        )
+                    elif (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr in self.FORBIDDEN_SIMULATION_SYMBOLS
+                    ):
+                        violations.append(
+                            f"{rel_name}: Call Attr '{node.func.attr}' at line {node.lineno}"
+                        )
+                # 4. Check function/method definitions: def func(...)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.name in self.FORBIDDEN_SIMULATION_SYMBOLS:
+                        violations.append(
+                            f"{rel_name}: FunctionDef '{node.name}' at line {node.lineno}"
+                        )
 
         msg = (
-            f"Production path 'scout_workflow.py' contains {len(violations)} forbidden "
-            f"simulation symbols:\n" + "\n".join(f" - {v}" for v in violations)
+            f"Production path 'scout_workflow.py'/'workflow_pkg' contains {len(violations)} "
+            f"forbidden simulation symbols:\n" + "\n".join(f" - {v}" for v in violations)
         )
         assert len(violations) == 0, msg
 

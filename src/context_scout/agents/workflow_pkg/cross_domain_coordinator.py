@@ -1,0 +1,850 @@
+"""FederatedScoutCoordinator: 2-stage dynamic cross-domain DAG."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any, Literal
+
+from context_scout.agents.domain_registry import DomainRegistry
+from context_scout.agents.intent_router import (
+    QueryIntentClassifier,
+    QueryIntentDecision,
+    QueryIntentMode,
+    QueryPlan,
+    SourceFilter,
+    filter_doc_chunks_by_source,
+)
+from context_scout.agents.llm_backend import (
+    AdapterRouter,
+    RedisGPUQuotaManager,
+)
+from context_scout.agents.preflight_gate import (
+    BoundGraphRepository,
+    PreFlightValidator,
+)
+from context_scout.agents.session_compactor import ScoutSessionManager
+from context_scout.agents.workflow_pkg.federated_gate_mixin import FederatedGateMixin
+from context_scout.agents.workflow_pkg.federated_probing import FederatedProbingMixin
+from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
+from context_scout.agents.workflow_pkg.models_and_parsing import (
+    CALIBRATED_RELEVANCE_FLOOR,
+    DEFAULT_LOCAL_GEMMA_MODEL,
+    _hydrate_missing_files_for_paths,
+    _resolve_role_domains,
+)
+from context_scout.agents.workflow_pkg.side_effects_and_mermaid import (
+    _snap_python_ast_pointer_bounds,
+)
+from context_scout.agents.workflow_pkg.stage_citations_and_budget import (
+    _build_preflight_ledger,
+    _compute_effective_retrieval_scores,
+    _extract_hybrid_doc_citations,
+    _has_verified_code_slice_hit,
+)
+from context_scout.agents.workflow_pkg.stage_traces_and_search import (
+    _build_domain_brief_from_citations,
+    _detect_pack_conflicts,
+    _evaluate_query_plan_coverage,
+    _SourceFilteredGraphRepo,
+    _stage1_details,
+    _stage2_details,
+    _stage3_details,
+    _stage4_failed_details,
+)
+from context_scout.ast_engine.dependency_expander import ASTDependencyExpander
+from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
+from context_scout.db.repositories import (
+    CalibratedRankedSearchHit,
+    CodeFileRecord,
+    DocChunkRecord,
+)
+from context_scout.retrieval.reranker import (
+    RerankerProviderSPI,
+    get_reranker_provider,
+)
+from context_scout.schemas.contracts import (
+    DocCitationSpan,
+    DomainKnowledgeBrief,
+    DomainProbeTrace,
+    ImplementationContextPack,
+    InsufficientContextDiagnostic,
+    ModificationIntent,
+    PrincipalContext,
+    StageExecutionTrace,
+    VerbatimCodeSlice,
+)
+from context_scout.security.guardrails import (
+    GuardrailProviderSPI,
+    ShieldGemmaGuardrail,
+    get_guardrail_provider,
+)
+from context_scout.security.rbac import (
+    DomainAuthorizationGate,
+)
+from context_scout.telemetry import ScoutTelemetryTracer
+
+logger = logging.getLogger(__name__)
+
+
+class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
+    """2-Stage Cross-Domain Federated Scout DAG (ARC-01).
+
+    Stage 1: Research domain runs over document chunks to extract and validate a
+             structured research brief and domain rules.
+    Stage 2: Passes validated research context to the paired code domain over AST
+             tables (code_files, ast_symbols, ast_edges) to locate implementation
+             target files and 1-hop AST dependencies.
+    Composite Merge: Merges both stages' outputs into a composite ImplementationContextPack
+                     and verifies the unified pack against PreFlightValidator.
+    """
+
+    def __init__(
+        self,
+        registry: DomainRegistry,
+        repo: Any = None,
+        local_client: LocalGemmaClient | None = None,
+        validator: PreFlightValidator | None = None,
+        slicer: DeterministicSlicer | None = None,
+        expander: ASTDependencyExpander | None = None,
+        guardrail: GuardrailProviderSPI | ShieldGemmaGuardrail | None = None,
+        auth_gate: DomainAuthorizationGate | None = None,
+        code_domain_id: str | None = None,
+        research_domain_id: str | None = None,
+        federated_domain_id: str | None = None,
+        reranker: RerankerProviderSPI | None = None,
+        adapter_router: AdapterRouter | None = None,
+        gpu_quota_manager: RedisGPUQuotaManager | None = None,
+        session_manager: ScoutSessionManager | None = None,
+        per_domain_probe_timeout_seconds: float = 5.0,
+    ) -> None:
+        default_code, default_research, default_federated = _resolve_role_domains()
+        self.code_domain_id = code_domain_id or default_code
+        self.research_domain_id = research_domain_id or default_research
+        self.federated_domain_id = federated_domain_id or default_federated
+        self.registry = registry
+        self.repo = repo
+        self.per_domain_probe_timeout_seconds = max(0.05, float(per_domain_probe_timeout_seconds))
+        self.slicer = slicer or DeterministicSlicer()
+        self.expander = expander or ASTDependencyExpander(
+            max_direct_callers=8,
+            max_expansion_token_budget=10_000,
+        )
+        self.validator = validator or PreFlightValidator(
+            repo=self.repo,
+            slicer=self.slicer,
+            expander=self.expander,
+        )
+        self.local_client = local_client or LocalGemmaClient(
+            adapter_pool=self.registry.adapter_pool
+        )
+        self.guardrail = guardrail or get_guardrail_provider()
+        self.auth_gate = auth_gate or DomainAuthorizationGate(self.registry)
+        self.reranker: RerankerProviderSPI = reranker or get_reranker_provider()
+        resolved_pool = self.local_client.adapter_pool or self.registry.adapter_pool
+        self.adapter_router: AdapterRouter = (
+            adapter_router
+            or getattr(self.local_client, "adapter_router", None)
+            or AdapterRouter(adapter_pool=resolved_pool)
+        )
+        self.gpu_quota_manager: RedisGPUQuotaManager = (
+            gpu_quota_manager
+            or getattr(self.local_client, "gpu_quota_manager", None)
+            or RedisGPUQuotaManager()
+        )
+        if getattr(self.local_client, "adapter_router", None) is None:
+            self.local_client.adapter_router = self.adapter_router
+        if getattr(self.local_client, "gpu_quota_manager", None) is None:
+            self.local_client.gpu_quota_manager = self.gpu_quota_manager
+        self.session_manager: ScoutSessionManager = session_manager or ScoutSessionManager()
+
+    def run(
+        self,
+        user_prompt: str,
+        principal: PrincipalContext,
+        trace_id: str | None = None,
+        normalized_rrf_score: float | None = None,
+        doc_chunks: dict[str, str] | list[DocChunkRecord] | None = None,
+        max_bounce_backs: int = 1,
+        on_stage_event: Callable[[dict[str, Any]], None] | None = None,
+        source_filter: SourceFilter = "all",
+        session_id: str | None = None,
+        branch_id: str | None = None,
+        graph_mode: Literal["auto", "graph_1", "graph_2"] = "auto",
+        _force_gpu_degraded: bool = False,
+    ) -> ImplementationContextPack | InsufficientContextDiagnostic:
+        """Executes the multi-domain federated DAG with OpenTelemetry instrumentation."""
+        active_trace_id = trace_id or f"fed_trace_{uuid.uuid4().hex[:12]}"
+        tracer = ScoutTelemetryTracer.get_instance()
+        from context_scout.telemetry.otel import resolve_otel_model_and_provider
+
+        fed_model_id, fed_provider = resolve_otel_model_and_provider()
+        with tracer.trace_workflow(
+            span_name="scout.federated_workflow",
+            domain_id=self.federated_domain_id,
+            trace_id=active_trace_id,
+            model_id=fed_model_id,
+            system=fed_provider,
+        ) as fed_span:
+            result = self._run_federated_dag(
+                user_prompt=user_prompt,
+                principal=principal,
+                active_trace_id=active_trace_id,
+                normalized_rrf_score=normalized_rrf_score,
+                doc_chunks=doc_chunks,
+                max_bounce_backs=max_bounce_backs,
+                on_stage_event=on_stage_event,
+                source_filter=source_filter,
+                session_id=session_id,
+                branch_id=branch_id,
+                graph_mode=graph_mode,
+                force_gpu_degraded=_force_gpu_degraded,
+            )
+            fed_span.record_pack(result)
+            return result
+
+    def _run_federated_dag(
+        self,
+        user_prompt: str,
+        principal: PrincipalContext,
+        active_trace_id: str,
+        normalized_rrf_score: float | None,
+        doc_chunks: dict[str, str] | list[DocChunkRecord] | None,
+        max_bounce_backs: int,
+        on_stage_event: Callable[[dict[str, Any]], None] | None = None,
+        source_filter: SourceFilter = "all",
+        session_id: str | None = None,
+        branch_id: str | None = None,
+        graph_mode: Literal["auto", "graph_1", "graph_2"] = "auto",
+        force_gpu_degraded: bool = False,
+    ) -> ImplementationContextPack | InsufficientContextDiagnostic:
+        """Executes true dynamic multi-domain federated routing & synthesis."""
+
+        prep = self._prepare_federated_routing(
+            user_prompt=user_prompt,
+            principal=principal,
+            active_trace_id=active_trace_id,
+            normalized_rrf_score=normalized_rrf_score,
+            doc_chunks=doc_chunks,
+            max_bounce_backs=max_bounce_backs,
+            on_stage_event=on_stage_event,
+            source_filter=source_filter,
+            session_id=session_id,
+            branch_id=branch_id,
+            graph_mode=graph_mode,
+            force_gpu_degraded=force_gpu_degraded,
+        )
+        if not isinstance(prep, dict):
+            return prep
+        dag_t0: float = prep["dag_t0"]
+        fed_domain: str = prep["fed_domain"]
+        fed_bound_repo: BoundGraphRepository = prep["fed_bound_repo"]
+        query_plan: QueryPlan = prep["query_plan"]
+        s1_t0: float = prep["s1_t0"]
+        s1_ms: int = prep["s1_ms"]
+        s2_t0: float = prep["s2_t0"]
+        s2_ms: int = prep["s2_ms"]
+        probe_traces: list[DomainProbeTrace] = prep["probe_traces"]
+        domain_results: dict[str, dict[str, Any]] = prep["domain_results"]
+        selected_ids: list[str] = prep["selected_ids"]
+        doc_candidates: list[str] = prep["doc_candidates"]
+        code_candidates: list[str] = prep["code_candidates"]
+        top_is_code: bool = prep["top_is_code"]
+        research_domain: str = prep["research_domain"]
+        code_domain: str = prep["code_domain"]
+        active_principal: PrincipalContext = prep["active_principal"]
+        doc_records_multi: list[DocChunkRecord] = prep["doc_records_multi"]
+        multi_hits: list[CalibratedRankedSearchHit] = prep["multi_hits"]
+
+        # ---------------------------------------------------------------------
+        # Stage 1: Research / Documentation Domain Extraction
+        # ---------------------------------------------------------------------
+        s1_t0 = time.perf_counter()
+        visible_files = (
+            fed_bound_repo.list_visible_code_files(active_principal, code_domain)
+            if (code_candidates or doc_chunks is not None)
+            else []
+        )
+        fed_preflight_session = self.session_manager.preflight_session(
+            self.repo,
+            active_principal,
+            session_id=session_id,
+            domain_id=code_domain if visible_files else research_domain,
+            user_prompt=user_prompt,
+            visible_files=visible_files,
+        )
+        raw_active_chunks = (
+            doc_chunks
+            if doc_chunks is not None
+            else (
+                doc_records_multi
+                or fed_bound_repo.list_visible_doc_chunks(active_principal, research_domain)
+            )
+        )
+        active_chunks = filter_doc_chunks_by_source(raw_active_chunks, source_filter)
+        doc_bound_repo: BoundGraphRepository | _SourceFilteredGraphRepo = (
+            _SourceFilteredGraphRepo(fed_bound_repo, source_filter)
+            if source_filter != "all"
+            else fed_bound_repo
+        )
+        stale_excluded_s1 = (
+            sum(1 for c in active_chunks if bool(getattr(c, "is_stale", False)))
+            if isinstance(active_chunks, list)
+            else 0
+        )
+        visible_chunks_s1 = (
+            len(active_chunks) - stale_excluded_s1
+            if isinstance(active_chunks, list)
+            else len(active_chunks)
+        )
+        intent_decision = QueryIntentClassifier.classify(
+            user_prompt,
+            source_filter=source_filter,
+            has_visible_code=bool(visible_files),
+            has_visible_docs=bool(active_chunks),
+        )
+        if (
+            source_filter == "all"
+            and intent_decision.mode == QueryIntentMode.PURE_CODE
+            and doc_candidates
+            and bool(active_chunks)
+            and not re.search(
+                r"\b[A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|sql|go|rs|java)\b",
+                user_prompt,
+            )
+            and (
+                not top_is_code
+                or any(
+                    d != code_domain and float(domain_results[d]["max_calibrated_score"]) >= 0.45
+                    for d in doc_candidates
+                )
+            )
+        ):
+            intent_decision = QueryIntentDecision(
+                mode=QueryIntentMode.HYBRID_CODE_AND_DOCS,
+                source_filter=source_filter,
+                needs_code=True,
+                needs_docs=True,
+                reason=(
+                    "Multi-domain probe selected above-floor doc and code domains; "
+                    "retaining hybrid synthesis."
+                ),
+            )
+
+        domain_knowledge_brief: DomainKnowledgeBrief | None = None
+        citations: list[DocCitationSpan] = []
+        res_manifest = self.registry.load_all().get(research_domain)
+
+        if intent_decision.mode == QueryIntentMode.PURE_CODE:
+            s1_ms = max(1, int((time.perf_counter() - s1_t0) * 1000))
+        else:
+            cross_domain_chunks = (
+                list(active_chunks)
+                if (len(doc_candidates) >= 2 and isinstance(active_chunks, list) and active_chunks)
+                else None
+            )
+            domain_knowledge_brief = self.local_client.generate_domain_knowledge_brief(
+                user_prompt=user_prompt,
+                domain_id=research_domain,
+                repo=doc_bound_repo,
+                principal=active_principal,
+                pre_retrieved_chunks=cross_domain_chunks,
+            )
+            if domain_knowledge_brief is not None and domain_knowledge_brief.verified_citations:
+                citations = list(domain_knowledge_brief.verified_citations)
+            if not citations and isinstance(active_chunks, list) and active_chunks:
+                fallback_min_hits = (
+                    1 if intent_decision.mode == QueryIntentMode.PURE_DOCUMENTATION else None
+                )
+                citations = _extract_hybrid_doc_citations(
+                    user_prompt=user_prompt,
+                    doc_chunks=active_chunks,
+                    slicer=self.slicer,
+                    validator=self.validator,
+                    min_hits_override=fallback_min_hits,
+                )
+                if citations:
+                    chunks_by_id = {str(c.chunk_id): c for c in active_chunks}
+                    domain_knowledge_brief = _build_domain_brief_from_citations(
+                        user_prompt=user_prompt,
+                        domain_id=research_domain,
+                        citations=citations,
+                        chunks_by_id=chunks_by_id,
+                    )
+            s1_ms = max(1, int((time.perf_counter() - s1_t0) * 1000))
+
+            if not citations:
+                no_brief_reason = "Research brief synthesis returned no verified citations"
+                s1_no_brief_trace = StageExecutionTrace(
+                    stage=1,
+                    stage_name="Stage 1: Auth, Guardrail & Query Plan",
+                    status="completed",
+                    elapsed_ms=float(s1_ms),
+                    summary=(
+                        f"Guardrail passed; query_type={query_plan.query_type}; "
+                        f"target_domains={', '.join(selected_ids)}."
+                    ),
+                    principal_id=active_principal.user_id,
+                    principal_scopes=list(active_principal.allowed_scopes),
+                    guardrail_verdict="passed",
+                    query_type=query_plan.query_type,
+                    core_subject=query_plan.core_subject,
+                    required_facets=[f.facet_query for f in query_plan.facets],
+                    target_domains=selected_ids,
+                )
+                if on_stage_event is not None:
+                    on_stage_event(
+                        {
+                            "event_type": "stage_update",
+                            "stage": 1,
+                            "stage_name": "Stage 1: Auth, Guardrail & Query Plan",
+                            "status": "completed",
+                            "details": _stage1_details(
+                                domains=selected_ids,
+                                principal=active_principal,
+                                visible_files_count=len(visible_files),
+                                visible_chunks_count=visible_chunks_s1,
+                                stale_excluded_count=stale_excluded_s1,
+                                elapsed_ms=s1_ms,
+                            ),
+                            "stage_trace": s1_no_brief_trace.model_dump(),
+                        }
+                    )
+                s2_no_brief_trace = StageExecutionTrace(
+                    stage=2,
+                    stage_name="Stage 2: Multi-Domain Hybrid Retrieval & AST Closure",
+                    status="completed",
+                    elapsed_ms=1.0,
+                    summary=f"Probed {', '.join(selected_ids)}; 0 grounded citations.",
+                    target_domains=selected_ids,
+                    domain_probes=probe_traces,
+                )
+                s3_no_brief_trace = StageExecutionTrace(
+                    stage=3,
+                    stage_name="Stage 3: Local Gemma-4 Synthesis & Facet Grounding",
+                    status="completed",
+                    elapsed_ms=1.0,
+                    summary=no_brief_reason,
+                    chunks_fed=0,
+                    sufficiency_verdict="insufficient",
+                    grounded_facets=0,
+                    total_facets=len(query_plan.facets),
+                )
+                s4_no_brief_trace = StageExecutionTrace(
+                    stage=4,
+                    stage_name="Stage 4: Pre-Flight Sufficiency Gate",
+                    status="failed",
+                    elapsed_ms=float(max(1, int((time.perf_counter() - dag_t0) * 1000))),
+                    summary=f"{no_brief_reason}. Paid frontier tokens spent: 0.",
+                    sufficiency_verdict="insufficient",
+                    grounded_facets=0,
+                    total_facets=len(query_plan.facets),
+                    checks=_build_preflight_ledger(
+                        report=None,
+                        calibrated_score=max(
+                            (p.max_calibrated_score for p in probe_traces), default=0.0
+                        ),
+                        min_floor=CALIBRATED_RELEVANCE_FLOOR,
+                        sufficiency_verdict="insufficient",
+                        grounded_facets=0,
+                        total_facets=len(query_plan.facets),
+                    ),
+                    final_decision="abstain_zero_paid",
+                    paid_tokens_spent=0,
+                )
+                if on_stage_event is not None:
+                    on_stage_event(
+                        {
+                            "event_type": "stage_update",
+                            "stage": 4,
+                            "stage_name": "Stage 4: Pre-Flight Sufficiency Gate",
+                            "status": "failed",
+                            "details": _stage4_failed_details(
+                                reason=no_brief_reason,
+                                total_ms=max(1, int((time.perf_counter() - dag_t0) * 1000)),
+                            ),
+                            "stage_trace": s4_no_brief_trace.model_dump(),
+                        }
+                    )
+                return InsufficientContextDiagnostic(
+                    trace_id=active_trace_id,
+                    domain_id=(
+                        fed_domain
+                        if (fed_domain == "federated_all" and len(selected_ids) >= 2)
+                        else research_domain
+                    ),
+                    reason=no_brief_reason,
+                    missing_symbols=[],
+                    partial_candidate_files=[],
+                    paid_tokens_spent=0,
+                    missing_or_unverified_aspects=[f.facet_query for f in query_plan.facets],
+                    stage_traces=[
+                        s1_no_brief_trace,
+                        s2_no_brief_trace,
+                        s3_no_brief_trace,
+                        s4_no_brief_trace,
+                    ],
+                )
+
+        s1_fed_trace = StageExecutionTrace(
+            stage=1,
+            stage_name="Stage 1: Auth, Guardrail & Query Plan",
+            status="completed",
+            elapsed_ms=float(s1_ms),
+            summary=(
+                f"Guardrail passed; query_type={query_plan.query_type}; "
+                f"target_domains={', '.join(selected_ids)}."
+            ),
+            principal_id=active_principal.user_id,
+            principal_scopes=list(active_principal.allowed_scopes),
+            guardrail_verdict="passed",
+            query_type=query_plan.query_type,
+            core_subject=query_plan.core_subject,
+            required_facets=[f.facet_query for f in query_plan.facets],
+            target_domains=selected_ids,
+        )
+        if on_stage_event is not None:
+            on_stage_event(
+                {
+                    "event_type": "stage_update",
+                    "stage": 1,
+                    "stage_name": "Stage 1: Auth, Guardrail & Query Plan",
+                    "status": "completed",
+                    "details": _stage1_details(
+                        domains=selected_ids,
+                        principal=active_principal,
+                        visible_files_count=len(visible_files),
+                        visible_chunks_count=visible_chunks_s1,
+                        stale_excluded_count=stale_excluded_s1,
+                        elapsed_ms=s1_ms,
+                    ),
+                    "stage_trace": s1_fed_trace.model_dump(),
+                }
+            )
+
+        # ---------------------------------------------------------------------
+        # Stage 2: Code Domain Implementation Localization
+        # ---------------------------------------------------------------------
+        s2_t0 = time.perf_counter()
+
+        if domain_knowledge_brief is not None:
+            code_prompt = f"{user_prompt}\nBrief Title: {domain_knowledge_brief.brief_title}"
+        else:
+            code_prompt = user_prompt
+
+        if intent_decision.mode == QueryIntentMode.PURE_DOCUMENTATION:
+            code_pointers = []
+        else:
+            code_pointers = self.local_client.generate_code_pointers(
+                user_prompt=code_prompt,
+                domain_id=code_domain,
+                repo=fed_bound_repo,
+                principal=active_principal,
+                bounce_back_feedback=None,
+            )
+        s2_ms = max(1, int((time.perf_counter() - s2_t0) * 1000))
+        s2_fed_trace = StageExecutionTrace(
+            stage=2,
+            stage_name="Stage 2: Multi-Domain Hybrid Retrieval & AST Closure",
+            status="completed",
+            elapsed_ms=float(s2_ms),
+            summary=(
+                f"Cross-domain retrieval across {', '.join(selected_ids)}: "
+                f"{len(code_pointers)} code pointer(s), {len(citations)} citation(s)."
+            ),
+            target_domains=selected_ids,
+            domain_probes=probe_traces,
+        )
+
+        if on_stage_event is not None:
+            on_stage_event(
+                {
+                    "event_type": "stage_update",
+                    "stage": 2,
+                    "stage_name": "Stage 2: Multi-Domain Hybrid Retrieval & AST Closure",
+                    "status": "completed",
+                    "details": _stage2_details(
+                        model_label="gemma-4-26B-A4B-it",
+                        adapter_id=code_domain,
+                        pointers_count=len(code_pointers),
+                        citations_count=len(citations),
+                        elapsed_ms=s2_ms,
+                    ),
+                    "stage_trace": s2_fed_trace.model_dump(),
+                }
+            )
+
+        s3_t0 = time.perf_counter()
+        bound_repo = fed_bound_repo
+        files_by_path: dict[str, CodeFileRecord] = {f.file_path: f for f in visible_files}
+
+        hydrated_slices: list[VerbatimCodeSlice] = []
+        for ptr in code_pointers:
+            f_rec = files_by_path.get(ptr.file_path)
+            if f_rec is not None:
+                try:
+                    snapped_ptr = _snap_python_ast_pointer_bounds(ptr, f_rec)
+                    slice_item = self.slicer.slice_pointer(
+                        pointer=snapped_ptr,
+                        file_record=f_rec,
+                        auto_expanded_by_ast=False,
+                    )
+                    hydrated_slices.append(slice_item)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed slicing federated pointer %s (%s): %s",
+                        ptr.file_path,
+                        type(exc).__name__,
+                        exc,
+                    )
+            else:
+                logger.warning(
+                    "Skipping unhydratable federated code pointer %s (%s): file not visible.",
+                    ptr.qualified_symbol,
+                    ptr.file_path,
+                )
+
+        visible_symbols = bound_repo.list_visible_ast_symbols(active_principal, code_domain)
+        for s in list(hydrated_slices):
+            if s.modification_intent == ModificationIntent.MODIFY_TARGET:
+                sym_rec = next(
+                    (sym for sym in visible_symbols if sym.qualified_name == s.qualified_symbol),
+                    None,
+                )
+                if sym_rec is not None:
+                    exp_res = self.expander.expand_1hop(
+                        focus_symbol=sym_rec,
+                        repo=bound_repo,
+                        principal=active_principal,
+                        domain_id=code_domain,
+                    )
+                    exp_ptrs_fed = (
+                        exp_res.imported_type_slices
+                        + exp_res.caller_slices
+                        + exp_res.test_fixture_slices
+                    )
+                    _hydrate_missing_files_for_paths(
+                        bound_repo,
+                        active_principal,
+                        code_domain,
+                        [p.file_path for p in exp_ptrs_fed],
+                        files_by_path,
+                    )
+                    for auto_ptr in exp_ptrs_fed:
+                        if not any(
+                            ex.file_path == auto_ptr.file_path
+                            and ex.qualified_symbol == auto_ptr.qualified_symbol
+                            for ex in hydrated_slices
+                        ):
+                            f_rec = files_by_path.get(auto_ptr.file_path)
+                            if f_rec is not None:
+                                try:
+                                    snapped_auto = _snap_python_ast_pointer_bounds(auto_ptr, f_rec)
+                                    hydrated_slices.append(
+                                        self.slicer.slice_pointer(
+                                            pointer=snapped_auto,
+                                            file_record=f_rec,
+                                            auto_expanded_by_ast=True,
+                                        )
+                                    )
+                                except Exception as exc:
+                                    logger.debug(
+                                        "Skipping invalid 1-hop slice %s (%s): %s",
+                                        auto_ptr.file_path,
+                                        type(exc).__name__,
+                                        exc,
+                                    )
+
+        if intent_decision.mode == QueryIntentMode.PURE_DOCUMENTATION:
+            hydrated_slices = []
+
+        conflicts: list[str] = []
+
+        fed_chunk_records: list[DocChunkRecord] = (
+            list(active_chunks)
+            if isinstance(active_chunks, list)
+            else (
+                doc_bound_repo.list_visible_doc_chunks(active_principal, research_domain)
+                + doc_bound_repo.list_visible_doc_chunks(active_principal, code_domain)
+            )
+        )
+        conflicts = _detect_pack_conflicts(
+            hydrated_slices,
+            fed_chunk_records,
+            initial_conflicts=conflicts,
+        )
+
+        fed_plan = query_plan
+        fed_facets, fed_missing, fed_completeness = _evaluate_query_plan_coverage(
+            fed_plan,
+            doc_chunks=[*citations, *fed_chunk_records],
+            code_slices=hydrated_slices,
+            domain_id=research_domain if not hydrated_slices else code_domain,
+        )
+        effective_fed_rrf, calibrated_fed_score = _compute_effective_retrieval_scores(
+            explicit_score=normalized_rrf_score,
+            retrieval_hits=multi_hits,
+            hydrated_slices=hydrated_slices,
+            citations=citations,
+            completeness_ratio=fed_completeness,
+        )
+
+        s3_ms = max(1, int((time.perf_counter() - s3_t0) * 1000))
+        fed_sufficiency: Literal["sufficient", "partial", "insufficient"] = (
+            domain_knowledge_brief.sufficiency_verdict
+            if domain_knowledge_brief is not None
+            else ("sufficient" if (hydrated_slices or citations) else "insufficient")
+        )
+        grounded_fed = sum(1 for f in fed_facets if f.status == "grounded")
+        partial_fed = sum(1 for f in fed_facets if f.status == "partial")
+        if (
+            domain_knowledge_brief is not None
+            and domain_knowledge_brief.sufficiency_verdict == "insufficient"
+            and domain_knowledge_brief.synthesis_mode == "deterministic_extractive_fallback"
+            and domain_knowledge_brief.verified_citations
+            and hydrated_slices
+            and grounded_fed >= 1
+        ):
+            reconciled_verdict: Literal["sufficient", "partial", "insufficient"] = (
+                "sufficient" if (not fed_missing and partial_fed == 0) else "partial"
+            )
+            domain_knowledge_brief.sufficiency_verdict = reconciled_verdict
+            domain_knowledge_brief.missing_aspects = list(fed_missing)
+            fed_sufficiency = reconciled_verdict
+        has_direct_fed_symbol = _has_verified_code_slice_hit(
+            user_prompt,
+            hydrated_slices,
+            partial_facet_count=partial_fed,
+        )
+        fed_floor_failed = (
+            normalized_rrf_score is None
+            and bool(multi_hits)
+            and calibrated_fed_score < CALIBRATED_RELEVANCE_FLOOR
+            and not hydrated_slices
+        )
+        fed_brief_mode = (
+            domain_knowledge_brief.synthesis_mode
+            if domain_knowledge_brief is not None
+            else "deterministic_extractive_fallback"
+        )
+        fed_live_modes = ("live_base_gemma4_json", "live_qlora_json", "live_mlx_json")
+        fed_raw_verdict = (
+            domain_knowledge_brief.sufficiency_verdict
+            if domain_knowledge_brief is not None
+            else "insufficient"
+        )
+        fed_chunks_by_id = {str(c.chunk_id): c for c in fed_chunk_records}
+        fed_cits_verified = bool(citations) and all(
+            str(c.chunk_id) in fed_chunks_by_id
+            and self.slicer.verify_doc_citation(
+                citation=c,
+                chunk_content=fed_chunks_by_id[str(c.chunk_id)].verbatim_content,
+            ).is_valid
+            for c in citations
+        )
+        fed_llm_verified_sufficient = (
+            fed_brief_mode in fed_live_modes
+            and fed_raw_verdict == "sufficient"
+            and fed_cits_verified
+            and not fed_floor_failed
+        )
+        if (
+            fed_facets
+            and grounded_fed == 0
+            and not has_direct_fed_symbol
+            and not fed_llm_verified_sufficient
+        ):
+            fed_sufficiency = "insufficient"
+
+        fed_chunks_fed = (
+            max(
+                len(citations),
+                min(6, len(active_chunks or [])),
+                int(getattr(self.local_client, "_last_chunks_fed", 0)),
+            )
+            if (citations or domain_knowledge_brief is not None)
+            else 0
+        )
+        s3_fed_trace = StageExecutionTrace(
+            stage=3,
+            stage_name="Stage 3: Local Gemma-4 Synthesis & Facet Grounding",
+            status="completed",
+            elapsed_ms=float(s3_ms),
+            summary=f"Sufficiency={fed_sufficiency}, grounded={grounded_fed}/{len(fed_facets)}.",
+            ast_one_hop_count=sum(1 for s in hydrated_slices if s.auto_expanded_by_ast),
+            model_id=res_manifest.base_model_id if res_manifest else DEFAULT_LOCAL_GEMMA_MODEL,
+            adapter_mode=(
+                "qlora_adapter" if (res_manifest and res_manifest.lora_enabled) else "base_gemma4"
+            ),
+            chunks_fed=fed_chunks_fed,
+            sufficiency_verdict=fed_sufficiency,
+            grounded_facets=grounded_fed,
+            total_facets=len(fed_facets),
+        )
+        if on_stage_event is not None:
+            on_stage_event(
+                {
+                    "event_type": "stage_update",
+                    "stage": 3,
+                    "stage_name": "Stage 3: Local Gemma-4 Synthesis & Facet Grounding",
+                    "status": "completed",
+                    "details": _stage3_details(
+                        slices=hydrated_slices,
+                        citations_count=len(citations),
+                        conflicts_count=len(conflicts),
+                        elapsed_ms=s3_ms,
+                        budget_tokens=self.expander.max_expansion_token_budget,
+                    ),
+                    "stage_trace": s3_fed_trace.model_dump(),
+                }
+            )
+
+        # ---------------------------------------------------------------------
+        return self._finalize_federated_pack(
+            state={
+                "dag_t0": dag_t0,
+                "user_prompt": user_prompt,
+                "principal": principal,
+                "active_principal": active_principal,
+                "active_trace_id": active_trace_id,
+                "research_domain": research_domain,
+                "code_domain": code_domain,
+                "selected_ids": selected_ids,
+                "fed_domain": fed_domain,
+                "fed_bound_repo": fed_bound_repo,
+                "bound_repo": bound_repo,
+                "intent_decision": intent_decision,
+                "hydrated_slices": hydrated_slices,
+                "citations": citations,
+                "domain_knowledge_brief": domain_knowledge_brief,
+                "conflicts": conflicts,
+                "active_chunks": active_chunks,
+                "visible_symbols": visible_symbols,
+                "files_by_path": files_by_path,
+                "code_pointers": code_pointers,
+                "code_prompt": code_prompt,
+                "effective_fed_rrf": effective_fed_rrf,
+                "calibrated_fed_score": calibrated_fed_score,
+                "max_bounce_backs": max_bounce_backs,
+                "on_stage_event": on_stage_event,
+                "session_id": session_id,
+                "fed_preflight_session": fed_preflight_session,
+                "fed_plan": fed_plan,
+                "fed_facets": fed_facets,
+                "fed_completeness": fed_completeness,
+                "fed_sufficiency": fed_sufficiency,
+                "fed_missing": fed_missing,
+                "fed_llm_verified_sufficient": fed_llm_verified_sufficient,
+                "fed_floor_failed": fed_floor_failed,
+                "grounded_fed": grounded_fed,
+                "has_direct_fed_symbol": has_direct_fed_symbol,
+                "force_gpu_degraded": force_gpu_degraded,
+                "s1_fed_trace": s1_fed_trace,
+                "s2_fed_trace": s2_fed_trace,
+                "s3_fed_trace": s3_fed_trace,
+                "graph_mode": graph_mode,
+            }
+        )

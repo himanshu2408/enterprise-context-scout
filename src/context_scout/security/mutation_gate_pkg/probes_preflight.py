@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import types
 import uuid
+from typing import Any
 
 from context_scout.config import DomainConfig
 from context_scout.db.repositories import (
@@ -776,3 +777,23 @@ def _probe_preflight_gate(mod: types.ModuleType) -> None:
     )
     assert gate_empty.passed is False
     assert gate_empty.diagnostic.paid_tokens_spent == 0
+
+
+def _build_mutated_validator_module(mixin_cls: type[Any]) -> types.ModuleType:
+    from context_scout.agents.preflight_gate import BoundGraphRepository, PreFlightValidator
+
+    class _MutatedPreFlightValidator(mixin_cls, PreFlightValidator):  # type: ignore[misc]
+        pass
+
+    return types.SimpleNamespace(
+        PreFlightValidator=_MutatedPreFlightValidator,
+        BoundGraphRepository=BoundGraphRepository,
+    )  # type: ignore[return-value]
+
+
+def _probe_preflight_syntax_closure(mod: types.ModuleType) -> None:
+    _probe_preflight_gate(_build_mutated_validator_module(mod.PreFlightSyntaxClosureMixin))
+
+
+def _probe_preflight_gates(mod: types.ModuleType) -> None:
+    _probe_preflight_gate(_build_mutated_validator_module(mod.PreFlightGatesMixin))
