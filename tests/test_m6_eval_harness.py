@@ -572,6 +572,7 @@ def test_ecs_208_zero_touch_ignores_untracked_worktree_targets(tmp_path: Path) -
     """ECS-208: Zero-touch evaluation filters untracked files absent from HEAD worktrees."""
     import subprocess
 
+    from context_scout.agents.domain_registry import DomainRegistry
     from context_scout.db.repositories import InMemoryRLSRepository
     from context_scout.schemas.contracts import (
         ModificationIntent,
@@ -602,7 +603,10 @@ def test_ecs_208_zero_touch_ignores_untracked_worktree_targets(tmp_path: Path) -
     untracked_py = repo_dir / "src" / "untracked_wip.py"
     untracked_py.write_text("def wip() -> int:\n    return 2\n", encoding="utf-8")
 
-    harness = EvaluationHarness(repo_root=repo_dir, repo=InMemoryRLSRepository())
+    domains_dir = Path(__file__).resolve().parents[1] / "domains"
+    reg = DomainRegistry(domains_dir)
+    reg.load_all()
+    harness = EvaluationHarness(repo_root=repo_dir, registry=reg, repo=InMemoryRLSRepository())
     task = GoldenCodeTask(
         task_id="ECS-208-PROBE",
         category=TaskCategory.CODE_LOCALIZATION,

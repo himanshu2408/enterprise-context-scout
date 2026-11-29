@@ -20,6 +20,11 @@ from typing import Any, Final
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import psycopg
+from tests.fixtures._pg_clean_checkout_seed_ext import (
+    seed_clean_checkout_data_engineering,
+    seed_clean_checkout_enterprise_docs,
+    seed_clean_checkout_polyglot,
+)
 
 import context_scout.retrieval.embedder as _embedder_mod
 import context_scout.schemas.contracts as _contracts_mod
@@ -543,6 +548,7 @@ def _seed_code_architecture_scout(
 def _seed_enterprise_docs_scout(
     conn: psycopg.Connection[tuple[object, ...]],
     repo: PostgresRLSRepository,
+    repo_root: Path,
 ) -> None:
     domain_id = "enterprise_docs_scout"
     existing_docs = {
@@ -668,6 +674,8 @@ def _seed_enterprise_docs_scout(
         )
         repo.insert_doc_chunk(conn, rec)
 
+    seed_clean_checkout_enterprise_docs(conn, repo, repo_root)
+
 
 def _seed_data_engineering_scout(
     conn: psycopg.Connection[tuple[object, ...]],
@@ -729,6 +737,8 @@ def _seed_data_engineering_scout(
         )
         repo.insert_doc_chunk(conn, rec)
 
+    seed_clean_checkout_data_engineering(conn, repo)
+
 
 def _seed_polyglot_unseen_v2(
     conn: psycopg.Connection[tuple[object, ...]],
@@ -736,7 +746,7 @@ def _seed_polyglot_unseen_v2(
 ) -> None:
     domain_id = "polyglot_unseen_v2"
     commit_sha = hashlib.sha1(b"polyglot-unseen-v2-seed").hexdigest()[:40]
-    scopes = ["public_eng"]
+    scopes = ["public", "public_eng"]
 
     # 1. httpx connection pooling
     httpx_file_id = uuid5(NAMESPACE_URL, f"{domain_id}:httpx/_transports/default.py")
@@ -956,6 +966,8 @@ def _seed_polyglot_unseen_v2(
         ),
     )
 
+    seed_clean_checkout_polyglot(conn, repo)
+
 
 def ensure_pg17_schema_and_seed_corpora(
     db_admin_url: str,
@@ -1040,14 +1052,29 @@ def ensure_pg17_schema_and_seed_corpora(
                                 "WHERE domain_id = 'enterprise_docs_scout'"
                             ).fetchone()
                         )
-                        < 9
+                        < 25
+                        or _row_count(
+                            check_conn.execute(
+                                "SELECT count(*) FROM doc_chunks "
+                                "WHERE domain_id = 'enterprise_docs_scout' "
+                                "AND doc_id = 'doc-preflight-5stage-validation'"
+                            ).fetchone()
+                        )
+                        == 0
                     )
                     need_de = (
                         _row_count(
                             check_conn.execute(
                                 "SELECT count(*) FROM doc_chunks "
+                                "WHERE domain_id = 'data_engineering_scout'"
+                            ).fetchone()
+                        )
+                        < 50
+                        and _row_count(
+                            check_conn.execute(
+                                "SELECT count(*) FROM doc_chunks "
                                 "WHERE domain_id = 'data_engineering_scout' "
-                                "AND doc_id = 'de-cap-theorem'"
+                                "AND doc_id = 'de-iceberg-delete-compaction'"
                             ).fetchone()
                         )
                         == 0
@@ -1056,8 +1083,15 @@ def ensure_pg17_schema_and_seed_corpora(
                         _row_count(
                             check_conn.execute(
                                 "SELECT count(*) FROM code_files "
+                                "WHERE domain_id = 'polyglot_unseen_v2'"
+                            ).fetchone()
+                        )
+                        < 20
+                        and _row_count(
+                            check_conn.execute(
+                                "SELECT count(*) FROM code_files "
                                 "WHERE domain_id = 'polyglot_unseen_v2' "
-                                "AND file_path = 'httpx/_transports/default.py'"
+                                "AND file_path = 'httpx/_config.py'"
                             ).fetchone()
                         )
                         == 0
@@ -1162,7 +1196,7 @@ def ensure_pg17_schema_and_seed_corpora(
                             )
 
                     if need_ent_docs:
-                        _seed_enterprise_docs_scout(conn, repo)
+                        _seed_enterprise_docs_scout(conn, repo, repo_root)
                     conn.execute(
                         """
                         UPDATE doc_chunks

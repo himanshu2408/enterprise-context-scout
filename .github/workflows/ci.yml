@@ -168,7 +168,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/scout-pg17-seed
-          key: pg17-seed-v3-${{ hashFiles('sql/**', 'alembic.ini', 'pyproject.toml', 'uv.lock', 'src/context_scout/**', 'tests/fixtures/pg_isolation.py', 'examples/quant_dogfood/**') }}
+          key: pg17-seed-v4-${{ hashFiles('sql/**', 'alembic.ini', 'pyproject.toml', 'uv.lock', 'src/context_scout/**', 'tests/fixtures/**', 'docs/**', 'README.md', 'ARCHITECTURE_BLUEPRINT.md', 'examples/quant_dogfood/**') }}
 
       - name: Install Python dependencies & PostgreSQL client
         run: |
