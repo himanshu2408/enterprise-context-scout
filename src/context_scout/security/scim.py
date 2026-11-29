@@ -23,6 +23,9 @@ from context_scout.security.permission_mirror import (
     sanitize_scope_identifier,
 )
 from context_scout.security.scim_models import (
+    SCIMDeactivationCache as SCIMDeactivationCache,
+)
+from context_scout.security.scim_models import (
     SCIMGroupRecord as SCIMGroupRecord,
 )
 from context_scout.security.scim_models import (
@@ -62,6 +65,10 @@ from context_scout.security.scim_models import (
     _reject_reserved_system_scopes as _reject_reserved_system_scopes,
 )
 from context_scout.security.scim_models import (
+    _row_to_group,
+    _row_to_user,
+)
+from context_scout.security.scim_models import (
     _sanitize_group_scope_slug as _sanitize_group_scope_slug,
 )
 
@@ -91,6 +98,7 @@ class SCIMDirectoryService:
     ) -> None:
         self._conn_mgr = connection_manager
         self._permission_cache = permission_cache
+        self._deactivation_cache = SCIMDeactivationCache(ttl_seconds=5.0)
         self._lock = threading.RLock()
         self._users: dict[tuple[UUID, str], SCIMUserRecord] = {}
         self._groups: dict[tuple[UUID, str], SCIMGroupRecord] = {}
@@ -104,11 +112,16 @@ class SCIMDirectoryService:
         )
 
     def _invalidate_user_cache(self, user: SCIMUserRecord) -> None:
+        aliases = [
+            c.strip()
+            for c in (user.scim_user_id, user.external_id, user.user_name, user.email)
+            if c and c.strip()
+        ]
+        self._deactivation_cache.invalidate_aliases(user.tenant_id, aliases)
         if self._permission_cache is None:
             return
-        for candidate in (user.scim_user_id, user.external_id, user.user_name, user.email):
-            if candidate and candidate.strip():
-                self._permission_cache.invalidate_user(candidate.strip(), tenant_id=user.tenant_id)
+        for candidate in aliases:
+            self._permission_cache.invalidate_user(candidate, tenant_id=user.tenant_id)
 
     def _invalidate_group_members_cache(
         self, group: SCIMGroupRecord, extra_user_ids: Sequence[str] = ()
@@ -246,8 +259,7 @@ class SCIMDirectoryService:
                     rec = rec.model_copy(update={"created_at": existing.created_at})
                 self._users[(tenant_id, scim_id)] = rec
 
-        if not rec.active:
-            self._invalidate_user_cache(rec)
+        self._invalidate_user_cache(rec)
         return rec
 
     def get_user(self, tenant_id: UUID, scim_user_id: str) -> SCIMUserRecord | None:
@@ -396,6 +408,7 @@ class SCIMDirectoryService:
             user_id=scim_user_id,
             domain_id=user.domain_id,
         )
+        self._invalidate_user_cache(user)
         self._invalidate_user_cache(updated)
         return updated
 
@@ -1035,7 +1048,11 @@ class SCIMDirectoryService:
         if not clean:
             return False
         low = clean.lower()
+        cached = self._deactivation_cache.get(tenant_id, low)
+        if cached is not None:
+            return cached
         if self._conn_mgr is None:
+            deactivated = False
             with self._lock:
                 for (tid, _uid), user in self._users.items():
                     if tid != tenant_id:
@@ -1048,8 +1065,10 @@ class SCIMDirectoryService:
                     }
                     keys.discard("")
                     if low in keys:
-                        return not user.active
-            return False
+                        deactivated = not user.active
+                        break
+            self._deactivation_cache.set(tenant_id, low, deactivated)
+            return deactivated
 
         principal = self._service_principal(tenant_id)
         try:
@@ -1061,107 +1080,80 @@ class SCIMDirectoryService:
                     SELECT active
                     FROM scim_users
                     WHERE scim_user_id = %s
+                       OR lower(scim_user_id) = %s
                        OR lower(user_name) = %s
                        OR lower(external_id) = %s
                        OR lower(email) = %s
                     ORDER BY user_name ASC
                     LIMIT 1;
                     """,
-                    (clean, low, low, low),
+                    (clean, low, low, low, low),
                 ).fetchone()
         except psycopg.OperationalError:
             if not (os.environ.get("SCOUT_SCIM_BEARER_TOKEN") or "").strip():
                 return False
             raise
-        return row is not None and not bool(row[0])
+        deactivated = row is not None and not bool(row[0])
+        self._deactivation_cache.set(tenant_id, low, deactivated)
+        return deactivated
 
     @staticmethod
     def _row_to_user(row: tuple[object, ...]) -> SCIMUserRecord:
-        raw_meta = row[10]
-        meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})  # type: ignore[call-overload]
-        raw_scopes = row[9]
-        scopes = [str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple)) else []
-        return SCIMUserRecord(
-            tenant_id=row[0] if isinstance(row[0], UUID) else UUID(str(row[0])),
-            scim_user_id=str(row[1]),
-            domain_id=str(row[2]),
-            external_id=str(row[3] or ""),
-            user_name=str(row[4]),
-            email=str(row[5] or ""),
-            display_name=str(row[6] or ""),
-            active=bool(row[7]),
-            role_override=_parse_role(row[8]),
-            custom_scopes=scopes,
-            metadata_json=meta,
-            created_at=row[11] if isinstance(row[11], datetime) else datetime.now(UTC),
-            updated_at=row[12] if isinstance(row[12], datetime) else datetime.now(UTC),
-        )
+        return _row_to_user(row)
 
     @staticmethod
     def _row_to_group(row: tuple[object, ...]) -> SCIMGroupRecord:
-        raw_meta = row[9]
-        meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})  # type: ignore[call-overload]
-        raw_users = row[5]
-        raw_groups = row[6]
-        raw_scopes = row[7]
-        return SCIMGroupRecord(
-            tenant_id=row[0] if isinstance(row[0], UUID) else UUID(str(row[0])),
-            scim_group_id=str(row[1]),
-            domain_id=str(row[2]),
-            external_id=str(row[3] or ""),
-            display_name=str(row[4]),
-            member_user_ids=[str(u) for u in raw_users]
-            if isinstance(raw_users, (list, tuple))
-            else [],
-            member_group_ids=[str(g) for g in raw_groups]
-            if isinstance(raw_groups, (list, tuple))
-            else [],
-            mapped_scopes=[str(s) for s in raw_scopes]
-            if isinstance(raw_scopes, (list, tuple))
-            else [],
-            mapped_role=_parse_role(row[8]),
-            metadata_json=meta,
-            created_at=row[10] if isinstance(row[10], datetime) else datetime.now(UTC),
-            updated_at=row[11] if isinstance(row[11], datetime) else datetime.now(UTC),
-        )
+        return _row_to_group(row)
 
 
 _SCIM_LOCK = threading.Lock()
 _GLOBAL_SCIM_SERVICE: SCIMDirectoryService | None = None
 _GLOBAL_SCIM_EXPLICIT: bool = False
 _GLOBAL_SCIM_KEY: tuple[str, str] | None = None
+_GLOBAL_SCIM_ENV_STAMP: tuple[str | None, str | None, str | None] | None = None
 
 
 def get_scim_directory_service() -> SCIMDirectoryService:
     """Returns shared SCIMDirectoryService for storage_backend without silent fallback."""
-    global _GLOBAL_SCIM_SERVICE, _GLOBAL_SCIM_EXPLICIT, _GLOBAL_SCIM_KEY
+    global _GLOBAL_SCIM_SERVICE, _GLOBAL_SCIM_EXPLICIT, _GLOBAL_SCIM_KEY, _GLOBAL_SCIM_ENV_STAMP
     if _GLOBAL_SCIM_EXPLICIT and _GLOBAL_SCIM_SERVICE is not None:
+        return _GLOBAL_SCIM_SERVICE
+    env_stamp = (
+        os.environ.get("SCOUT_STORAGE_BACKEND"),
+        os.environ.get("SCOUT_DB_APP_URL"),
+        os.environ.get("SCOUT_DB_APP_PASSWORD"),
+    )
+    if _GLOBAL_SCIM_SERVICE is not None and env_stamp == _GLOBAL_SCIM_ENV_STAMP:
         return _GLOBAL_SCIM_SERVICE
     backend = get_storage_backend()
     settings = ScoutSettings()
     desired_key = (backend, settings.db_app_url if backend == "postgres" else "memory")
     if _GLOBAL_SCIM_SERVICE is not None and desired_key == _GLOBAL_SCIM_KEY:
+        _GLOBAL_SCIM_ENV_STAMP = env_stamp
         return _GLOBAL_SCIM_SERVICE
     with _SCIM_LOCK:
         if _GLOBAL_SCIM_EXPLICIT and _GLOBAL_SCIM_SERVICE is not None:
             return _GLOBAL_SCIM_SERVICE
         if _GLOBAL_SCIM_SERVICE is not None and desired_key == _GLOBAL_SCIM_KEY:
+            _GLOBAL_SCIM_ENV_STAMP = env_stamp
             return _GLOBAL_SCIM_SERVICE
         if backend == "memory":
             _GLOBAL_SCIM_SERVICE = SCIMDirectoryService()
         else:
             _GLOBAL_SCIM_SERVICE = SCIMDirectoryService(connection_manager=get_query_pool(settings))
         _GLOBAL_SCIM_KEY = desired_key
+        _GLOBAL_SCIM_ENV_STAMP = env_stamp
         return _GLOBAL_SCIM_SERVICE
 
 
 def set_scim_directory_service(service: SCIMDirectoryService | None) -> None:
     """Overrides or resets the global SCIMDirectoryService instance (used in tests)."""
-    global _GLOBAL_SCIM_SERVICE, _GLOBAL_SCIM_EXPLICIT, _GLOBAL_SCIM_KEY
+    global _GLOBAL_SCIM_SERVICE, _GLOBAL_SCIM_EXPLICIT, _GLOBAL_SCIM_KEY, _GLOBAL_SCIM_ENV_STAMP
     with _SCIM_LOCK:
         _GLOBAL_SCIM_SERVICE = service
         _GLOBAL_SCIM_EXPLICIT = service is not None
         _GLOBAL_SCIM_KEY = None
+        _GLOBAL_SCIM_ENV_STAMP = None
 
 
 __all__ = [

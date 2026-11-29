@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
 import re
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -262,3 +267,150 @@ def _build_members_json(
         if gid.strip():
             out.append({"value": gid.strip(), "type": "Group"})
     return out
+
+
+def _row_to_user(row: tuple[object, ...]) -> SCIMUserRecord:
+    raw_meta = row[10]
+    meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})  # type: ignore[call-overload]
+    raw_scopes = row[9]
+    scopes = [str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple)) else []
+    return SCIMUserRecord(
+        tenant_id=row[0] if isinstance(row[0], UUID) else UUID(str(row[0])),
+        scim_user_id=str(row[1]),
+        domain_id=str(row[2]),
+        external_id=str(row[3] or ""),
+        user_name=str(row[4]),
+        email=str(row[5] or ""),
+        display_name=str(row[6] or ""),
+        active=bool(row[7]),
+        role_override=_parse_role(row[8]),
+        custom_scopes=scopes,
+        metadata_json=meta,
+        created_at=row[11] if isinstance(row[11], datetime) else datetime.now(UTC),
+        updated_at=row[12] if isinstance(row[12], datetime) else datetime.now(UTC),
+    )
+
+
+def _row_to_group(row: tuple[object, ...]) -> SCIMGroupRecord:
+    raw_meta = row[9]
+    meta = json.loads(raw_meta) if isinstance(raw_meta, str) else dict(raw_meta or {})  # type: ignore[call-overload]
+    raw_users = row[5]
+    raw_groups = row[6]
+    raw_scopes = row[7]
+    return SCIMGroupRecord(
+        tenant_id=row[0] if isinstance(row[0], UUID) else UUID(str(row[0])),
+        scim_group_id=str(row[1]),
+        domain_id=str(row[2]),
+        external_id=str(row[3] or ""),
+        display_name=str(row[4]),
+        member_user_ids=[str(u) for u in raw_users] if isinstance(raw_users, (list, tuple)) else [],
+        member_group_ids=[str(g) for g in raw_groups]
+        if isinstance(raw_groups, (list, tuple))
+        else [],
+        mapped_scopes=[str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple)) else [],
+        mapped_role=_parse_role(row[8]),
+        metadata_json=meta,
+        created_at=row[10] if isinstance(row[10], datetime) else datetime.now(UTC),
+        updated_at=row[11] if isinstance(row[11], datetime) else datetime.now(UTC),
+    )
+
+
+class SCIMDeactivationCache:
+    """Thread-safe 5s TTL + optional Redis cache for case-insensitive SCIM deactivation checks."""
+
+    def __init__(self, *, ttl_seconds: float = 5.0) -> None:
+        self._ttl_seconds = max(0.5, float(ttl_seconds))
+        self._lock = threading.RLock()
+        self._local: dict[tuple[str, str], tuple[bool, float]] = {}
+        self._cached_default_redis_url: str | None = None
+        self._cached_redis_url: str | None = None
+        self._cached_redis_client: Any | None = None
+
+    @staticmethod
+    def _norm_key(tenant_id: UUID, alias: str) -> tuple[str, str] | None:
+        clean = alias.strip().lower()
+        return (str(tenant_id), clean) if clean else None
+
+    @staticmethod
+    def _redis_key(tenant_id: UUID, norm_alias: str) -> str:
+        return f"scout:scim_deact:{tenant_id}:{norm_alias}"
+
+    def _get_redis(self) -> Any | None:
+        env_url = os.environ.get("SCOUT_REDIS_URL")
+        if env_url is not None:
+            url = env_url.strip()
+        elif self._cached_default_redis_url is not None:
+            url = self._cached_default_redis_url
+        else:
+            from context_scout.config import ScoutSettings
+
+            url = (ScoutSettings().redis_url or "").strip()
+            with self._lock:
+                self._cached_default_redis_url = url
+        if not url:
+            return None
+        with self._lock:
+            if self._cached_redis_client is not None and self._cached_redis_url == url:
+                return self._cached_redis_client
+            if self._cached_redis_client is not None and hasattr(
+                self._cached_redis_client, "close"
+            ):
+                self._cached_redis_client.close()
+            import context_scout.api.dependencies as deps_mod
+
+            deps_any: Any = deps_mod
+            self._cached_redis_client = deps_any._StdlibRESP2Client(url)
+            self._cached_redis_url = url
+            return self._cached_redis_client
+
+    def get(self, tenant_id: UUID, user_id: str) -> bool | None:
+        key = self._norm_key(tenant_id, user_id)
+        if key is None:
+            return None
+        r_client = self._get_redis()
+        if r_client is not None:
+            try:
+                raw = r_client.get(self._redis_key(tenant_id, key[1]))
+                if raw is not None:
+                    val = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    return val == "1"
+            except (OSError, RuntimeError):
+                pass
+        now = time.monotonic()
+        with self._lock:
+            entry = self._local.get(key)
+            if entry is None:
+                return None
+            deactivated, expires_at = entry
+            if now >= expires_at:
+                self._local.pop(key, None)
+                return None
+            return deactivated
+
+    def set(self, tenant_id: UUID, user_id: str, deactivated: bool) -> None:
+        key = self._norm_key(tenant_id, user_id)
+        if key is None:
+            return
+        r_client = self._get_redis()
+        if r_client is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                r_client.setex(
+                    self._redis_key(tenant_id, key[1]),
+                    max(1, int(self._ttl_seconds)),
+                    "1" if deactivated else "0",
+                )
+        with self._lock:
+            self._local[key] = (bool(deactivated), time.monotonic() + self._ttl_seconds)
+
+    def invalidate_aliases(self, tenant_id: UUID, aliases: Sequence[str]) -> None:
+        norm_aliases = {a.strip().lower() for a in aliases if a and a.strip()}
+        if not norm_aliases:
+            return
+        with self._lock:
+            for norm in norm_aliases:
+                self._local.pop((str(tenant_id), norm), None)
+        r_client = self._get_redis()
+        if r_client is not None:
+            for norm in norm_aliases:
+                with contextlib.suppress(OSError, RuntimeError):
+                    r_client.delete(self._redis_key(tenant_id, norm))

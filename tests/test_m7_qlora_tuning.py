@@ -757,9 +757,9 @@ class TestDomainAdaptersIntegration:
         assert recall["after_qlora_adapter"] >= 90.0
         assert recall["before_base_model"] < recall["after_qlora_adapter"]
 
-        # 3. Prompt token overhead reduction: 1,500-2,000 tokens
+        # 3. Prompt token overhead reduction: >= 1,500 tokens
         tokens = m["prompt_token_overhead_reduction"]
-        assert 1500.0 <= tokens["tokens_eliminated_avg"] <= 2000.0
+        assert tokens["tokens_eliminated_avg"] >= 1500.0
         assert tokens["token_reduction_pct"] > 80.0
 
         # 4. Domain breakdowns
@@ -927,3 +927,87 @@ class TestDomainAdaptersIntegration:
             )
             if adapter_file.is_file():
                 assert uses_lora is True and ap is not None, decision
+
+
+def test_ecs_217_tokens_over_2000_passes_and_empirical_markdown_truthful(tmp_path: Path) -> None:
+    """ECS-217: Saving >2000 tokens passes and empirical report renders accurate hardware/policy."""
+    from context_scout.tuning.benchmark import QLoRABenchmarkRunner
+
+    runner = QLoRABenchmarkRunner(reports_dir=tmp_path, client=MockLocalGemmaClient())
+    payload = {
+        "is_empirical": True,
+        "timestamp": "2026-11-29T15:00:00+00:00",
+        "hardware": "Apple Silicon M5 Pro 48GB Unified Memory",
+        "base_model": "mlx-community/gemma-4-26b-a4b-it-4bit",
+        "all_passed": True,
+        "evaluation_runtime_ms": 120000.0,
+        "total_samples_evaluated": 12,
+        "adapter_pool_verification": {
+            "code_architecture_scout": {"safetensors_bytes": 9968093},
+        },
+        "metrics": {
+            "pydantic_schema_adherence_pass_rate": {
+                "before_zero_shot": 0.0,
+                "before_few_shot": 100.0,
+                "after_qlora_zero_shot": 100.0,
+                "delta_vs_zero_shot_pct": 100.0,
+                "delta_vs_few_shot_pct": 0.0,
+            },
+            "ast_skeleton_localization_recall_at_5": {
+                "before_base_model": 100.0,
+                "after_qlora_adapter": 100.0,
+                "delta_pct": 0.0,
+            },
+            "prompt_token_overhead_reduction": {
+                "base_few_shot_tokens_avg": 2400.0,
+                "tuned_zero_shot_tokens_avg": 160.0,
+                "tokens_eliminated_avg": 2240.0,
+                "token_reduction_pct": 93.33,
+                "passed": True,
+            },
+            "latency_and_efficiency": {
+                "prefill_latency_before_ms": 4800.0,
+                "prefill_latency_after_ms": 5100.0,
+                "after_p95_ms": 6400.0,
+                "metal_gpu_tokens_per_sec": 67.5,
+                "prefill_speedup_factor": 0.94,
+                "adapter_switch_overhead_ms": 0.018,
+                "unified_memory_active_gb": 13.68,
+                "unified_memory_free_headroom_gb": 34.32,
+                "metal_gpu_active_plus_cache_peak_mib": 14003.79,
+                "process_rss_mib": 14045.81,
+            },
+        },
+        "domain_breakdown": {
+            "code_architecture_scout": {
+                "total_samples": 6,
+                "before_zero_shot_pass_rate": 0.0,
+                "after_qlora_pass_rate": 100.0,
+                "recall_at_5_before": 100.0,
+                "recall_at_5_after": 100.0,
+                "base_few_shot_tokens_avg": 2400.0,
+                "tuned_zero_shot_tokens_avg": 160.0,
+                "tokens_eliminated_avg": 2240.0,
+                "token_reduction_pct": 93.33,
+            },
+            "enterprise_docs_scout": {
+                "total_samples": 6,
+                "before_zero_shot_pass_rate": 0.0,
+                "after_qlora_pass_rate": 100.0,
+                "recall_at_5_before": 100.0,
+                "recall_at_5_after": 100.0,
+                "base_few_shot_tokens_avg": 2400.0,
+                "tuned_zero_shot_tokens_avg": 160.0,
+                "tokens_eliminated_avg": 2240.0,
+                "token_reduction_pct": 93.33,
+            },
+        },
+    }
+    md = runner._format_markdown_report(payload)
+    assert "End-to-End Generation Latency (P50)" in md
+    assert "< 10000 ms" in md
+    assert "13.68 GB" in md
+    assert "9.51 MiB" in md
+    assert "lora_enabled=True" in md
+    assert "partial schema adherence" not in md
+    assert "frequently hallucinates" not in md

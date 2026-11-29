@@ -147,3 +147,73 @@ def test_collect_report_derived_metrics_reads_repo_reports() -> None:
     assert 0.0 < data["src_max_file_loc"] <= 1200.0
     assert data["src_file_count"] >= 200.0
     assert json.dumps(data)
+
+
+def test_ecs_216_baseline_diff_measured_deadband_and_unmeasured_sla_gate(tmp_path: Path) -> None:
+    """ECS-216: Validates MEASURED verdict, 1% Docker deadband, and --require-all-measured."""
+    from context_scout.evals.baseline_ledger import BASELINE_INPUTS_REL_DIR
+
+    assert str(BASELINE_INPUTS_REL_DIR) == ".cache/context_scout/baseline_inputs"
+
+    snap_before = _sample_snapshot(label="before", suff=100.0, latency_p95=100.0, is_empirical=0.0)
+    snap_before.dimensions["resource_and_container_footprint"]["metal_gpu_tokens_per_sec"] = metric(
+        0.0, "tok/s", "higher_better"
+    )
+    snap_before.dimensions["engineering_and_supply_chain"]["full_parallel_pytest_runtime_s"] = (
+        metric(0.0, "s", "lower_better", 900.0)
+    )
+    snap_before.dimensions["webui_and_ux"]["browser_sse_render_ms"] = metric(
+        0.0, "ms", "lower_better", 5000.0, "not_run", measured=False
+    )
+
+    snap_after = _sample_snapshot(label="after", suff=100.0, latency_p95=100.0, is_empirical=1.0)
+    snap_after.dimensions["resource_and_container_footprint"]["docker_api_image_mib"] = metric(
+        1898.0, "MiB", "lower_better", 2048.0
+    )
+    snap_after.dimensions["resource_and_container_footprint"]["metal_gpu_tokens_per_sec"] = metric(
+        68.5, "tok/s", "higher_better"
+    )
+    snap_after.dimensions["engineering_and_supply_chain"]["full_parallel_pytest_runtime_s"] = (
+        metric(420.0, "s", "lower_better", 900.0)
+    )
+    snap_after.dimensions["webui_and_ux"]["browser_sse_render_ms"] = metric(
+        0.0, "ms", "lower_better", 5000.0, "not_run", measured=False
+    )
+    # Zero-tolerance error/leak metric moving from 0 -> >0 MUST still be REGRESSED
+    snap_after.dimensions["concurrency_and_throughput"]["concurrent_error_pct"] = metric(
+        1.0, "%", "lower_better", 0.0
+    )
+
+    diffs = {(r.dimension, r.metric): r for r in compare_snapshots(snap_before, snap_after)}
+    assert diffs[("empirical_model_and_lora", "is_empirical_metal_gpu")].verdict == "MEASURED"
+    assert diffs[("resource_and_container_footprint", "metal_gpu_tokens_per_sec")].verdict == (
+        "MEASURED"
+    )
+    assert diffs[("engineering_and_supply_chain", "full_parallel_pytest_runtime_s")].verdict == (
+        "MEASURED"
+    )
+    assert diffs[("resource_and_container_footprint", "docker_api_image_mib")].verdict == (
+        "UNCHANGED"
+    )
+    assert diffs[("webui_and_ux", "browser_sse_render_ms")].verdict == "UNCHANGED"
+    assert diffs[("concurrency_and_throughput", "concurrent_error_pct")].verdict == "REGRESSED"
+
+    # Unmeasured metric passes default SLA check, but fails when require_all_measured=True
+    unmeasured_only = _sample_snapshot(label="unm", is_empirical=1.0)
+    unmeasured_only.dimensions["webui_and_ux"]["browser_sse_render_ms"] = metric(
+        0.0, "ms", "lower_better", 5000.0, "not_run", measured=False
+    )
+    assert enforce_snapshot_slas(unmeasured_only, require_all_measured=False) == []
+    strict_failures = enforce_snapshot_slas(unmeasured_only, require_all_measured=True)
+    assert len(strict_failures) == 1
+    assert "browser_sse_render_ms" in strict_failures[0]
+
+    # Verify collect_report_derived_metrics reads from .cache/context_scout/baseline_inputs/
+    fake_root = tmp_path / "repo"
+    inputs = fake_root / BASELINE_INPUTS_REL_DIR
+    inputs.mkdir(parents=True)
+    (inputs / "soak_summary.json").write_text(json.dumps({"burst_rps": 42.5}), encoding="utf-8")
+    (fake_root / "src" / "context_scout").mkdir(parents=True)
+    (fake_root / "src" / "context_scout" / "__init__.py").write_text("__version__='1.1.1'\n")
+    collected = collect_report_derived_metrics(fake_root)
+    assert collected["soak"]["burst_rps"] == 42.5

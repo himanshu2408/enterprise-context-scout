@@ -1,8 +1,8 @@
-# Enterprise Context Scout (`v1.1.0`)
+# Enterprise Context Scout (`v1.1.1`)
 ## Principal Architecture Blueprint, Trade-Off Defense & Implementation Specification
 
 **Project Repository:** `enterprise-context-scout`  
-**Release Version:** `1.1.0` (Apache-2.0)  
+**Release Version:** `1.1.1` (Apache-2.0)  
 **Last Updated:** 2026-11-29  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
 **Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `google/embeddinggemma-2`, `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
@@ -57,7 +57,7 @@ flowchart TD
     subgraph Retrieval["3. 5-Pillar Retrieval Engine (PostgreSQL 17 23/23 FORCE RLS)"]
         direction LR
         P1["Pillar 1: Zoekt RE2 + CoW MR Overlays\n(ref_snapshots, overlay_file_deltas)"]
-        P2["Pillar 2: 12-Lang Tree-sitter & SCIP\n+ Cross-Boundary Contracts + CODEOWNERS"]
+        P2["Pillar 2: 15-Plugin Tree-sitter & SCIP\n+ Cross-Boundary Contracts + CODEOWNERS"]
         P3["Pillar 3: PG17 halfvec(D) Blue/Green HNSW\n(embedding_spaces, iterative_scan=relaxed_order)"]
         P4["Pillar 4: BM25 tsvector + pg_trgm\n+ glossary.yaml + Docling Tables"]
         P5["Pillar 5: AST Side-Effects (side_effects)\n+ Living Repo Wiki + ConflictDetector"]
@@ -197,8 +197,8 @@ Candidate results from Zoekt RE2 / `pg_trgm`, BM25 `tsvector` (+ `glossary.yaml`
 $$\text{RRF}_{\text{raw}}(s) = \sum_{m=1}^{M} \frac{1}{60 + \text{rank}_m(s)}, \quad \text{RRF}_{\text{norm}}(s) = \frac{\text{RRF}_{\text{raw}}(s)}{M / 61} \in [0.0, 1.0]$$
 Cross-encoder reranking applies recency/version-supersession penalties (ensuring canonical `v3` runbooks outrank archived pages), demotes boilerplate/noise chunks, and feeds `ConflictDetector` to flag code-vs-stale-RFC discrepancies.
 
-### 5.2 12-Language AST/SCIP & Pillar-5 Side-Effects
-- `ASTExtractor` (`src/context_scout/ast_engine/`) runs Tree-sitter and SCIP indexers across 12 languages with fail-closed syntax-error abstention on Tree-sitter grammars, explicit `low_confidence_fallback` tagging on regex fallbacks, iterative single-pass HCL parsing (`<250 ms` on 100 KB inputs even under heavy GC pressure), and `CrossBoundaryContractLinker` edges (HTTP routes, DTOs, SQL tables, Terraform resources).
+### 5.2 15-Plugin AST/SCIP & Pillar-5 Side-Effects
+- `ASTExtractor` (`src/context_scout/ast_engine/`) runs `15` built-in `LanguagePlugin`s (`6` Tree-sitter grammars + `9` structural/contract/SCIP extractors) with fail-closed syntax-error abstention on Tree-sitter grammars, explicit `low_confidence_fallback` tagging on regex fallbacks, iterative single-pass HCL parsing (`<250 ms` on 100 KB inputs even under heavy GC pressure), and `CrossBoundaryContractLinker` edges (HTTP routes, DTOs, SQL tables, Terraform resources).
 - `ASTDependencyExpander` attaches 1-hop and 2-hop `USES_TYPE` / `INHERITS` / `IMPORTS` definitions, up to `8` diverse `CALLS` callers, and matching `TESTED_BY` tests within a `10,000`-token expansion cap, sliced byte-for-byte by `DeterministicSlicer`.
 - Pillar 5 indexes AST side effects (`side_effects`: database mutations, external HTTP calls, message queue publishes, lock operations) and living repo wiki summaries.
 
@@ -253,14 +253,14 @@ enterprise-context-scout/
 ├── examples/quant_dogfood/             # Isolated finance dogfooding example (zero core coupling)
 ├── reports/
 │   ├── baselines/                      # Versioned 10-dimension EnterpriseBaselineSnapshot ledger & comparisons
-│   └── v1_ga_release_scorecard.md      # Authoritative v1.1.0 L1–L12 release verification scorecard
+│   └── v1_ga_release_scorecard.md      # Authoritative v1.1.1 L1–L12 release verification scorecard
 ├── scripts/enterprise_baseline.py      # 10-dimension baseline capture, diff & SLA enforcement CLI
 ├── scripts/generate_aibom.py           # Signed CycloneDX 1.6 AI-BOM + Sigstore Cosign verification
 ├── scripts/smoke_e2e_live_stack.py     # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 & CDP browser smoke
 ├── src/context_scout/
 │   ├── agents/                         # 3-graph ADK workflow, ProcessMLXModelCache singleton, PreFlightValidator, ClaimVerifier, vLLM v0.34/MLX
 │   ├── api/                            # FastAPI SSE, IAP/OIDC/SCIM, stateless MCP HTTP, /health/{live,ready}
-│   ├── ast_engine/                     # 12-lang Tree-sitter/SCIP (PEP 562 lazy package exports), slicer
+│   ├── ast_engine/                     # 15-plugin Tree-sitter/SCIP (PEP 562 lazy package exports), slicer
 │   ├── connectors/                     # GitLab 18.7+, GitHub App, Confluence, Jira, air-gap bundle, 3-tier sync
 │   ├── db/                             # Alembic migrations 0001–0024, RLSConnectionManager, PG17 repositories
 │   ├── evals/                          # Retrieval, citation faithfulness, 10-dim baseline ledger/probes, wiki-scale harnesses

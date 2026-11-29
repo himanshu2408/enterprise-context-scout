@@ -7,7 +7,7 @@ Exercises:
    and concurrent ``IndexingWorker.run_once()``).
 2. 150-cycle sustained query soak checking RSS growth ``< 50 MiB`` and ``0`` leaked DB connections.
 3. Mid-run Redis disconnect + vLLM HTTP 503 fault injection verifying ``$0`` fail-closed abstention
-   and ``< 1s`` recovery (``/tmp/ecs_soak_summary.json``).
+   and ``< 1s`` recovery (``.cache/context_scout/baseline_inputs/soak_summary.json``).
 """
 
 from __future__ import annotations
@@ -370,7 +370,15 @@ async def test_concurrent_multitenant_pool_soak_and_fault_injection(
                 srv.shutdown()
                 srv.server_close()
 
-            Path("/tmp/ecs_soak_summary.json").write_text(
+            soak_summary_path = (
+                Path(__file__).resolve().parents[2]
+                / ".cache"
+                / "context_scout"
+                / "baseline_inputs"
+                / "soak_summary.json"
+            )
+            soak_summary_path.parent.mkdir(parents=True, exist_ok=True)
+            soak_summary_path.write_text(
                 json.dumps(
                     {
                         "total_requests": 80,

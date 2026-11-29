@@ -2,8 +2,8 @@
   "schema_version": "1.0",
   "initial_label": "v1.0.1_83024b8f",
   "initial_path": "baseline_v1.0.1_83024b8f.json",
-  "latest_label": "v1.1.0",
-  "latest_path": "baseline_v1.1.0.json",
+  "latest_label": "v1.1.1",
+  "latest_path": "baseline_v1.1.1.json",
   "entries": [
     {
       "label": "v1.0.1_83024b8f",
@@ -16,9 +16,17 @@
     {
       "label": "v1.1.0",
       "app_version": "1.1.0",
-      "git_sha": "83024b8f",
+      "git_sha": "8195fb06",
       "captured_at_utc": "2026-11-28T23:42:02.504589+00:00",
       "snapshot_file": "baseline_v1.1.0.json",
+      "sla_passed": true
+    },
+    {
+      "label": "v1.1.1",
+      "app_version": "1.1.1",
+      "git_sha": "8195fb06",
+      "captured_at_utc": "2026-11-29T15:16:29.800468+00:00",
+      "snapshot_file": "baseline_v1.1.1.json",
       "sla_passed": true
     }
   ]

@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--compare-previous", action="store_true")
     run_p.add_argument("--enforce-slas", action="store_true")
     run_p.add_argument("--require-empirical-m7", action="store_true")
+    run_p.add_argument("--require-all-measured", action="store_true")
     run_p.add_argument("--live-mlx-samples", type=int, default=3)
 
     cmp_p = sub.add_parser("compare", help="Compare two captured baseline JSON files.")
@@ -40,11 +41,13 @@ def main(argv: list[str] | None = None) -> int:
     cmp_p.add_argument("--output-md", type=Path, default=None)
     cmp_p.add_argument("--enforce-slas", action="store_true")
     cmp_p.add_argument("--require-empirical-m7", action="store_true")
+    cmp_p.add_argument("--require-all-measured", action="store_true")
 
     ver_p = sub.add_parser("verify", help="Verify latest baseline snapshot against SLA bounds.")
     ver_p.add_argument("--baselines-dir", type=Path, default=DEFAULT_BASELINES_DIR)
     ver_p.add_argument("--enforce-slas", action="store_true", default=True)
     ver_p.add_argument("--require-empirical-m7", action="store_true")
+    ver_p.add_argument("--require-all-measured", action="store_true")
 
     args = parser.parse_args(argv)
 
@@ -60,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
             compare_previous=args.compare_previous and not args.capture_only,
             enforce_slas=args.enforce_slas and not args.capture_only,
             require_empirical_m7=args.require_empirical_m7,
+            require_all_measured=args.require_all_measured,
         )
         print(f"[BASELINE] Saved {snap_path} (index: {idx_path})")
         if cmp_path is not None:
@@ -78,7 +82,11 @@ def main(argv: list[str] | None = None) -> int:
         after_snap = EnterpriseBaselineSnapshot.model_validate_json(
             args.after.read_text(encoding="utf-8")
         )
-        failures = enforce_snapshot_slas(after_snap, require_empirical_m7=args.require_empirical_m7)
+        failures = enforce_snapshot_slas(
+            after_snap,
+            require_empirical_m7=args.require_empirical_m7,
+            require_all_measured=args.require_all_measured,
+        )
         md = render_comparison_markdown(
             after_snap,
             initial=before_snap,
@@ -104,7 +112,9 @@ def main(argv: list[str] | None = None) -> int:
             (args.baselines_dir / idx.latest_path).read_text(encoding="utf-8")
         )
         failures = enforce_snapshot_slas(
-            latest_snap, require_empirical_m7=args.require_empirical_m7
+            latest_snap,
+            require_empirical_m7=args.require_empirical_m7,
+            require_all_measured=args.require_all_measured,
         )
         if failures:
             for f in failures:

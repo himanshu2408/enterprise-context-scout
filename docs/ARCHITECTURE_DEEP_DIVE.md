@@ -44,7 +44,7 @@ Every query emits structured `StageExecutionTrace` and `StageConfidence` objects
      - **Check 2 (Target Identifier Grounding):** Target modification symbols must exist in the indexed repository AST.
      - **Check 3 (Retrieval Quality Floor):** Requires `normalized_rrf_score >= 0.65` (`PreFlightValidator.DEFAULT_MIN_RRF_SCORE` / `ScoutSettings.min_retrieval_confidence`) and calibrated retrieval score `>= CALIBRATED_RELEVANCE_FLOOR` (`0.34`), with zero hardcoded API request defaults.
      - **Check 4 (Verbatim Quote Faithfulness):** Every `DocCitationSpan.verbatim_quote` must match the source chunk with `>= 0.98` NFKC + whitespace-normalized token overlap.
-     - **Freshness & Scepticism Checks:** Rejects superseded Confluence pages, terminal Jira resolutions (`Won't Fix`, `Duplicate`, etc.), and quant strategies violating statutory friction floors.
+     - **Freshness & Scepticism Checks:** Rejects superseded Confluence pages, terminal Jira resolutions (`Won't Fix`, `Duplicate`), and pluggable domain-plugin validation checks (for example, isolated extensions under `examples/`).
    - **Bounce-Back & Abstention:** On failure, bounces structured remediation feedback back to Stage 3 (`max_bounce_backs = 1` local retry turn at `$0`). If still insufficient or ungrounded, emits `InsufficientContextDiagnostic(paid_tokens_spent=0)` and `final_decision="abstain_zero_paid"`.
 5. **Optional Stage 5 — Single-Shot Export & Opt-In Cloud Handoff (`src/context_scout/agents/gemini_executor.py`):**
    - Triggered only on explicit user action (`POST /api/v1/handoff/preview` -> `POST /api/v1/handoff/apply`, requiring atomic single-consume tenant+user confirmation token and `confirmed=True`).
@@ -93,7 +93,7 @@ flowchart LR
   - `LatexDocParser`: Resolves `\input`/`\include`/`\subfile` includes and keeps display/inline math (`equation`, `align`, `gather`, `multline`, `$$...$$`) and `table`/`tabular` floats intact as atomic chunks while tracking `\section`/`\subsection` breadcrumbs.
   - `PdfDocParser`: `pypdf` extraction with NUL-byte sanitization and section heading detection.
   - `MarkdownTableChunker` & Markup Strippers: Preserves GitHub-flavored Markdown tables with fenced code-block guards, plus clean parsing for `.md`, `.mdx`, `.adoc`, `.sgml`, `.rst`, `.html`, `.json`, and `.csv`.
-- **Contextual Headers (`src/context_scout/ingestion/contextualizer.py`):** Supports an optional HTTP `google/gemma-4-E4B-it` 50-token header client, while the indexed local PostgreSQL 17 corpora (`31,704` DE + `14,188` Quant chunks) use `DeterministicContextualizer` section/metadata breadcrumbs before 768-d embedding.
+- **Contextual Headers (`src/context_scout/ingestion/contextualizer.py`):** Supports an optional HTTP `google/gemma-4-E4B-it` 50-token header client, while the indexed local PostgreSQL 17 corpora (`data_engineering_scout`, `enterprise_docs_scout`) use `DeterministicContextualizer` section/metadata breadcrumbs before 768-d embedding.
 - **3-Way Hybrid RRF (`src/context_scout/db/repositories.py`, `bm25.py`):** Fuses 768-dim `google/embeddinggemma-2` cosine similarity (`embedding <=> %s::vector`), PostgreSQL `tsvector` BM25 (`websearch_to_tsquery` + `ts_rank_cd`), and `pg_trgm` (`word_similarity`) weighted by `authority_weight`, `market_scope`, and `doc_title`, normalized to `[0.0, 1.0]` (`k = 60`).
 - **Calibrated Relevance Filtering:** `CALIBRATED_RELEVANCE_FLOOR = 0.34` filters weak cosine/BM25 noise before Stage 3 synthesis; license headers and boilerplate chunks (`is_license_or_stub_text`) are rejected deterministically.
 - **Confluence Version Supersession & `ConflictDetector` (`src/context_scout/agents/conflict_detector.py`):** Enforces monotonic `version_number` supersession (older versions marked `is_stale=True` with `superseded_by` links) and flags contradictions between current code/AST implementations and stale RFCs or deprecated wiki pages.
@@ -104,8 +104,8 @@ flowchart LR
 ## 4. Local Inference & Memory Architecture
 
 - **Primary Local Model:** `mlx-community/gemma-4-26b-a4b-it-4bit` (`google/gemma-4-26B-A4B-it`), a sparse Mixture-of-Experts model with **25.2B total / 3.8B active parameters** per token (`~17.1 GB` 4-bit footprint, streaming `~2.2 GB` active weights per token).
-- **Single-Slot GPU Cache & POSIX Lock (`src/context_scout/agents/scout_workflow.py`):**
-  - `MAX_LOADED_MLX_MODELS = 1` enforces a process-shared single-slot `OrderedDict` cache (`_PROCESS_MLX_CACHE`) with `mlx.core.clear_cache()` on eviction, preventing 15 GB+ Metal weight duplication across concurrent requests.
+- **Single-Slot GPU Cache & POSIX Lock (`src/context_scout/agents/mlx_process_cache.py`):**
+  - `MAX_LOADED_MLX_MODELS = 1` enforces a process-shared single-slot `OrderedDict` cache (`ProcessMLXModelCache`) with `mlx.core.clear_cache()` on eviction, preventing 15 GB+ Metal weight duplication across concurrent requests.
   - `detect_hardware_profile()` (`src/context_scout/config.py`) clamps `--max-kv-size` dynamically (`8,192` for `<24 GB`, `16,384` for `24–35 GB`, `32,768` for `>= 36 GB` such as a 48 GB Apple M5 Pro).
   - `/tmp/context_scout_gpu.lock` serializes GPU access between inference and QLoRA training.
 - **Metal Race Prevention (`src/context_scout/retrieval/embedder.py`):** `SCOUT_EMBEDDING_DEVICE=cpu` pins PyTorch `google/embeddinggemma-2` (768-d) to CPU when running alongside MLX Metal inference so concurrent Metal command buffers never contend.

@@ -623,6 +623,7 @@ class ConfirmationTokenStore:
         self._default_ttl_seconds = default_ttl_seconds
         self._explicit_redis_url = redis_url
         self._explicit_redis_client = redis_client
+        self._cached_default_redis_url: str | None = None
         self._cached_redis_url: str | None = None
         self._cached_redis_client: Any | None = None
         self._key_prefix = key_prefix
@@ -630,12 +631,18 @@ class ConfirmationTokenStore:
     def _get_redis_client(self) -> Any | None:
         if self._explicit_redis_client is not None:
             return self._explicit_redis_client
-        url = (
-            self._explicit_redis_url
-            or os.environ.get("SCOUT_REDIS_URL")
-            or ScoutSettings().redis_url
-            or ""
-        ).strip()
+        if self._explicit_redis_url is not None:
+            url = self._explicit_redis_url.strip()
+        else:
+            env_url = os.environ.get("SCOUT_REDIS_URL")
+            if env_url is not None:
+                url = env_url.strip()
+            elif self._cached_default_redis_url is not None:
+                url = self._cached_default_redis_url
+            else:
+                url = (ScoutSettings().redis_url or "").strip()
+                with self._lock:
+                    self._cached_default_redis_url = url
         if not url:
             return None
         if self._cached_redis_client is not None and self._cached_redis_url == url:

@@ -1,6 +1,6 @@
-# Enterprise Context Scout — Roadmap & Known Limits (`v1.1.0`)
+# Enterprise Context Scout — Roadmap & Known Limits (`v1.1.1`)
 
-> Concise engineering roadmap and known system boundaries for **Enterprise Context Scout (`v1.1.0`)**, replacing archived milestone logs previously under `docs/phase_reports/`.
+> Concise engineering roadmap and known system boundaries for **Enterprise Context Scout (`v1.1.1`)**, replacing archived milestone logs previously under `docs/phase_reports/`.
 
 ## 1. Product Scope & Supported Sources
 Enterprise Context Scout focuses strictly on enterprise engineering stack sources:

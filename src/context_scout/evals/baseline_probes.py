@@ -29,7 +29,7 @@ from context_scout.api.main import create_app
 from context_scout.config import ScoutSettings
 from context_scout.db.migrations_runner import run_alembic_downgrade, run_alembic_upgrade
 from context_scout.db.repositories import InMemoryRLSRepository, PostgresRLSRepository
-from context_scout.db.schema import CodeFileRecord
+from context_scout.db.schema import CodeFileRecord, DocChunkRecord
 from context_scout.db.session import PoolRole, RLSConnectionManager
 from context_scout.evals.baseline_ledger import (
     BaselineMetricValue,
@@ -86,15 +86,42 @@ def _query_pg17_version_and_rls(settings: ScoutSettings) -> tuple[str, int]:
     return f"PostgreSQL {pg_ver}", rls_cnt
 
 
+def _semver_tag_key(tag: str) -> tuple[int, int, int, str]:
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(.*)$", tag.strip())
+    if not m:
+        return (0, 0, 0, tag)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4))
+
+
 def _probe_docker_images_mib() -> dict[str, float]:
     docker_bin = shutil.which("docker")
     res = {"api": 0.0, "worker": 0.0, "sidecar": 0.0, "webui": 0.0}
     if not docker_bin:
         return res
     for key in tuple(res):
-        for tag in (f"ecs-smoke-{key}:v{__version__}", f"ecs-smoke-{key}:v1.0.1"):
+        repo = f"ecs-smoke-{key}"
+        candidates = [f"{repo}:v{__version__}"]
+        list_proc = subprocess.run(
+            [docker_bin, "images", "--format", "{{.Tag}}", repo],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if list_proc.returncode == 0:
+            tags = [
+                t.strip()
+                for t in list_proc.stdout.splitlines()
+                if t.strip() and t.strip() != "<none>" and t.strip().startswith("v")
+            ]
+            tags.sort(key=_semver_tag_key, reverse=True)
+            for tag in tags:
+                ref = f"{repo}:{tag}"
+                if ref not in candidates:
+                    candidates.append(ref)
+        for tag_ref in candidates:
             proc = subprocess.run(
-                [docker_bin, "image", "inspect", "--format", "{{.Size}}", tag],
+                [docker_bin, "image", "inspect", "--format", "{{.Size}}", tag_ref],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -202,10 +229,12 @@ def _probe_api_and_sse(settings: ScoutSettings, *, live_mlx_samples: int) -> dic
     prev_secret = os.environ.get("SCOUT_AUTH_HMAC_SECRET")
     prev_req = os.environ.get("SCOUT_REQUIRE_SIGNED_AUTH")
     prev_mlx = os.environ.get("CONTEXT_SCOUT_USE_LIVE_MLX")
+    prev_mlx_ep = os.environ.get("SCOUT_LOCAL_MLX_ENDPOINT")
 
     os.environ["SCOUT_AUTH_HMAC_SECRET"] = "scout-baseline-probe-hmac-secret-32-chars!!"
     os.environ["SCOUT_REQUIRE_SIGNED_AUTH"] = "true"
     os.environ.pop("CONTEXT_SCOUT_USE_LIVE_MLX", None)
+    os.environ.pop("SCOUT_LOCAL_MLX_ENDPOINT", None)
     dependencies._shared_repo = None
     from context_scout.agents.scout_workflow import LocalGemmaClient
 
@@ -221,7 +250,67 @@ def _probe_api_and_sse(settings: ScoutSettings, *, live_mlx_samples: int) -> dic
     mlx_pack: list[float] = []
     burst_rps = 0.0
     burst_err_pct = 0.0
+    burst_leak_count = 0.0
+    rto_ms = 0.0
+
+    probe_tenant_b = uuid.uuid4()
+    probe_domain_b = "enterprise_docs_scout"
+    sentinel_b = f"SENTINEL_BASELINE_PROBE_{probe_tenant_b.hex[:12]}"
+    pg_repo = PostgresRLSRepository()
+    probe_mgr = RLSConnectionManager(
+        settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION
+    )
+    b_scopes = ["public", "public_docs", "corpus:enterprise_docs", "domain:enterprise_docs_scout"]
+    p_b = PrincipalContext(
+        user_id="baseline_probe_b",
+        role=RoleType.ENGINEER,
+        allowed_scopes=b_scopes,
+        tenant_id=probe_tenant_b,
+    )
+    embedder = get_embedding_provider(dimensions=768)
+    vec_b = embedder.embed_text(f"Baseline probe isolation {sentinel_b}", is_query=False)
     try:
+        with psycopg.connect(settings.db_admin_url, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                """
+                INSERT INTO domain_packs
+                    (tenant_id, domain_id, display_name, lora_adapter_id,
+                     primary_truth_source, freshness_half_life_days, config_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT (tenant_id, domain_id) DO NOTHING;
+                """,
+                (
+                    probe_tenant_b,
+                    probe_domain_b,
+                    "Enterprise Docs Scout",
+                    "none",
+                    "document",
+                    180,
+                    "{}",
+                ),
+            )
+        with probe_mgr.scoped_transaction(p_b, enable_hnsw_iterative_scan=False) as conn:
+            pg_repo.insert_doc_chunk(
+                conn,
+                DocChunkRecord(
+                    chunk_id=uuid.uuid4(),
+                    tenant_id=probe_tenant_b,
+                    domain_id=probe_domain_b,
+                    doc_id=f"doc:{probe_tenant_b.hex[:8]}",
+                    doc_title="Baseline Probe Tenant B Isolation",
+                    source_uri=f"urn:baseline_probe:{probe_tenant_b.hex[:8]}",
+                    market_scope="GLOBAL",
+                    published_date=None,
+                    authority_weight=1.0,
+                    section_heading="Isolation",
+                    contextual_header=f"Tenant B {sentinel_b}",
+                    verbatim_content=f"Tenant B isolated probe sentinel {sentinel_b}.",
+                    metadata_json={},
+                    allowed_scopes=b_scopes,
+                    embedding=vec_b,
+                ),
+            )
+
         with TestClient(create_app()) as client:
             tok_resp = client.post(
                 "/api/v1/auth/session",
@@ -232,6 +321,14 @@ def _probe_api_and_sse(settings: ScoutSettings, *, live_mlx_samples: int) -> dic
                 },
             )
             headers = {"Authorization": f"Bearer {tok_resp.json()['access_token']}"}
+            tok_b = dependencies.create_signed_principal_token(
+                user_id="baseline_probe_b",
+                role=RoleType.ENGINEER,
+                allowed_scopes=b_scopes,
+                tenant_id=probe_tenant_b,
+            )
+            headers_b = {"Authorization": f"Bearer {tok_b}"}
+
             for _ in range(15):
                 t0 = time.perf_counter()
                 r_l = client.get("/api/v1/health/live")
@@ -278,15 +375,62 @@ def _probe_api_and_sse(settings: ScoutSettings, *, live_mlx_samples: int) -> dic
                 off_ttfe.append(first_ev or 0.0)
                 off_pack.append((time.perf_counter() - t0) * 1000.0)
 
-            def _hit_ready(_idx: int) -> bool:
-                return client.get("/api/v1/health/ready").status_code == 200
+            def _hit_auth_query(idx: int) -> tuple[bool, bool]:
+                if idx % 2 == 0:
+                    resp = client.post(
+                        "/api/v1/scout/query",
+                        headers=headers,
+                        json={
+                            "domain_id": "code_architecture_scout",
+                            "query": "How does RLSConnectionManager enforce SET LOCAL tenant_id?",
+                        },
+                    )
+                    leaked = sentinel_b in resp.text
+                    return resp.status_code == 200, leaked
+                resp = client.post(
+                    "/api/v1/scout/query",
+                    headers=headers_b,
+                    json={"domain_id": probe_domain_b, "query": f"Isolation {sentinel_b}"},
+                )
+                return resp.status_code == 200, False
 
             t_b = time.perf_counter()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                ok_list = list(pool.map(_hit_ready, range(40)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                burst_res = list(pool.map(_hit_auth_query, range(16)))
             elapsed_b = max(0.001, time.perf_counter() - t_b)
-            burst_rps = round(len(ok_list) / elapsed_b, 2)
-            burst_err_pct = round((sum(1 for x in ok_list if not x) / len(ok_list)) * 100.0, 2)
+            burst_rps = round(len(burst_res) / elapsed_b, 2)
+            burst_err_pct = round(
+                (sum(1 for ok, _ in burst_res if not ok) / len(burst_res)) * 100.0, 2
+            )
+            burst_leak_count = float(sum(1 for _, leaked in burst_res if leaked))
+
+            # Compact live endpoint fault-recovery RTO probe
+            os.environ["SCOUT_LOCAL_MLX_ENDPOINT"] = "http://127.0.0.1:63998/v1"
+            dependencies._local_gemma_client = None
+            r_fault = client.post(
+                "/api/v1/scout/query",
+                headers=headers,
+                json={"domain_id": "code_architecture_scout", "query": "nonexistent quantum fuzz"},
+            )
+            assert r_fault.status_code == 200
+            os.environ.pop("SCOUT_LOCAL_MLX_ENDPOINT", None)
+            dependencies._local_gemma_client = LocalGemmaClient(
+                adapter_pool=dependencies.get_domain_registry().adapter_pool,
+                offline_mode=True,
+            )
+            t_rto = time.perf_counter()
+            r_rec = client.post(
+                "/api/v1/scout/query",
+                headers=headers,
+                json={
+                    "domain_id": "code_architecture_scout",
+                    "query": (
+                        "Inspect PreFlightValidator in src/context_scout/agents/preflight_gate.py"
+                    ),
+                },
+            )
+            rto_ms = round((time.perf_counter() - t_rto) * 1000.0, 2)
+            assert r_rec.status_code == 200
 
         if live_mlx_samples > 0:
             os.environ["CONTEXT_SCOUT_USE_LIVE_MLX"] = "1"
@@ -324,6 +468,16 @@ def _probe_api_and_sse(settings: ScoutSettings, *, live_mlx_samples: int) -> dic
                     mlx_ttfe.append(first_ev or 0.0)
                     mlx_pack.append((time.perf_counter() - t0) * 1000.0)
     finally:
+        probe_mgr.close()
+        with psycopg.connect(settings.db_admin_url, autocommit=True) as admin_conn:
+            for tbl in (
+                "audit_events",
+                "scout_sessions",
+                "execution_telemetry",
+                "doc_chunks",
+                "domain_packs",
+            ):
+                admin_conn.execute(f"DELETE FROM {tbl} WHERE tenant_id = %s;", (probe_tenant_b,))
         dependencies._shared_repo = prev_repo
         dependencies._local_gemma_client = prev_client
         if prev_secret is None:
@@ -338,6 +492,10 @@ def _probe_api_and_sse(settings: ScoutSettings, *, live_mlx_samples: int) -> dic
             os.environ.pop("CONTEXT_SCOUT_USE_LIVE_MLX", None)
         else:
             os.environ["CONTEXT_SCOUT_USE_LIVE_MLX"] = prev_mlx
+        if prev_mlx_ep is None:
+            os.environ.pop("SCOUT_LOCAL_MLX_ENDPOINT", None)
+        else:
+            os.environ["SCOUT_LOCAL_MLX_ENDPOINT"] = prev_mlx_ep
 
     return {
         "health_live_p50_ms": percentile_ms(live_ms, 50),
@@ -350,6 +508,8 @@ def _probe_api_and_sse(settings: ScoutSettings, *, live_mlx_samples: int) -> dic
         "live_mlx_sse_full_pack_ms": percentile_ms(mlx_pack, 50),
         "burst_rps": burst_rps,
         "burst_err_pct": burst_err_pct,
+        "burst_leak_count": burst_leak_count,
+        "rto_ms": rto_ms,
     }
 
 
@@ -362,33 +522,9 @@ def _probe_resilience_and_worker(settings: ScoutSettings) -> dict[str, float]:
         allowed_scopes=["public", "audit:compliance"],
         tenant_id=DEFAULT_TENANT_ID,
     )
-    t_w = time.perf_counter()
     audit_rep = svc.verify_chain_integrity(p)
-    w_elapsed = max(0.0005, time.perf_counter() - t_w)
     mgr.close()
     assert audit_rep.valid is True, f"Primary audit chain invalid: {audit_rep}"
-    if audit_rep.checked_count >= 20:
-        worm_eps = round(audit_rep.checked_count / w_elapsed, 2)
-    else:
-        mem_audit = AuditEventChainService(connection_manager=None)
-        bench_p = PrincipalContext(
-            user_id="baseline_audit_bench",
-            role=RoleType.COMPLIANCE_OFFICER,
-            allowed_scopes=["public", "audit:compliance"],
-            tenant_id=uuid.uuid4(),
-        )
-        for idx in range(100):
-            mem_audit.record_event(
-                principal=bench_p,
-                event_type="baseline.audit.bench",
-                outcome="allow",
-                payload={"idx": idx},
-            )
-        t_wb = time.perf_counter()
-        mem_rep = mem_audit.verify_chain_integrity(bench_p)
-        wb_elapsed = max(0.0002, time.perf_counter() - t_wb)
-        assert mem_rep.valid is True and mem_rep.checked_count == 100
-        worm_eps = round(100.0 / wb_elapsed, 2)
 
     parsed_admin = urllib.parse.urlparse(settings.db_admin_url)
     maint_url = parsed_admin._replace(path="/postgres").geturl()
@@ -399,12 +535,39 @@ def _probe_resilience_and_worker(settings: ScoutSettings) -> dict[str, float]:
     )
     with psycopg.connect(maint_url, autocommit=True) as conn:
         conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(scratch_db)))
+    worm_eps = 0.0
     try:
         run_alembic_upgrade(scratch_admin, target_revision="head", app_db_url=scratch_app)
         t_al = time.perf_counter()
         run_alembic_downgrade(scratch_admin, target_revision="-1")
         run_alembic_upgrade(scratch_admin, target_revision="head", app_db_url=scratch_app)
         alembic_ms = round((time.perf_counter() - t_al) * 1000.0, 2)
+
+        scratch_mgr = RLSConnectionManager(
+            scratch_app, use_pool=True, min_size=1, max_size=2, pool_role=PoolRole.QUERY
+        )
+        try:
+            pg_audit = AuditEventChainService(connection_manager=scratch_mgr)
+            bench_p = PrincipalContext(
+                user_id="baseline_audit_bench",
+                role=RoleType.COMPLIANCE_OFFICER,
+                allowed_scopes=["public", "audit:compliance"],
+                tenant_id=uuid.uuid4(),
+            )
+            for idx in range(100):
+                pg_audit.record_event(
+                    principal=bench_p,
+                    event_type="baseline.audit.bench",
+                    outcome="allow",
+                    payload={"idx": idx},
+                )
+            t_wb = time.perf_counter()
+            pg_rep = pg_audit.verify_chain_integrity(bench_p)
+            wb_elapsed = max(0.0005, time.perf_counter() - t_wb)
+            assert pg_rep.valid is True and pg_rep.checked_count == 100
+            worm_eps = round(100.0 / wb_elapsed, 2)
+        finally:
+            scratch_mgr.close()
     finally:
         with psycopg.connect(maint_url, autocommit=True) as conn:
             conn.execute(
@@ -550,7 +713,7 @@ def _count_aibom_and_tests(repo_root: Path) -> dict[str, float]:
             else sum(1 for ln in py_collect.stdout.splitlines() if "::test_" in ln)
         )
 
-    vitest_tests = 83
+    vitest_tests = 0
     vitest_proc = subprocess.run(
         ["npm", "--prefix", str(repo_root / "web-ui"), "test", "--", "--run"],
         capture_output=True,
@@ -560,6 +723,25 @@ def _count_aibom_and_tests(repo_root: Path) -> dict[str, float]:
     vm = re.search(r"Tests\s+(\d+)\s+passed", vitest_proc.stdout)
     if vm:
         vitest_tests = int(vm.group(1))
+
+    wcag_passes = 0.0
+    wcag_proc = subprocess.run(
+        [
+            "npm",
+            "--prefix",
+            str(repo_root / "web-ui"),
+            "test",
+            "--",
+            "--run",
+            "src/__tests__/wcag_axe_audit.test.tsx",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    wm = re.search(r"Tests\s+(\d+)\s+passed", wcag_proc.stdout)
+    if wm:
+        wcag_passes = float(wm.group(1))
 
     mypy_proc = subprocess.run(
         [sys.executable, "-m", "mypy", "--strict", "src", "tests", "scripts", "examples"],
@@ -575,6 +757,7 @@ def _count_aibom_and_tests(repo_root: Path) -> dict[str, float]:
         "signed_aibom_component_count": aibom_cnt,
         "total_automated_tests": float(py_tests + vitest_tests),
         "strict_mypy_file_count": mypy_files,
+        "wcag_22_aa_pass_count": wcag_passes,
     }
 
 
@@ -630,11 +813,15 @@ def capture_enterprise_baseline_snapshot(
             "citation_faithfulness_pct": metric(
                 rep["citation_faithfulness_pct"], "%", "higher_better", 100.0
             ),
-            "unscripted_eval_pass_pct": metric(
-                float(smoke.get("unscripted_eval_pass_pct", 100.0)), "%", "higher_better", 100.0
+            "unscripted_eval_pass_pct": (
+                metric(float(smoke["unscripted_eval_pass_pct"]), "%", "higher_better", 100.0)
+                if "unscripted_eval_pass_pct" in smoke
+                else metric(0.0, "%", "higher_better", 100.0, "not_run", measured=False)
             ),
-            "authenticity_suite_pass_pct": metric(
-                float(smoke.get("authenticity_suite_pass_pct", 100.0)), "%", "higher_better", 100.0
+            "authenticity_suite_pass_pct": (
+                metric(float(smoke["authenticity_suite_pass_pct"]), "%", "higher_better", 100.0)
+                if "authenticity_suite_pass_pct" in smoke
+                else metric(0.0, "%", "higher_better", 100.0, "not_run", measured=False)
             ),
             "wiki_10k_table_lookup_pct": metric(
                 rep["wiki_10k_table_lookup_pct"], "%", "higher_better", 95.0
@@ -708,7 +895,10 @@ def capture_enterprise_baseline_snapshot(
                 float(soak.get("error_pct", api_lat["burst_err_pct"])), "%", "lower_better", 0.0
             ),
             "cross_tenant_leak_count": metric(
-                float(soak.get("cross_tenant_leak_count", 0.0)), "count", "lower_better", 0.0
+                float(soak.get("cross_tenant_leak_count", api_lat["burst_leak_count"])),
+                "count",
+                "lower_better",
+                0.0,
             ),
             "pg17_pool_checkout_wait_p95_ms": metric(
                 pg_lat["pool_wait_p95"], "ms", "lower_better", 500.0
@@ -756,7 +946,10 @@ def capture_enterprise_baseline_snapshot(
                 res_wk["worm_audit_verify_events_per_sec"], "events/s", "higher_better", 500.0
             ),
             "chaos_failover_rto_ms": metric(
-                float(soak.get("chaos_failover_rto_ms", 25.0)), "ms", "lower_better", 1000.0
+                float(soak.get("chaos_failover_rto_ms", api_lat["rto_ms"])),
+                "ms",
+                "lower_better",
+                1000.0,
             ),
             "chaos_failover_rpo_lost_rows": metric(
                 float(soak.get("chaos_failover_rpo_lost_rows", 0.0)), "rows", "lower_better", 0.0
@@ -795,11 +988,20 @@ def capture_enterprise_baseline_snapshot(
                 "lower_better",
                 0.0,
             ),
-            "wcag_22_aa_pass_count": metric(
-                float(smoke.get("wcag_22_aa_pass_count", 10.0)), "count", "higher_better", 10.0
+            "wcag_22_aa_pass_count": (
+                metric(
+                    float(smoke.get("wcag_22_aa_pass_count", bom_tests["wcag_22_aa_pass_count"])),
+                    "count",
+                    "higher_better",
+                    10.0,
+                )
+                if ("wcag_22_aa_pass_count" in smoke or bom_tests["wcag_22_aa_pass_count"] > 0.0)
+                else metric(0.0, "count", "higher_better", 10.0, "not_run", measured=False)
             ),
-            "browser_sse_render_ms": metric(
-                float(smoke.get("browser_sse_render_ms", 0.0)), "ms", "lower_better", 5000.0
+            "browser_sse_render_ms": (
+                metric(float(smoke["browser_sse_render_ms"]), "ms", "lower_better", 5000.0)
+                if "browser_sse_render_ms" in smoke
+                else metric(0.0, "ms", "lower_better", 5000.0, "not_run", measured=False)
             ),
         },
         "engineering_and_supply_chain": {
@@ -814,11 +1016,15 @@ def capture_enterprise_baseline_snapshot(
             "total_automated_tests": metric(
                 bom_tests["total_automated_tests"], "tests", "higher_better", 1180.0
             ),
-            "full_parallel_pytest_runtime_s": metric(
-                float(pytest_sum.get("total_elapsed_s", 0.0)), "s", "lower_better", 900.0
+            "full_parallel_pytest_runtime_s": (
+                metric(float(pytest_sum["total_elapsed_s"]), "s", "lower_better", 900.0)
+                if "total_elapsed_s" in pytest_sum
+                else metric(0.0, "s", "lower_better", 900.0, "not_run", measured=False)
             ),
-            "live_wire_smoke_checks_passed": metric(
-                float(smoke.get("checks_passed", 16.0)), "checks", "higher_better", 15.0
+            "live_wire_smoke_checks_passed": (
+                metric(float(smoke["checks_passed"]), "checks", "higher_better", 15.0)
+                if "checks_passed" in smoke
+                else metric(0.0, "checks", "higher_better", 15.0, "not_run", measured=False)
             ),
         },
     }

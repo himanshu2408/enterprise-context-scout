@@ -2501,3 +2501,72 @@ def test_betrvg_privacy_email_regex_is_linear_anti_redos() -> None:
     scrubbed = guard.scrub_text_if_enabled("Contact alice.smith+ops@corp.example.com for access")
     assert "alice.smith+ops@corp.example.com" not in scrubbed
     assert "betrvg_" in scrubbed
+
+
+def test_ecs_218_scim_ttl_cache_case_insensitive_and_instant_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-218: SCIMDeactivationCache 5s TTL + case-insensitive PATCH/DELETE invalidation."""
+    from context_scout.security.scim import SCIMDirectoryService
+
+    monkeypatch.delenv("SCOUT_REDIS_URL", raising=False)
+    tid = uuid.uuid4()
+    svc = SCIMDirectoryService()
+    rec = svc.upsert_user(
+        tid,
+        {
+            "id": "scim-u-218",
+            "userName": "Alice.Example",
+            "emails": [{"value": "Alice.Example@corp.local", "primary": True}],
+            "active": True,
+        },
+    )
+    assert svc.is_user_deactivated(tid, "alice.example") is False
+    # Second check hits TTL cache without scanning _users
+    svc._users.clear()
+    assert svc.is_user_deactivated(tid, "ALICE.EXAMPLE") is False
+
+    # Re-insert and patch active=False -> immediate mixed-case revocation
+    svc.upsert_user(
+        tid,
+        {
+            "id": rec.scim_user_id,
+            "userName": "Alice.Example",
+            "emails": [{"value": "Alice.Example@corp.local", "primary": True}],
+            "active": True,
+        },
+    )
+    assert svc.is_user_deactivated(tid, "Alice.Example") is False
+    svc.patch_user(
+        tid,
+        rec.scim_user_id,
+        [{"op": "replace", "path": "active", "value": False}],
+    )
+    assert svc.is_user_deactivated(tid, "ALICE.EXAMPLE") is True
+    assert svc.is_user_deactivated(tid, "alice.example@corp.local") is True
+    assert svc.delete_user(tid, rec.scim_user_id) is True
+    assert svc.is_user_deactivated(tid, "ALICE.EXAMPLE") is False
+
+
+def test_ecs_218_confirmation_token_store_caches_empty_redis_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-218: ConfirmationTokenStore caches empty redis_url instead of reparsing ScoutSettings."""
+    import context_scout.api.dependencies as deps_mod
+
+    monkeypatch.delenv("SCOUT_REDIS_URL", raising=False)
+    calls = 0
+
+    class _FakeSettings:
+        redis_url = ""
+
+    def _spy_settings() -> _FakeSettings:
+        nonlocal calls
+        calls += 1
+        return _FakeSettings()
+
+    monkeypatch.setattr(deps_mod, "ScoutSettings", _spy_settings)
+    store = deps_mod.ConfirmationTokenStore()
+    assert store._get_redis_client() is None
+    assert store._get_redis_client() is None
+    assert calls == 1
