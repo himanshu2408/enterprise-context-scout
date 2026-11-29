@@ -103,21 +103,21 @@ uv run context-scout init-domain \
 - Prepends situated breadcrumb/metadata headers (`DeterministicContextualizer` by default; optional `google/gemma-4-E4B-it` HTTP contextualizer) and embeds with 768-d `google/embeddinggemma-2` (`SCOUT_EMBEDDING_DEVICE=cpu` when running alongside MLX).
 - **Corpus Hygiene & Enrichment (`scripts/clean_and_enrich_corpus.py`):** Scrubs raw `.tex` proof noise, SGML/DocBook markup, and license/stub boilerplate from `doc_chunks`, and can ingest clean open-source foundational reference pages before re-indexing:
   ```bash
-  .venv/bin/python scripts/clean_and_enrich_corpus.py --clean --enrich --verify
+  uv run python scripts/clean_and_enrich_corpus.py --clean --enrich --verify
   ```
 
 ---
 
-## 3. Teacher-Student Distillation & QLoRA Cartridge Training
+## 3. Teacher-Student Distillation & `rsLoRA` Cartridge Training
 
-### 3.1 Core Invariants (No Memorization, No Regex Self-Distillation)
-1. **Never Train Weights on Dynamic Facts:** QLoRA adapters (`r=16, alpha=32`) learn **task behavior**—compact `CodeSlicePointer` JSON formatting, AST skeleton localization, and bounce-back recovery—never raw repository contents or static document facts (which live in PostgreSQL 17 under `FORCE RLS`).
-2. **Never Distill from Regex/Template Scrapers:** `TeacherDistiller` (`src/context_scout/tuning/teacher_distiller.py`) generates candidate trajectories using a real reasoning teacher (`gemini-4-hydrogen`, `gemini-3.8-flash`, or `google/gemma-4-31B-it`) grounded in **full `verbatim_content` chunks** across `sufficient`, `partial`, and `insufficient` regimes.
-3. **Deterministic Rejection Sampling:** Every candidate trajectory must pass `PreFlightValidator` before entering `train.jsonl` / `valid.jsonl`, with 15–20% multi-turn bounce-back recovery examples included.
-4. **Leakage-Free 85/15 Split:** Stratified by module prefix (code) or `doc_id` (documents) so evaluation repositories/documents never appear in training rows.
-5. **When to Enable QLoRA (`lora_enabled`):** Enable QLoRA (`lora_enabled: true`) on **code pointer domains** where strict `CodeSlicePointer` JSON localization cuts prompt overhead by `96.65%`. Keep `lora_enabled: false` on **prose/research synthesis domains** so base `Gemma-4-26B-A4B-it` synthesizes directly from full retrieved chunks without 4-bit adapter JSON looping.
+### 3.1 Core Invariants (No Memorization, No Regex Self-Distillation, `OWASP ASI06`)
+1. **Never Train Weights on Dynamic Facts:** `rsLoRA` adapters (`use_rslora=True`, `use_dora=False`, `r in {8, 16, 32}`, `assistant_only_loss=True`) learn **task behavior**—compact `CodeSlicePointer` JSON formatting, AST skeleton localization, and bounce-back recovery—never raw repository contents or static document facts (which live in PostgreSQL 17 under `FORCE RLS`).
+2. **Never Distill from Regex/Template Scrapers:** `TeacherDistiller` (`src/context_scout/tuning/teacher_distiller.py`) generates candidate trajectories using a real reasoning teacher (`gemini-4-hydrogen`, `gemini-3.8-flash`, or `google/gemma-4-31B-it`) grounded in **full `verbatim_content` chunks** across `sufficient`, `partial`, and `insufficient` regimes, querying PostgreSQL strictly through `ingestion_pool` (`NOBYPASSRLS`) capped at `training_scope_ceiling`.
+3. **Deterministic Rejection Sampling & Replay:** Every candidate trajectory must pass `PreFlightValidator` before entering `train.jsonl` / `valid.jsonl`, with 15–20% multi-turn bounce-back recovery examples and a `15%` general replay buffer.
+4. **3-Way SHA-256 Disjoint Splits & `0/10` Canary Gate:** `train.jsonl`, `valid.jsonl`, and `eval.jsonl` are stratified by module prefix (code) or `doc_id` (documents) with SHA-256 disjointness enforced by `.agents/skills/byo-lora-dryrun/scripts/check_splits_and_ceiling.py`, and `CanaryMemorizationGate` blocks promotion if even `1/10` injected canaries leak post-training.
+5. **When to Enable `rsLoRA` (`lora_enabled`):** Enable LoRA (`lora_enabled: true`) on **code pointer / structured JSON domains**—in our `v1.1.1` empirical Metal GPU M7 benchmark (`reports/m7_qlora_benchmark_report.md`, `N=12` on `mlx-community/gemma-4-26b-a4b-it-4bit`), zero-shot Pydantic schema adherence rose from **`0.0%` to `100.0%`** while cutting prompt tokens by **`-91.97%`** (`2,018.0 -> 162.0`, `-1,856.0` tokens saved, `67.67 tok/s`, `9.51 MiB` adapter, `0.018 ms` swap). Keep `lora_enabled: false` on **prose/research synthesis domains** so base `Gemma-4-26B-A4B-it` synthesizes directly from full retrieved chunks without 4-bit adapter JSON looping.
 
-### 3.2 Distill, Train & Evaluate
+### 3.2 Distill, Train, Audit & Migrate
 
 ```bash
 # 2. Distill leakage-free JSONL datasets with PreFlightValidator rejection sampling
@@ -129,24 +129,39 @@ uv run context-scout distill \
 # 3a. Train locally on Apple Silicon (M5 Pro 48GB) via mlx-lm (freezes all 128 MoE router.proj gates)
 uv run context-scout train \
   --domain-id platform_infra_scout \
-  --iters 400 \
+  --steps 400 \
   --mlx-native
 
-# 3b. Or build / dispatch a GCP Vertex AI Hugging Face PEFT job (NVIDIA L4 / A100)
+# 3b. Train on Linux NVIDIA CUDA 12.8 via PEFTRsLoRATrainer (requires cu128 + gpu-train extras)
+uv sync --extra api --extra worker --extra cu128 --extra gpu-train
+uv run context-scout train \
+  --domain-id platform_infra_scout \
+  --steps 400
+
+# 3c. Or build / dispatch a GCP Vertex AI Hugging Face PEFT job (NVIDIA L4 / A100)
 uv run python -m context_scout.tuning.train_vertex_peft --dry-run
 
-# 4. Query locally ($0) via mlx-lm or governed BYO vLLM endpoint (zero host code execution)
+# 4. Audit 3-way SHA-256 split disjointness, rsLoRA policy & ASI06 training_scope_ceiling
+uv run python .agents/skills/byo-lora-dryrun/scripts/check_splits_and_ceiling.py
+
+# 5. Query locally ($0) via mlx-lm or governed BYO vLLM endpoint (zero host code execution)
 uv run context-scout query \
   --domain-id platform_infra_scout \
   --prompt "Localize the Terraform VPC peering module and check CIDR validation"
 
-# 5. Run the multi-tier domain readiness benchmark
+# 6. Run the multi-tier domain readiness benchmark
 uv run context-scout benchmark-domain \
   --domain-id platform_infra_scout \
   --max-queries 60 \
   --output-json reports/platform_infra_benchmark.json \
   --output-md reports/platform_infra_benchmark.md
+
+# 7. Replay distillation/rsLoRA DAG when upgrading to a new governed base model
+uv run context-scout migrate-base-model \
+  --target-base-model-id Qwen/Qwen3-Coder-30B-A3B-Instruct \
+  --domain-id platform_infra_scout \
+  --steps 16 --dpo-steps 4 --min-eval-f1 0.85 --activate
 ```
 
-- **Local MLX Training (`src/context_scout/tuning/train_mlx_lora.py`):** Applies rank-16 LoRA exclusively to shared attention (`q/k/v/o_proj`) and shared MLP (`gate/up/down_proj`) layers while freezing all 128 MoE `router.proj` gates, acquiring `/tmp/context_scout_gpu.lock` to avoid Metal collisions, and saving `adapters.safetensors` (~9.97 MB).
-- **Cloud Vertex AI PEFT (`src/context_scout/tuning/train_vertex_peft.py`):** Generates `CustomJob` specs (`LoraConfig(r=16, lora_alpha=32)`, `g2-standard-12` + `NVIDIA_L4` in `europe-west3` by default) with GCS adapter export.
+- **Local MLX Training (`src/context_scout/tuning/train_mlx_lora.py`):** Applies rank-16 LoRA exclusively to shared attention (`q/k/v/o_proj`) and shared MLP (`gate/up/down_proj`) layers while freezing all 128 MoE `router.proj` gates, acquiring `/tmp/context_scout_gpu.lock` to avoid Metal collisions, and saving `adapters.safetensors` (`~9.51 MiB`).
+- **Cloud Vertex AI PEFT (`src/context_scout/tuning/train_vertex_peft.py`):** Generates `CustomJob` specs (`LoraConfig(r=16, lora_alpha=32, use_rslora=True)`, `g2-standard-12` + `NVIDIA_L4` in `europe-west3` by default) with GCS adapter export.
