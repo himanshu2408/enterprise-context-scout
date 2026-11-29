@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import uuid
@@ -11,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final
 from uuid import UUID
+
+import psycopg
 
 from context_scout.config import ScoutSettings, get_storage_backend
 from context_scout.db.session import RLSConnectionManager, get_query_pool
@@ -1025,6 +1028,52 @@ class SCIMDirectoryService:
             scopes=scopes,
             role=best_role,
         )
+
+    def is_user_deactivated(self, tenant_id: UUID, user_id: str) -> bool:
+        """Returns True iff a matching SCIM 2.0 user exists for tenant_id with active=False."""
+        clean = user_id.strip()
+        if not clean:
+            return False
+        low = clean.lower()
+        if self._conn_mgr is None:
+            with self._lock:
+                for (tid, _uid), user in self._users.items():
+                    if tid != tenant_id:
+                        continue
+                    keys = {
+                        user.scim_user_id.lower(),
+                        user.user_name.lower(),
+                        user.external_id.lower(),
+                        user.email.lower(),
+                    }
+                    keys.discard("")
+                    if low in keys:
+                        return not user.active
+            return False
+
+        principal = self._service_principal(tenant_id)
+        try:
+            with self._conn_mgr.scoped_transaction(
+                principal, enable_hnsw_iterative_scan=False
+            ) as conn:
+                row = conn.execute(
+                    """
+                    SELECT active
+                    FROM scim_users
+                    WHERE scim_user_id = %s
+                       OR lower(user_name) = %s
+                       OR lower(external_id) = %s
+                       OR lower(email) = %s
+                    ORDER BY user_name ASC
+                    LIMIT 1;
+                    """,
+                    (clean, low, low, low),
+                ).fetchone()
+        except psycopg.OperationalError:
+            if not (os.environ.get("SCOUT_SCIM_BEARER_TOKEN") or "").strip():
+                return False
+            raise
+        return row is not None and not bool(row[0])
 
     @staticmethod
     def _row_to_user(row: tuple[object, ...]) -> SCIMUserRecord:

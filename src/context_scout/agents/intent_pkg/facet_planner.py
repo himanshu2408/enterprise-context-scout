@@ -388,18 +388,32 @@ class QueryPlan(BaseModel):
 
 
 def _extract_facet_key_terms(text: str) -> list[str]:
-    """Extracts distinctive lowercase search tokens from a facet query."""
-    raw = re.findall(r"[A-Za-z0-9_]{2,}", text)
-    terms: list[str] = []
-    for tok in raw:
-        low = tok.lower()
-        if low in _FACET_STOPWORDS:
-            continue
-        if len(low) < 3 and not tok.isupper():
-            continue
-        if low not in terms:
-            terms.append(low)
-    return terms
+    """Extracts distinctive lowercase search tokens from positive clauses of a facet query."""
+
+    def _scan(snippet: str) -> list[str]:
+        raw = re.findall(r"[A-Za-z0-9_]{2,}", snippet)
+        found: list[str] = []
+        for tok in raw:
+            low = tok.lower()
+            if low in _FACET_STOPWORDS:
+                continue
+            if len(low) < 3 and not tok.isupper():
+                continue
+            if low not in found:
+                found.append(low)
+        return found
+
+    stripped_neg = re.sub(
+        r"\b(?:without|instead\s+of|rather\s+than)\b[^,.;?!]*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+    if stripped_neg:
+        positive_terms = _scan(stripped_neg)
+        if len(positive_terms) >= 2:
+            return positive_terms
+    return _scan(text)
 
 
 def _classify_facet_source_kind(text: str) -> Literal["code", "docs", "issue", "any"]:
@@ -949,13 +963,27 @@ def anchor_llm_query_plan(
     )
 
 
-def plan_query_with_llm(prompt: str, llm_client: Any = None) -> QueryPlan:
+def plan_query_with_llm(
+    prompt: str,
+    llm_client: Any = None,
+    *,
+    domain_id: str | None = None,
+    principal: Any = None,
+) -> QueryPlan:
     """Uses structured Gemma-4 planning when live MLX is enabled, else deterministic plan."""
     base_plan = decompose_query_facets(prompt)
     if llm_client is None or not hasattr(llm_client, "decompose_query_json"):
         return base_plan
     try:
-        planned = llm_client.decompose_query_json(prompt, fallback_plan=base_plan)
+        try:
+            planned = llm_client.decompose_query_json(
+                prompt,
+                fallback_plan=base_plan,
+                domain_id=domain_id,
+                principal=principal,
+            )
+        except TypeError:
+            planned = llm_client.decompose_query_json(prompt, fallback_plan=base_plan)
         if isinstance(planned, QueryPlan) and planned.facets:
             return anchor_llm_query_plan(prompt, planned, base_plan)
     except Exception as exc:

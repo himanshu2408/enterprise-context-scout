@@ -1,6 +1,6 @@
-# Enterprise Context Scout — Roadmap & Known Limits (`v1.0.1`)
+# Enterprise Context Scout — Roadmap & Known Limits (`v1.1.0`)
 
-> Concise engineering roadmap and known system boundaries for **Enterprise Context Scout (`v1.0.1`)**, replacing archived milestone logs previously under `docs/phase_reports/`.
+> Concise engineering roadmap and known system boundaries for **Enterprise Context Scout (`v1.1.0`)**, replacing archived milestone logs previously under `docs/phase_reports/`.
 
 ## 1. Product Scope & Supported Sources
 Enterprise Context Scout focuses strictly on enterprise engineering stack sources:
@@ -19,4 +19,5 @@ Non-engineering suites (Slack, Google Drive, SharePoint) are intentionally out o
 ## 3. Post-GA Engineering Roadmap
 - **External Open-Source Benchmark Expansion:** Expand `src/context_scout/evals/unseen_ab_benchmark.py` with additional pinned public-repo evaluations across Rust, Go, and multi-service monorepos.
 - **Live PostgreSQL CI Coverage Extension:** Expand container-backed `S3` + `Zoekt` integration tests using ephemeral Testcontainers/Docker Compose services.
-- **Supply-Chain & Release Hardening:** Maintain SBOM (`scripts/generate_aibom.py`), Trivy CRITICAL library/IaC gates, kubeconform strict manifest checks, and SLSA Level 3 build provenance attestations (`release-supply-chain.yml`).
+- **Supply-Chain & Release Hardening:** Maintain SBOM (`scripts/generate_aibom.py`), Trivy CRITICAL library/IaC gates, kubeconform strict manifest checks, zero-CVE distroless base migration (`v1.2.0`), and SLSA build provenance attestations (`release-supply-chain.yml`).
+- **Longitudinal Baseline & MLX Serving Efficiency:** Track 10-dimension release deltas (`scripts/enterprise_baseline.py` -> `reports/baselines/`) and process-singleton Metal GPU caching (`ProcessMLXModelCache`).

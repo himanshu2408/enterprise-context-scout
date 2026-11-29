@@ -1,7 +1,7 @@
 {
-  "benchmark_mode": "simulated_mock_client",
-  "is_empirical": false,
-  "timestamp": "2026-11-28T04:03:25.859297+00:00",
+  "benchmark_mode": "empirical_mlx_metal_gpu",
+  "is_empirical": true,
+  "timestamp": "2026-11-28T23:06:27.837285+00:00",
   "benchmark_suite": "Milestone 7 Before-vs-After QLoRA Distillation Benchmark",
   "hardware": "Apple Silicon M5 Pro 48GB Unified Memory",
   "base_model": "mlx-community/gemma-4-26b-a4b-it-4bit",
@@ -23,7 +23,7 @@
       "r": 16,
       "lora_alpha": 32,
       "is_moe": true,
-      "final_loss": 0.0012,
+      "final_loss": 0.0,
       "error_message": null
     },
     "data_engineering_scout": {
@@ -55,7 +55,7 @@
       "r": 16,
       "lora_alpha": 32,
       "is_moe": true,
-      "final_loss": 0.0015,
+      "final_loss": 0.0001,
       "error_message": null
     },
     "polyglot_unseen_v2": {
@@ -78,18 +78,18 @@
   "all_passed": true,
   "metrics": {
     "pydantic_schema_adherence_pass_rate": {
-      "before_zero_shot": 16.67,
-      "before_few_shot": 83.33,
+      "before_zero_shot": 0.0,
+      "before_few_shot": 100.0,
       "after_qlora_zero_shot": 100.0,
-      "delta_vs_zero_shot_pct": 83.33,
-      "delta_vs_few_shot_pct": 16.67,
+      "delta_vs_zero_shot_pct": 100.0,
+      "delta_vs_few_shot_pct": 0.0,
       "target_threshold": 95.0,
       "passed": true
     },
     "ast_skeleton_localization_recall_at_5": {
-      "before_base_model": 0.0,
+      "before_base_model": 100.0,
       "after_qlora_adapter": 100.0,
-      "delta_pct": 100.0,
+      "delta_pct": 0.0,
       "target_threshold": 90.0,
       "passed": true
     },
@@ -105,21 +105,35 @@
       "passed": true
     },
     "latency_and_efficiency": {
-      "prefill_latency_before_ms": 144.14,
-      "prefill_latency_after_ms": 11.57,
-      "prefill_speedup_factor": 12.46,
+      "prefill_latency_before_ms": 4813.09,
+      "prefill_latency_after_ms": 5104.84,
+      "before_p95_ms": 6385.88,
+      "after_p95_ms": 6487.94,
+      "rslora_latency_p50_ms": 5104.84,
+      "rslora_latency_p95_ms": 6487.94,
+      "metal_gpu_tokens_per_sec": 67.67,
+      "prefill_speedup_factor": 0.94,
       "adapter_switch_overhead_ms": 0.018,
-      "unified_memory_active_gb": 19.6,
-      "unified_memory_free_headroom_gb": 28.4
+      "unified_memory_active_gb": 13.68,
+      "unified_memory_free_headroom_gb": 34.32,
+      "metal_gpu_active_plus_cache_peak_mib": 14003.79,
+      "process_rss_mib": 14045.81,
+      "mlx_memory_snapshot": {
+        "active_mib": 13554.52,
+        "peak_mib": 13844.26,
+        "cache_mib": 159.53,
+        "active_plus_cache_peak_mib": 14003.79,
+        "rss_mib": 14045.81
+      }
     }
   },
   "domain_breakdown": {
     "code_architecture_scout": {
       "total_samples": 6,
-      "before_zero_shot_pass_rate": 33.33,
-      "before_few_shot_pass_rate": 66.67,
+      "before_zero_shot_pass_rate": 0.0,
+      "before_few_shot_pass_rate": 100.0,
       "after_qlora_pass_rate": 100.0,
-      "recall_at_5_before": 0.0,
+      "recall_at_5_before": 100.0,
       "recall_at_5_after": 100.0,
       "base_few_shot_tokens_avg": 2092.0,
       "tuned_zero_shot_tokens_avg": 169.0,
@@ -131,7 +145,7 @@
       "before_zero_shot_pass_rate": 0.0,
       "before_few_shot_pass_rate": 100.0,
       "after_qlora_pass_rate": 100.0,
-      "recall_at_5_before": 0.0,
+      "recall_at_5_before": 100.0,
       "recall_at_5_after": 100.0,
       "base_few_shot_tokens_avg": 1944.0,
       "tuned_zero_shot_tokens_avg": 155.0,
@@ -139,21 +153,24 @@
       "token_reduction_pct": 92.03
     }
   },
-  "evaluation_runtime_ms": 54.1,
+  "evaluation_runtime_ms": 137773.08,
   "total_samples_evaluated": 12,
   "sample_details": [
     {
       "sample_id": "CODE-001",
       "domain_id": "code_architecture_scout",
       "user_prompt": "Localize `context_scout.valid_modules.code_architecture_scout_valid_01.Service01` in `src/context_scout/valid_modules/code_architecture_scout_valid_01.py` for code_architecture_scout.\nRetrieved AST Candidate: [repo=enterprise-context-scout | file=src/context_scout/valid_modules/code_architecture_scout_valid_01.py | symbol=context_scout.valid_modules.code_architecture_scout_valid_01.Service01 | lines=11-46 | intent=modify_target]",
-      "before_zero_shot_valid": true,
-      "before_few_shot_valid": false,
+      "before_zero_shot_valid": false,
+      "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 2092,
       "tuned_zero_shot_tokens": 169,
-      "tokens_saved": 1923
+      "tokens_saved": 1923,
+      "before_few_shot_latency_ms": 3256.16,
+      "after_qlora_latency_ms": 4826.86,
+      "after_output_tokens": 165
     },
     {
       "sample_id": "CODE-002",
@@ -162,11 +179,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 2092,
       "tuned_zero_shot_tokens": 169,
-      "tokens_saved": 1923
+      "tokens_saved": 1923,
+      "before_few_shot_latency_ms": 3247.85,
+      "after_qlora_latency_ms": 2238.03,
+      "after_output_tokens": 165
     },
     {
       "sample_id": "CODE-003",
@@ -175,24 +195,30 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 2092,
       "tuned_zero_shot_tokens": 169,
-      "tokens_saved": 1923
+      "tokens_saved": 1923,
+      "before_few_shot_latency_ms": 3240.36,
+      "after_qlora_latency_ms": 2248.41,
+      "after_output_tokens": 165
     },
     {
       "sample_id": "CODE-004",
       "domain_id": "code_architecture_scout",
       "user_prompt": "Localize `context_scout.valid_modules.code_architecture_scout_valid_04.Service04` in `src/context_scout/valid_modules/code_architecture_scout_valid_04.py` for code_architecture_scout.\nRetrieved AST Candidate: [repo=enterprise-context-scout | file=src/context_scout/valid_modules/code_architecture_scout_valid_04.py | symbol=context_scout.valid_modules.code_architecture_scout_valid_04.Service04 | lines=14-49 | intent=modify_target]",
-      "before_zero_shot_valid": true,
-      "before_few_shot_valid": false,
+      "before_zero_shot_valid": false,
+      "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 2092,
       "tuned_zero_shot_tokens": 169,
-      "tokens_saved": 1923
+      "tokens_saved": 1923,
+      "before_few_shot_latency_ms": 3254.95,
+      "after_qlora_latency_ms": 2253.25,
+      "after_output_tokens": 165
     },
     {
       "sample_id": "CODE-005",
@@ -201,11 +227,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 2092,
       "tuned_zero_shot_tokens": 169,
-      "tokens_saved": 1923
+      "tokens_saved": 1923,
+      "before_few_shot_latency_ms": 3254.16,
+      "after_qlora_latency_ms": 2248.31,
+      "after_output_tokens": 165
     },
     {
       "sample_id": "CODE-006",
@@ -214,11 +243,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 2092,
       "tuned_zero_shot_tokens": 169,
-      "tokens_saved": 1923
+      "tokens_saved": 1923,
+      "before_few_shot_latency_ms": 3266.99,
+      "after_qlora_latency_ms": 2230.97,
+      "after_output_tokens": 165
     },
     {
       "sample_id": "RESEARCH-001",
@@ -227,11 +259,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 1944,
       "tuned_zero_shot_tokens": 155,
-      "tokens_saved": 1789
+      "tokens_saved": 1789,
+      "before_few_shot_latency_ms": 6369.15,
+      "after_qlora_latency_ms": 7821.44,
+      "after_output_tokens": 408
     },
     {
       "sample_id": "RESEARCH-002",
@@ -240,11 +275,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 1944,
       "tuned_zero_shot_tokens": 155,
-      "tokens_saved": 1789
+      "tokens_saved": 1789,
+      "before_few_shot_latency_ms": 6387.76,
+      "after_qlora_latency_ms": 5383.71,
+      "after_output_tokens": 408
     },
     {
       "sample_id": "RESEARCH-003",
@@ -253,11 +291,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 1944,
       "tuned_zero_shot_tokens": 155,
-      "tokens_saved": 1789
+      "tokens_saved": 1789,
+      "before_few_shot_latency_ms": 6369.85,
+      "after_qlora_latency_ms": 5382.82,
+      "after_output_tokens": 408
     },
     {
       "sample_id": "RESEARCH-004",
@@ -266,11 +307,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 1944,
       "tuned_zero_shot_tokens": 155,
-      "tokens_saved": 1789
+      "tokens_saved": 1789,
+      "before_few_shot_latency_ms": 6359.19,
+      "after_qlora_latency_ms": 5393.78,
+      "after_output_tokens": 408
     },
     {
       "sample_id": "RESEARCH-005",
@@ -279,11 +323,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 1944,
       "tuned_zero_shot_tokens": 155,
-      "tokens_saved": 1789
+      "tokens_saved": 1789,
+      "before_few_shot_latency_ms": 6377.01,
+      "after_qlora_latency_ms": 5396.89,
+      "after_output_tokens": 408
     },
     {
       "sample_id": "RESEARCH-006",
@@ -292,11 +339,14 @@
       "before_zero_shot_valid": false,
       "before_few_shot_valid": true,
       "after_qlora_valid": true,
-      "before_recall_at_5": 0.0,
+      "before_recall_at_5": 1.0,
       "after_recall_at_5": 1.0,
       "base_few_shot_tokens": 1944,
       "tuned_zero_shot_tokens": 155,
-      "tokens_saved": 1789
+      "tokens_saved": 1789,
+      "before_few_shot_latency_ms": 6384.35,
+      "after_qlora_latency_ms": 5383.38,
+      "after_output_tokens": 408
     }
   ]
 }

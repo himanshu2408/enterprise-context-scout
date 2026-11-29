@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
-import gc
 import json
 import logging
 import re
-import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Coroutine, Mapping, Sequence
@@ -17,6 +15,13 @@ from typing import Any, Final, Literal, TypeVar
 
 from pydantic import ValidationError
 
+from context_scout.agents.mlx_process_cache import (
+    MAX_LOADED_MLX_MODELS as MAX_LOADED_MLX_MODELS,
+)
+from context_scout.agents.mlx_process_cache import (
+    get_process_mlx_cache,
+    release_metal_memory_cache,
+)
 from context_scout.agents.preflight_gate import (
     PROMPT_STOPWORDS,
     BoundGraphRepository,
@@ -283,33 +288,19 @@ class ModelUnavailableError(RuntimeError):
 
 ModelUnavailableException = ModelUnavailableError
 
-MAX_LOADED_MLX_MODELS: Final[int] = 1
-_PROCESS_MLX_CACHE: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
-_PROCESS_MLX_CACHE_LOCK = threading.Lock()
+_SHARED_MLX_CACHE = get_process_mlx_cache()
+_PROCESS_MLX_CACHE: OrderedDict[tuple[str, str], tuple[Any, Any]] = _SHARED_MLX_CACHE.entries
+_PROCESS_MLX_CACHE_LOCK = _SHARED_MLX_CACHE.lock
 
 
 def _release_metal_cache() -> None:
     """Runs GC and clears Metal buffer cache after evicting an MLX model slot."""
-    gc.collect()
-    try:
-        import mlx.core as mx
-
-        if hasattr(mx, "clear_cache"):
-            mx.clear_cache()
-        elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
-            mx.metal.clear_cache()
-    except Exception as exc:
-        logger.debug("MLX cache release skipped (%s): %s", type(exc).__name__, exc)
+    release_metal_memory_cache(reset_peak=True)
 
 
 def clear_process_mlx_cache() -> int:
     """Evicts cached MLX model weights and releases Metal buffer cache."""
-    with _PROCESS_MLX_CACHE_LOCK:
-        evicted = len(_PROCESS_MLX_CACHE)
-        _PROCESS_MLX_CACHE.clear()
-    if evicted > 0:
-        _release_metal_cache()
-    return evicted
+    return _SHARED_MLX_CACHE.clear()
 
 
 _GEMMA4_THOUGHT_CHANNEL_RE: Final[re.Pattern[str]] = re.compile(

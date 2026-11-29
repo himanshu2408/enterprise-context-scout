@@ -32,7 +32,7 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_real_paper_harvest_live.py": 60,
     "tests/test_end_to_end_feature_build.py": 55,
     "tests/test_m2_code_engine.py": 45,
-    "tests/test_backend_middleware_authenticity.py": 45,
+    "tests/test_backend_middleware_authenticity.py": 85,
     "tests/test_postgres_m2_live.py": 25,
     "tests/test_m7_teacher_distiller.py": 22,
     "tests/test_adversarial_ast_rls.py": 20,
@@ -50,6 +50,10 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_m6_01_containers_helm_tf_aibom.py": 10,
     "tests/test_step3_enterprise_qualification.py": 10,
     "tests/test_m2_03_side_effects_contracts_wiki.py": 10,
+    "tests/test_enterprise_baseline_ledger.py": 15,
+    "tests/test_property_invariants_fuzz.py": 10,
+    "tests/e2e/test_cli_and_worker_live_e2e.py": 20,
+    "tests/e2e/test_concurrent_soak_and_fault_injection.py": 25,
 }
 
 # Co-located module groups that share large in-RAM embedding caches (_SYMBOL_EMBEDDING_CACHE

@@ -44,7 +44,7 @@ jobs:
           uv run ruff format --check src tests scripts examples
 
       - name: Run Mypy Strict Typechecker
-        run: uv run mypy --strict src tests scripts/ci_pytest_shard.py scripts/run_test_batches.py scripts/generate_aibom.py scripts/clean_and_enrich_corpus.py scripts/smoke_e2e_live_stack.py
+        run: uv run mypy --strict src tests scripts examples
 
       - name: Lint PostgreSQL 17 Alembic Migrations via Squawk
         run: uv run python -m context_scout.db.migrations_runner --lint-squawk
@@ -168,7 +168,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/scout-pg17-seed
-          key: pg17-seed-v3-${{ hashFiles('sql/**', 'alembic.ini', 'pyproject.toml', 'uv.lock', 'src/context_scout/**', 'tests/fixtures/pg_isolation.py', 'examples/quant_dogfood/**') }}
+          key: pg17-seed-v4-${{ hashFiles('sql/**', 'alembic.ini', 'pyproject.toml', 'uv.lock', 'src/context_scout/**', 'tests/fixtures/**', 'docs/**', 'README.md', 'ARCHITECTURE_BLUEPRINT.md', 'examples/quant_dogfood/**') }}
 
       - name: Install Python dependencies & PostgreSQL client
         run: |
@@ -394,7 +394,7 @@ jobs:
           docker run --rm --user 65532:65532 --read-only --cap-drop=ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,size=64m \
             --entrypoint /usr/bin/python3 ecs-ci-sidecar:pr7 -W error::RuntimeWarning -m context_scout.serving.adapter_sync_sidecar --help
           docker run --rm --user 65532:65532 --read-only --cap-drop=ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-            --entrypoint /usr/bin/python3 ecs-ci-api:pr7 -c "import context_scout.api.main as m; assert m.app.version == '1.0.1', m.app.version"
+            --entrypoint /usr/bin/python3 ecs-ci-api:pr7 -c "import importlib.metadata as md, context_scout as cs, context_scout.api.main as m; pkg=md.version('enterprise-context-scout'); assert pkg == cs.__version__ == m.app.version, (pkg, cs.__version__, m.app.version)"
 
       - name: Trivy CRITICAL Vulnerability & Secret Scan Across All 4 Images
         run: |

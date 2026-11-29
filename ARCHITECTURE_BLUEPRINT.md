@@ -1,9 +1,9 @@
-# Enterprise Context Scout (`v1.0.1`)
+# Enterprise Context Scout (`v1.1.0`)
 ## Principal Architecture Blueprint, Trade-Off Defense & Implementation Specification
 
 **Project Repository:** `enterprise-context-scout`  
-**Release Version:** `1.0.1` (Apache-2.0)  
-**Last Updated:** 2026-11-28  
+**Release Version:** `1.1.0` (Apache-2.0)  
+**Last Updated:** 2026-11-29  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
 **Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `google/embeddinggemma-2`, `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
 **Core Runtime Stack:** Python `3.12+`, FastAPI + SSE, `google-adk`, stateless Streamable HTTP MCP (`2026-07-28`), PostgreSQL 17 (`23/23` tables `FORCE ROW LEVEL SECURITY` + `pgvector` `halfvec(D)` + `pg_trgm` + FTS), Zoekt RE2, Redis, Air-Gapped React/TypeScript Workbench (`web-ui/`).
@@ -251,22 +251,25 @@ enterprise-context-scout/
 │   └── airgap/                         # Air-gapped bundle packager
 ├── domains/                            # 4 domain-neutral DomainPacks (code, data eng, enterprise docs, polyglot)
 ├── examples/quant_dogfood/             # Isolated finance dogfooding example (zero core coupling)
-├── reports/v1_ga_release_scorecard.md  # Authoritative v1.0.1 L1–L12 release verification scorecard
-├── scripts/generate_aibom.py           # 544-component CycloneDX 1.6 AI-BOM + Sigstore Cosign signing
-├── scripts/smoke_e2e_live_stack.py     # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 E2E smoke
+├── reports/
+│   ├── baselines/                      # Versioned 10-dimension EnterpriseBaselineSnapshot ledger & comparisons
+│   └── v1_ga_release_scorecard.md      # Authoritative v1.1.0 L1–L12 release verification scorecard
+├── scripts/enterprise_baseline.py      # 10-dimension baseline capture, diff & SLA enforcement CLI
+├── scripts/generate_aibom.py           # Signed CycloneDX 1.6 AI-BOM + Sigstore Cosign verification
+├── scripts/smoke_e2e_live_stack.py     # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 & CDP browser smoke
 ├── src/context_scout/
-│   ├── agents/                         # 3-graph ADK workflow, PreFlightValidator, ClaimVerifier, vLLM v0.34/MLX
+│   ├── agents/                         # 3-graph ADK workflow, ProcessMLXModelCache singleton, PreFlightValidator, ClaimVerifier, vLLM v0.34/MLX
 │   ├── api/                            # FastAPI SSE, IAP/OIDC/SCIM, stateless MCP HTTP, /health/{live,ready}
 │   ├── ast_engine/                     # 12-lang Tree-sitter/SCIP (PEP 562 lazy package exports), slicer
 │   ├── connectors/                     # GitLab 18.7+, GitHub App, Confluence, Jira, air-gap bundle, 3-tier sync
 │   ├── db/                             # Alembic migrations 0001–0024, RLSConnectionManager, PG17 repositories
-│   ├── evals/                          # Retrieval, citation faithfulness, RBAC, and wiki-scale harnesses
+│   ├── evals/                          # Retrieval, citation faithfulness, 10-dim baseline ledger/probes, wiki-scale harnesses
 │   ├── ops/                            # ArtifactPurgeCoordinator (<60s) & PITR StateReconciler
 │   ├── schemas/                        # Domain-neutral Pydantic v2 contracts
 │   ├── security/                       # OWASP ASI01–ASI10 guardrails, RBAC, IAP/OIDC, WORM audit, mutation gate
 │   ├── serving/                        # Pruned per-pod AdapterSyncSidecar (gs:// & s3://)
 │   ├── storage/                        # Keyless GCS (ADC/WIF) & S3 object stores
 │   └── tuning/                         # SpecializationCompiler, TeacherDistiller v2, PEFTRsLoRATrainer, CanaryGate
-├── tests/                              # 85 zero-skip Python suites (PG17 FORCE RLS, OWASP, Schemathesis, L9)
-└── web-ui/                             # Air-gapped strict TypeScript + React Workbench (11 Vitest suites / 83 tests, WCAG 2.2 AA)
+├── tests/                              # 89 zero-skip Python suites (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
+└── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 83 tests, WCAG 2.2 AA)
 ```

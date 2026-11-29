@@ -64,6 +64,15 @@ CREATE POLICY rls_code_files_scope ON code_files
 - **Zero Host Code Execution (`OWASP ASI05`, `src/context_scout/agents/gemini_executor.py`, `api/routes/handoff.py`):**
   - `0` `shell=True` calls exist in `src/context_scout/`; `POST /api/v1/handoff/apply` rejects `custom_patch` (`HTTP 400 ASI05`) and requires an atomic single-consume tenant+user confirmation token (`confirmed=True`). Host-side `pytest` invocation and arbitrary host repository patching are strictly prohibited.
 
+## 3.5 Cross-Store `<60s` Secret Purge SLA, SCIM 2.0 Revocation & Tamper-Evident WORM Audit Chain
+
+- **Under-60-Second Cross-Store Secret Purge SLA (`POST /api/v1/admin/purge`, `ArtifactPurgeCoordinator`):**
+  - Authorized `compliance_officer` / `admin:purge` principals execute coordinated atomic purging across PostgreSQL 17 `FORCE RLS` tables (`code_files`, `ast_symbols`, `ast_edges`, `side_effects`, `doc_chunks`, `overlay_file_deltas`), derived repo-wiki chunks, remote Zoekt shards (strictly scoped as `{tenant_id}::{repo_name}`), GCS/S3 object storage artifacts, and Redis permission caches.
+  - Every purge performs a post-delete sweep across all stores, asserts `residue_found == 0` under the `<60s` SLA (`sla_met=True`), and records a tamper-evident entry in `audit_events`.
+- **SCIM 2.0 Immediate Revocation & WORM Hash-Chained Audit Log (`audit_events`):**
+  - `PATCH /api/v1/scim/v2/Users/{id}` with `active=false` immediately invalidates permission caches and rejects both OIDC JWKS JWTs and 2-part HMAC Bearer session tokens (`HTTP 403`).
+  - `audit_events` enforces a SHA-256 hash chain under PostgreSQL kernel WORM privileges (`scout_app_user` cannot `UPDATE` or `DELETE` audit rows), verifiable via `GET /api/v1/admin/audit/verify`.
+
 ---
 
 ## 4. Local Workstation vs. Enterprise GCP Deployment Mapping

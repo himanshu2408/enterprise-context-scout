@@ -11,12 +11,14 @@ object-store archiving, and bundle watermark recording.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
 import posixpath
 import tarfile
 import time
+import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
@@ -55,6 +57,32 @@ logger = logging.getLogger(__name__)
 
 _RICH_DOC_EXTENSIONS = frozenset({".pdf", ".docx", ".pptx", ".html", ".htm"})
 _TEXT_DOC_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".rst", ".tex", ".adoc"})
+_UNSAFE_BUNDLE_EXTENSIONS = frozenset({".pkl", ".pickle", ".pt", ".pth", ".bin", ".h5", ".ckpt"})
+_PICKLE_MAGIC_PREFIXES = (b"\x80\x01", b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
+
+
+def _assert_safe_bundle_payload(norm_rel: str, raw_bytes: bytes) -> None:
+    """Fail-closed against unsafe serialized artifacts, pickle magic bytes, and ZIP pickles."""
+    suffix = Path(norm_rel).suffix.lower()
+    if suffix in _UNSAFE_BUNDLE_EXTENSIONS:
+        raise BundleSecurityError(f"Unsafe serialized bundle artifact rejected: {norm_rel!r}")
+    if any(raw_bytes.startswith(prefix) for prefix in _PICKLE_MAGIC_PREFIXES):
+        raise BundleSecurityError(
+            f"Pickle protocol magic bytes rejected regardless of extension: {norm_rel!r}"
+        )
+    if raw_bytes.startswith(b"PK\x03\x04"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                for member in zf.namelist():
+                    lowered = member.lower()
+                    if lowered.endswith((".pkl", ".pickle")) or "data.pkl" in lowered:
+                        raise BundleSecurityError(
+                            f"ZIP-wrapped pickle archive rejected ({member!r}): {norm_rel!r}"
+                        )
+        except zipfile.BadZipFile:
+            pass
+    if "\x00" in raw_bytes[:8192].decode("latin1") and suffix not in {".pdf", ".docx", ".pptx"}:
+        raise BundleSecurityError(f"Binary/NUL payload rejected for source file: {norm_rel!r}")
 
 
 class BundleSecurityError(ValueError):
@@ -360,6 +388,7 @@ class AirGappedBundleImporter:
                 raise BundleIntegrityError(
                     f"SHA-256 mismatch for '{rel}': expected={expected_sha}, actual={actual_sha}"
                 )
+            _assert_safe_bundle_payload(rel, raw_bytes)
             entry_scopes = [
                 str(s).strip()
                 for s in (entry.get("allowed_scopes") or manifest_default_scopes)

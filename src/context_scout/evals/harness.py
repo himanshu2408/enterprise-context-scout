@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -235,6 +236,18 @@ class EvaluationHarness:
                     )
                 evaluated_packs.append(p if isinstance(p, ImplementationContextPack) else None)
 
+        head_tracked: set[str] | None = None
+        if (self.repo_root / ".git").exists():
+            git_ls = subprocess.run(
+                ["git", "ls-tree", "-r", "--name-only", "HEAD"],
+                cwd=self.repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if git_ls.returncode == 0 and git_ls.stdout.strip():
+                head_tracked = set(git_ls.stdout.splitlines())
+
         success_count = 0
         task_details: list[dict[str, Any]] = []
 
@@ -325,12 +338,20 @@ class EvaluationHarness:
                 {
                     s.file_path
                     for s in pack.code_slices
-                    if s.file_path.endswith(".py") and (self.repo_root / s.file_path).is_file()
+                    if s.file_path.endswith(".py")
+                    and (self.repo_root / s.file_path).is_file()
+                    and (head_tracked is None or s.file_path in head_tracked)
                 }
             )
             if not target_py_files:
                 target_py_files = sorted(
-                    {f for f in req_files if f.endswith(".py") and (self.repo_root / f).is_file()}
+                    {
+                        f
+                        for f in req_files
+                        if f.endswith(".py")
+                        and (self.repo_root / f).is_file()
+                        and (head_tracked is None or f in head_tracked)
+                    }
                 )
             if target_py_files:
                 lint_cmd = ["ruff", "check", *target_py_files]

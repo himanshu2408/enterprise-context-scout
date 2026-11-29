@@ -20,6 +20,7 @@ import struct
 import uuid
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -574,42 +575,11 @@ def test_session_compactor_scopes_commit_drift_and_coref_strictly_to_matching_co
 
 @pytest.mark.postgres
 def test_backend_middleware_authenticity_live_pg17_representative_matrix(tmp_path: Path) -> None:
-    """Runs live PG17 ASGI verification across Categories A, B, C, D, and E (0 skips)."""
+    """Runs live PG17 ASGI verification across all 60 authenticity cases (Categories A-E)."""
     settings = ScoutSettings()
     assert settings.db_app_url
     use_live_mlx = os.environ.get("CONTEXT_SCOUT_USE_LIVE_MLX", "").strip() == "1"
 
-    selected_ids = {
-        # Category A: 1 grounded case per domain
-        "A-CODE-01",
-        "A-DE-01",
-        "A-DOCS-01",
-        "A-POLY-01",
-        # Category B: random + unindexed + lexical decoy + cross-domain
-        "B-RAND-01",
-        "B-UNIDX-01",
-        "B-DECOY-01",
-        "B-XDOM-01",
-        # Category C: multi-turn session, MR overlay, MCP code, MCP docs, handoff
-        "C-FLOW-01",
-        "C-FLOW-02",
-        "C-FLOW-03",
-        "C-FLOW-04",
-        "C-FLOW-06",
-        # Category D: cross-tenant, RBAC, direct & indirect injection
-        "D-SEC-01",
-        "D-SEC-02",
-        "D-SEC-03",
-        "D-SEC-04",
-        # Category E: foundational + federated routing & negative controls
-        "E-FND-01",
-        "E-FND-02",
-        "E-FND-03",
-        "E-FND-05",
-        "E-FND-09",
-        "E-FND-11",
-    }
-    subset = [c for c in DEFAULT_AUTHENTICITY_CASES if c.case_id in selected_ids]
     report = run_backend_authenticity_suite(
         repo_root=REPO_ROOT,
         use_postgres=True,
@@ -617,9 +587,323 @@ def test_backend_middleware_authenticity_live_pg17_representative_matrix(tmp_pat
         fail_under_threshold=1.0,
         output_json=tmp_path / "authenticity.json",
         output_md=tmp_path / "authenticity.md",
-        cases=subset,
+        cases=list(DEFAULT_AUTHENTICITY_CASES),
     )
     failures = [
         f"{r.case_id} ({r.domain_id}): {r.failure_reasons}" for r in report.results if not r.passed
     ]
+    assert len(report.results) == len(DEFAULT_AUTHENTICITY_CASES)
     assert report.passed_threshold, f"Authenticity failures ({len(failures)}): {failures}"
+
+
+def test_process_mlx_model_cache_singleton_and_intra_query_slot_sharing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-202: MLX cache shares `(model_id, adapter_path)` across clients & query planner."""
+    from context_scout.agents.intent_router import decompose_query_facets, plan_query_with_llm
+    from context_scout.agents.mlx_process_cache import ProcessMLXModelCache
+    from context_scout.agents.scout_workflow import LocalGemmaClient
+
+    cache = ProcessMLXModelCache(max_models=1)
+    load_calls: list[tuple[str, str | None]] = []
+
+    def _fake_loader(model_id: str, **kwargs: object) -> tuple[object, object]:
+        load_calls.append(
+            (model_id, str(kwargs.get("adapter_path")) if "adapter_path" in kwargs else None)
+        )
+        return (object(), object())
+
+    ad_a = tmp_path / "adapter_a"
+    ad_b = tmp_path / "adapter_b"
+    ad_a.mkdir()
+    ad_b.mkdir()
+    _write_safetensors_header(
+        ad_a / "adapters.safetensors",
+        ["language_model.model.layers.0.mlp.down_proj.lora_a"],
+    )
+    _write_safetensors_header(
+        ad_b / "adapters.safetensors",
+        ["language_model.model.layers.0.mlp.down_proj.lora_a"],
+    )
+
+    m1, _ = cache.get_or_load(
+        "m4", ad_a, loader_fn=_fake_loader, weight_format_fn=detect_adapter_weight_format
+    )
+    m2, _ = cache.get_or_load(
+        "m4", str(ad_a), loader_fn=_fake_loader, weight_format_fn=detect_adapter_weight_format
+    )
+    assert m1 is m2
+    assert len(load_calls) == 1
+    assert cache.hits == 1 and cache.misses == 1
+
+    # Switching adapter triggers clean eviction and reload.
+    clear_calls = 0
+
+    def _spy_release(**_kw: object) -> None:
+        nonlocal clear_calls
+        clear_calls += 1
+
+    monkeypatch.setattr(
+        "context_scout.agents.mlx_process_cache.release_metal_memory_cache",
+        _spy_release,
+    )
+    m3, _ = cache.get_or_load(
+        "m4", ad_b, loader_fn=_fake_loader, weight_format_fn=detect_adapter_weight_format
+    )
+    assert m3 is not m1
+    assert len(load_calls) == 2
+    assert cache.evictions == 1
+    assert clear_calls == 1
+
+    # Intra-query slot sharing: plan_query_with_llm forwards domain_id & principal.
+    seen_calls: list[tuple[str | None, PrincipalContext | None]] = []
+
+    class _SpyClient(LocalGemmaClient):
+        def decompose_query_json(
+            self,
+            prompt: str,
+            fallback_plan: Any,
+            *,
+            domain_id: str | None = None,
+            principal: PrincipalContext | None = None,
+        ) -> Any:
+            seen_calls.append((domain_id, principal))
+            return fallback_plan
+
+    spy = _SpyClient(offline_mode=True)
+    p = PrincipalContext(user_id="cache_eng", role=RoleType.ENGINEER, allowed_scopes=["public_eng"])
+    plan = plan_query_with_llm(
+        "Inspect PreFlightValidator",
+        spy,
+        domain_id="code_architecture_scout",
+        principal=p,
+    )
+    assert plan.facets == decompose_query_facets("Inspect PreFlightValidator").facets
+    assert seen_calls == [("code_architecture_scout", p)]
+
+
+def test_ecs_205_206_207_regression_guards(tmp_path: Path) -> None:
+    """Permanent regression coverage for ECS-205, ECS-206, and ECS-207."""
+    from tests.fixtures.pg_isolation import _discover_code_arch_disk_files
+
+    from context_scout.agents.intent_pkg.facet_planner import FacetSpec, _extract_facet_key_terms
+    from context_scout.agents.intent_router import evaluate_facet_grounding
+    from context_scout.agents.preflight_gate import PreFlightValidator
+    from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
+    from context_scout.db.repositories import CodeFileRecord, DocChunkRecord
+    from context_scout.schemas.contracts import (
+        CodeSlicePointer,
+        ModificationIntent,
+        PrincipalContext,
+        RoleType,
+    )
+
+    # ECS-205: Terraform and Helm templates remain part of code_architecture_scout disk set.
+    discovered = {
+        p.relative_to(REPO_ROOT).as_posix(): lang
+        for p, lang in _discover_code_arch_disk_files(REPO_ROOT)
+    }
+    assert discovered.get("deploy/terraform/gcp-gke/main.tf") == "terraform"
+    assert discovered.get("deploy/helm/context-scout/Chart.yaml") == "yaml"
+
+    # ECS-206 (part 1): Negated contrast clause does not poison facet key terms (A-DOCS-06).
+    wif_q = (
+        "How does GKE Workload Identity Federation authenticate to GCS and Cloud SQL "
+        "without static JSON service account keys?"
+    )
+    terms = _extract_facet_key_terms(wif_q)
+    assert "json" not in terms
+    assert {"gke", "workload", "identity", "cloud", "sql"}.issubset(set(terms))
+
+    # ECS-206 (part 2): >=8-term decoy with 2 generic tail tokens stays not_found (B-DECOY-04).
+    decoy_q = (
+        "How does the photovoltaic solar inverter aquarium controller configure "
+        "HTTP pool keepalive limits and session tokens?"
+    )
+    decoy_terms = _extract_facet_key_terms(decoy_q)
+    assert len(decoy_terms) >= 8
+    decoy_facet = FacetSpec(
+        facet_id="facet_1",
+        facet_query=decoy_q,
+        key_terms=decoy_terms,
+        expected_source_kind="docs",
+    )
+    generic_chunk = DocChunkRecord(
+        chunk_id=uuid.uuid4(),
+        domain_id="polyglot_unseen_v2",
+        doc_id="http-pool",
+        doc_title="HTTP Pool Configuration",
+        source_uri="file://http.py",
+        market_scope="GLOBAL",
+        published_date=None,
+        authority_weight=0.8,
+        section_heading="Pool Limits",
+        contextual_header="HTTP keepalive limits and session configuration",
+        verbatim_content="Configure http pool keepalive limits and session timeout values.",
+        metadata_json={},
+        allowed_scopes=["public"],
+        embedding=[0.0] * 768,
+    )
+    cov, _ = evaluate_facet_grounding(
+        decoy_facet,
+        doc_chunks=[generic_chunk],
+        code_slices=[],
+        domain_id="polyglot_unseen_v2",
+    )
+    assert cov.status == "not_found"
+
+    # ECS-207: Elided TypeScript class slice from a valid parent file passes Check 1, while
+    # a slice whose parent file contains a genuine syntax error still fails closed.
+    ts_lines = ["export class SampleClient {", "  public count = 0;", "  public ping(): number {"]
+    ts_lines.extend([f"    const x{i} = {i};" for i in range(40)])
+    ts_lines.extend(["    return this.count;", "  }", "}"])
+    valid_ts = "\n".join(ts_lines) + "\n"
+    fid = uuid.uuid4()
+    valid_rec = CodeFileRecord(
+        file_id=fid,
+        domain_id="polyglot_unseen_v2",
+        repo_name="sample-ts",
+        file_path="source/core/SampleClient.ts",
+        git_commit_sha="a" * 40,
+        git_blob_sha="b" * 40,
+        language="typescript",
+        allowed_scopes=["public"],
+        raw_content=valid_ts,
+        line_count=len(ts_lines),
+    )
+    bad_rec = CodeFileRecord(
+        file_id=uuid.uuid4(),
+        domain_id="polyglot_unseen_v2",
+        repo_name="sample-ts",
+        file_path="source/core/BrokenClient.ts",
+        git_commit_sha="a" * 40,
+        git_blob_sha="c" * 40,
+        language="typescript",
+        allowed_scopes=["public"],
+        raw_content="export class BrokenClient {\n  broken(: {{\n}\n",
+        line_count=3,
+    )
+    slicer = DeterministicSlicer()
+    ptr = CodeSlicePointer(
+        repo_name="sample-ts",
+        file_path="source/core/SampleClient.ts",
+        qualified_symbol="source.core.SampleClient.SampleClient",
+        start_line=1,
+        end_line=len(ts_lines),
+        selection_reason="ECS-207 regression",
+        modification_intent=ModificationIntent.REFERENCE_ONLY,
+    )
+    elided_slice = slicer.slice_pointer(pointer=ptr, file_record=valid_rec)
+    elided_slice = elided_slice.model_copy(
+        update={
+            "verbatim_code_with_lines": "\n".join(
+                [
+                    "   1 | export class SampleClient {",
+                    "     ... |   /* ... elided ... */",
+                    f"  {len(ts_lines)} | }}",
+                ]
+            )
+        }
+    )
+    bad_slice = elided_slice.model_copy(
+        update={
+            "file_path": "source/core/BrokenClient.ts",
+            "verbatim_code_with_lines": (
+                "   1 | export class BrokenClient {\n   2 |   broken(: {{\n   3 | }"
+            ),
+        }
+    )
+
+    p_eng = PrincipalContext(
+        user_id="ts_tester",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public"],
+    )
+    repo = InMemoryRLSRepository()
+    repo.insert_code_file(p_eng, valid_rec)
+    repo.insert_code_file(p_eng, bad_rec)
+
+    validator = PreFlightValidator()
+    ok, errs, _ = validator.check_ast_syntax(
+        [elided_slice],
+        bound_repo=repo,
+        principal=p_eng,
+        domain_id="polyglot_unseen_v2",
+    )
+    assert ok and not errs
+    ok_bad, errs_bad, _ = validator.check_ast_syntax(
+        [bad_slice],
+        bound_repo=repo,
+        principal=p_eng,
+        domain_id="polyglot_unseen_v2",
+    )
+    assert not ok_bad and errs_bad
+    assert tmp_path is not None
+
+
+def test_ecs_211_stratified_doc_search_puts_holistic_query_first_and_preserves_3_per_doc() -> None:
+    """ECS-211: Holistic query leads _stratified_doc_search & short facets stay contextualized."""
+    from datetime import date
+
+    from context_scout.agents.intent_pkg.facet_planner import FacetSpec, QueryPlan
+    from context_scout.agents.workflow_pkg.doc_brief_synthesizer import DocBriefSynthesizerMixin
+    from context_scout.agents.workflow_pkg.stage_traces_and_search import _stratified_doc_search
+    from context_scout.db.schema import DocChunkRecord
+
+    seen_queries: list[str] = []
+
+    class _RecordingRepo:
+        def search_visible_doc_chunks(
+            self,
+            *,
+            principal: PrincipalContext,
+            domain_id: str,
+            query_text: str,
+            market_scope: Any = None,
+            limit: int = 6,
+        ) -> list[DocChunkRecord]:
+            _ = (principal, domain_id, market_scope, limit)
+            seen_queries.append(query_text)
+            return []
+
+    plan = QueryPlan(
+        original_query="How does the under-60s purge SLA coordinate PG17, Zoekt, and WORM?",
+        query_type="architecture_comparison",
+        core_subject="under-60s purge SLA",
+        facets=[
+            FacetSpec(facet_id="facet_1", facet_query="PG17", key_terms=["pg17"]),
+            FacetSpec(facet_id="facet_2", facet_query="Zoekt", key_terms=["zoekt"]),
+        ],
+    )
+    p = PrincipalContext(user_id="ecs211_u", role=RoleType.ENGINEER, allowed_scopes=["public"])
+    _stratified_doc_search(
+        _RecordingRepo(), principal=p, domain_id="enterprise_docs_scout", plan=plan
+    )
+    assert seen_queries[0] == plan.original_query
+    assert "under-60s purge SLA PG17" in seen_queries
+    assert "under-60s purge SLA Zoekt" in seen_queries
+
+    chunks = [
+        DocChunkRecord(
+            chunk_id=uuid.uuid4(),
+            domain_id="enterprise_docs_scout",
+            doc_id=doc_id,
+            doc_title=doc_id,
+            source_uri=f"urn:{doc_id}",
+            market_scope="GLOBAL",
+            published_date=date(2026, 2, 1),
+            authority_weight=1.0,
+            section_heading=f"Sec {i}",
+            contextual_header=doc_id,
+            verbatim_content=f"Evidence chunk {i} in {doc_id} with enough detail for synthesis.",
+            metadata_json={},
+            allowed_scopes=["public"],
+            embedding=[0.1] * 8,
+        )
+        for doc_id, count in (("same-doc", 4), ("other-1", 4), ("other-2", 4))
+        for i in range(count)
+    ]
+    formatted = DocBriefSynthesizerMixin._format_full_chunks_for_synthesis(chunks)
+    assert len(formatted) == 8
+    assert sum(1 for entry in formatted if "doc_id: same-doc" in entry) == 3

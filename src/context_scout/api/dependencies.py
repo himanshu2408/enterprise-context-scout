@@ -368,6 +368,13 @@ def verify_signed_principal_token(
             status_code=403,
             detail="Reserved internal 'system:*' scopes are forbidden on bearer tokens (ASI03).",
         )
+    from context_scout.security.scim import get_scim_directory_service
+
+    if get_scim_directory_service().is_user_deactivated(principal.tenant_id, principal.user_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Principal has been deactivated via SCIM 2.0 (ASI03).",
+        )
     return BetrVGPrivacyGuard().apply_to_principal(principal)
 
 

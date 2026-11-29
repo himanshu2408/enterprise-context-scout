@@ -19,10 +19,10 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 FROZEN_CODE_ADAPTER_SHA256: Final[str] = (
-    "eca9cab3e3495ecb583b5ea19cddcba4e2ac571b60317ef09abd6372192aefc3"
+    "af7187fe24e0e40bfd6c015538d2270daa3c660434a94f7b479eacd8faa5d627"
 )
 FROZEN_DOC_ADAPTER_SHA256: Final[str] = (
-    "eca9cab3e3495ecb583b5ea19cddcba4e2ac571b60317ef09abd6372192aefc3"
+    "ca80b1d215a45564bab3986581ba416cd479367a6533344de58f2fe7103801c8"
 )
 
 
