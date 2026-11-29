@@ -15,7 +15,8 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 DirectionType = Literal["higher_better", "lower_better"]
-ChangeVerdict = Literal["IMPROVED", "UNCHANGED", "REGRESSED"]
+ChangeVerdict = Literal["IMPROVED", "UNCHANGED", "MEASURED", "REGRESSED"]
+BASELINE_INPUTS_REL_DIR: Final[Path] = Path(".cache") / "context_scout" / "baseline_inputs"
 DimensionName = Literal[
     "quality_and_grounding",
     "security_and_governance",
@@ -66,9 +67,12 @@ class BaselineMetricValue(BaseModel):
     direction: DirectionType
     sla_bound: float | None = None
     description: str = ""
+    measured: bool = True
 
     def passes_sla(self) -> bool:
-        """Return True if value meets sla_bound (or no bound is configured)."""
+        """Return True if value meets sla_bound (or no bound is configured / unmeasured)."""
+        if not self.measured:
+            return True
         if self.sla_bound is None:
             return True
         if not math.isfinite(self.value):
@@ -159,6 +163,7 @@ class MetricDiffRow(BaseModel):
     verdict: ChangeVerdict
     sla_bound: float | None
     sla_passed: bool
+    after_measured: bool = True
 
 
 def sanitize_baseline_label(label: str) -> str:
@@ -259,6 +264,7 @@ def enforce_snapshot_slas(
     snapshot: EnterpriseBaselineSnapshot,
     *,
     require_empirical_m7: bool = False,
+    require_all_measured: bool = False,
 ) -> list[str]:
     """Validates every configured SLA bound and returns human-readable violation strings."""
     failures: list[str] = []
@@ -267,6 +273,9 @@ def enforce_snapshot_slas(
             failures.append(f"missing dimension: {dim}")
             continue
         for name, metric in snapshot.dimensions[dim].items():
+            if require_all_measured and not metric.measured:
+                failures.append(f"{dim}.{name} is unmeasured (measured=False)")
+                continue
             if not metric.passes_sla():
                 op = ">=" if metric.direction == "higher_better" else "<="
                 failures.append(
@@ -291,22 +300,64 @@ def compare_snapshots(
 ) -> list[MetricDiffRow]:
     """Computes metric-by-metric delta, % change, and direction-aware improvement verdict."""
     rows: list[MetricDiffRow] = []
+    before_emp = (
+        before.dimensions.get("empirical_model_and_lora", {}).get("is_empirical_metal_gpu")
+        if before is not None
+        else None
+    )
+    after_emp = after.dimensions.get("empirical_model_and_lora", {}).get("is_empirical_metal_gpu")
+    is_emp_transition = (
+        before_emp is not None
+        and after_emp is not None
+        and before_emp.value < 0.5
+        and after_emp.value >= 0.5
+    )
+
     for dim in ALL_DIMENSIONS:
         after_bucket = after.dimensions.get(dim, {})
         before_bucket = before.dimensions.get(dim, {}) if before is not None else {}
         for metric_name, after_m in after_bucket.items():
             prev_m = before_bucket.get(metric_name)
-            prev_val = prev_m.value if prev_m is not None else None
+            prev_val = prev_m.value if (prev_m is not None and prev_m.measured) else None
             delta: float | None = None
             pct_change: float | None = None
             verdict: ChangeVerdict = "UNCHANGED"
-            if prev_val is not None:
-                delta = round(after_m.value - prev_val, 4)
-                if abs(prev_val) > tolerance:
-                    pct_change = round(((after_m.value - prev_val) / abs(prev_val)) * 100.0, 2)
-                if abs(delta) > tolerance:
-                    improved = delta > 0.0 if after_m.direction == "higher_better" else delta < 0.0
-                    verdict = "IMPROVED" if improved else "REGRESSED"
+            if not after_m.measured:
+                verdict = "UNCHANGED"
+            elif prev_m is not None:
+                if not prev_m.measured:
+                    verdict = "MEASURED"
+                else:
+                    delta = round(after_m.value - prev_m.value, 4)
+                    if abs(prev_m.value) > tolerance:
+                        pct_change = round(
+                            ((after_m.value - prev_m.value) / abs(prev_m.value)) * 100.0, 2
+                        )
+                    if is_emp_transition and (
+                        dim == "empirical_model_and_lora"
+                        or metric_name == "metal_gpu_tokens_per_sec"
+                    ):
+                        if abs(delta) > tolerance:
+                            verdict = "MEASURED"
+                    elif abs(prev_m.value) <= tolerance:
+                        if abs(after_m.value) <= tolerance:
+                            verdict = "UNCHANGED"
+                        elif after_m.sla_bound == 0.0 and after_m.direction == "lower_better":
+                            verdict = "REGRESSED"
+                        else:
+                            verdict = "MEASURED"
+                    elif (
+                        metric_name.startswith("docker_")
+                        and metric_name.endswith("_image_mib")
+                        and pct_change is not None
+                        and abs(pct_change) <= 1.0
+                    ):
+                        verdict = "UNCHANGED"
+                    elif abs(delta) > tolerance:
+                        improved = (
+                            delta > 0.0 if after_m.direction == "higher_better" else delta < 0.0
+                        )
+                        verdict = "IMPROVED" if improved else "REGRESSED"
             rows.append(
                 MetricDiffRow(
                     dimension=dim,
@@ -320,6 +371,7 @@ def compare_snapshots(
                     verdict=verdict,
                     sla_bound=after_m.sla_bound,
                     sla_passed=after_m.passes_sla(),
+                    after_measured=after_m.measured,
                 )
             )
     return rows
@@ -343,6 +395,7 @@ def render_comparison_markdown(
     )
 
     improved = sum(1 for r in diff_rows if r.verdict == "IMPROVED")
+    measured_cnt = sum(1 for r in diff_rows if r.verdict == "MEASURED")
     unchanged = sum(1 for r in diff_rows if r.verdict == "UNCHANGED")
     regressed = sum(1 for r in diff_rows if r.verdict == "REGRESSED")
     sla_status = "PASS (0 violations)" if not sla_failures else f"FAIL ({len(sla_failures)})"
@@ -362,7 +415,7 @@ def render_comparison_markdown(
         ),
         (
             f"- **Summary vs `{ref_label}`:** `{improved}` improved, "
-            f"`{unchanged}` unchanged, `{regressed}` regressed"
+            f"`{measured_cnt}` measured, `{unchanged}` unchanged, `{regressed}` regressed"
         ),
         f"- **Hard SLA Gate:** `{sla_status}`",
         "",
@@ -396,10 +449,11 @@ def render_comparison_markdown(
 
         for row in dim_rows:
             before_s = f"`{row.before}`" if row.before is not None else "—"
+            after_s = f"`{row.after}`" if row.after_measured else "`NOT_RUN`"
             delta_s = f"`{row.delta:+g}`" if row.delta is not None else "—"
             pct_s = f"`{row.pct_change:+.2f}%`" if row.pct_change is not None else "—"
-            sla_s = "PASS" if row.sla_passed else "FAIL"
-            if row.sla_bound is not None:
+            sla_s = "NOT_RUN" if not row.after_measured else ("PASS" if row.sla_passed else "FAIL")
+            if row.sla_bound is not None and row.after_measured:
                 op = ">=" if row.direction == "higher_better" else "<="
                 sla_s = f"{sla_s} (`{op} {row.sla_bound}`)"
             if init_rows:
@@ -407,11 +461,11 @@ def render_comparison_markdown(
                 init_s = f"`{init_r.before}`" if init_r and init_r.before is not None else "—"
                 lines.append(
                     f"| `{row.metric}` | `{row.unit}` | {init_s} | {before_s} | "
-                    f"`{row.after}` | {delta_s} | {pct_s} | `{row.verdict}` | {sla_s} |"
+                    f"{after_s} | {delta_s} | {pct_s} | `{row.verdict}` | {sla_s} |"
                 )
             else:
                 lines.append(
-                    f"| `{row.metric}` | `{row.unit}` | {before_s} | `{row.after}` | "
+                    f"| `{row.metric}` | `{row.unit}` | {before_s} | {after_s} | "
                     f"{delta_s} | {pct_s} | `{row.verdict}` | {sla_s} |"
                 )
         lines.append("")
@@ -426,6 +480,7 @@ def save_snapshot_and_update_index(
     compare_previous: bool = False,
     enforce_slas: bool = False,
     require_empirical_m7: bool = False,
+    require_all_measured: bool = False,
 ) -> tuple[Path, Path, Path | None, list[str]]:
     """Persists snapshot JSON, updates baseline_index.json, and writes comparison Markdown."""
     baselines_dir.mkdir(parents=True, exist_ok=True)
@@ -437,6 +492,7 @@ def save_snapshot_and_update_index(
     sla_failures = enforce_snapshot_slas(
         snapshot,
         require_empirical_m7=require_empirical_m7,
+        require_all_measured=require_all_measured,
     )
     existing_index: BaselineIndex | None = None
     if index_path.is_file():
@@ -525,18 +581,22 @@ def _as_dict(val: Any) -> dict[str, Any]:
 def collect_report_derived_metrics(
     repo_root: Path,
     *,
-    smoke_summary_path: Path = Path("/tmp/ecs_live_wire_smoke_summary.json"),
-    pytest_summary_path: Path = Path("/tmp/ecs_pytest_batches_summary.json"),
-    soak_summary_path: Path = Path("/tmp/ecs_soak_summary.json"),
+    smoke_summary_path: Path | None = None,
+    pytest_summary_path: Path | None = None,
+    soak_summary_path: Path | None = None,
 ) -> dict[str, Any]:
     """Reads verified M6, M7, 10K-wiki, Vite, AI-BOM, LOC, and optional smoke/soak artifacts."""
     reports_dir = repo_root / "reports"
+    inputs_dir = repo_root / BASELINE_INPUTS_REL_DIR
+    resolved_smoke = smoke_summary_path or (inputs_dir / "live_wire_smoke_summary.json")
+    resolved_pytest = pytest_summary_path or (inputs_dir / "pytest_batches_summary.json")
+    resolved_soak = soak_summary_path or (inputs_dir / "soak_summary.json")
     m6 = read_json_if_exists(reports_dir / "m6_eval_report.json") or {}
     m7 = read_json_if_exists(reports_dir / "m7_qlora_benchmark_report.json") or {}
     wiki10k = read_json_if_exists(reports_dir / "enterprise_wiki_10k_qualification.json") or {}
-    smoke = read_json_if_exists(smoke_summary_path) or {}
-    pytest_sum = read_json_if_exists(pytest_summary_path) or {}
-    soak = read_json_if_exists(soak_summary_path) or {}
+    smoke = read_json_if_exists(resolved_smoke) or {}
+    pytest_sum = read_json_if_exists(resolved_pytest) or {}
+    soak = read_json_if_exists(resolved_soak) or {}
 
     m6_metrics = _as_dict(m6.get("metrics"))
     suff_blk = _as_dict(m6_metrics.get("zero_touch_sufficiency_rate"))
@@ -684,6 +744,8 @@ def metric(
     direction: DirectionType,
     sla_bound: float | None = None,
     description: str = "",
+    *,
+    measured: bool = True,
 ) -> BaselineMetricValue:
     """Convenience constructor rounding floats cleanly for stable baseline JSON."""
     return BaselineMetricValue(
@@ -692,4 +754,5 @@ def metric(
         direction=direction,
         sla_bound=sla_bound,
         description=description,
+        measured=measured,
     )

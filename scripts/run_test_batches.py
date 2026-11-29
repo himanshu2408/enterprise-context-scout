@@ -357,7 +357,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.mode == "full":
-        summary_path = Path("/tmp/ecs_pytest_batches_summary.json")
+        summary_path = (
+            Path(__file__).resolve().parents[1]
+            / ".cache"
+            / "context_scout"
+            / "baseline_inputs"
+            / "pytest_batches_summary.json"
+        )
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
         summary_path.write_text(
             json.dumps(
                 {

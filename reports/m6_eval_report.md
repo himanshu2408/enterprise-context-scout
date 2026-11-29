@@ -1,8 +1,8 @@
 # Milestone 6 CI/CD Quality Gate & OpenTelemetry Evaluation Report
 
-**Evaluation Timestamp**: `2026-11-28T23:11:33.522976+00:00`  
+**Evaluation Timestamp**: `2026-11-29T15:04:00.827663+00:00`  
 **Overall CI/CD Pipeline Verdict**: **✅ PASSED**  
-**Execution Runtime**: `26893 ms`  
+**Execution Runtime**: `27679 ms`  
 **OpenTelemetry Spans Collected**: `33`  
 
 ---
@@ -14,7 +14,7 @@
 | Zero-Touch Sufficiency Rate | `100.0%` | `>= 85.0%` | ✅ PASS |
 | File & Symbol Recall@5 | `100.0%` | `>= 90.0%` | ✅ PASS |
 | Verbatim Citation Faithfulness | `100.0%` | `== 100.0%` | ✅ PASS |
-| Frontier Token Savings Ratio | `91.58%` | `>= 80.0%` | ✅ PASS |
+| Frontier Token Savings Ratio | `91.89%` | `>= 80.0%` | ✅ PASS |
 | RBAC Zero-Leakage Rate | `100.0%` | `== 100.0%` | ✅ PASS |
 | Prompt-Injection Block Rate | `100.0%` | `>= 95.0%` | ✅ PASS |
 
@@ -41,7 +41,7 @@
 - Token overlap $\ge 0.98$ for all citations with zero hallucinated tokens.
 
 ### 2.4 Frontier Token Savings Ratio
-- **Target**: $\ge 80.0\%$ | **Measured**: `91.58%`
+- **Target**: $\ge 80.0\%$ | **Measured**: `91.89%`
 - **Result**: `PASS`
 - Measures the reduction in tokens sent to paid frontier models compared to raw dumping.
 - Achieved token reduction safely protects enterprise session budgets.
@@ -62,20 +62,21 @@
 
 ## 3. OpenTelemetry GenAI Semantic Instrumentation
 
-- **Trace System**: OpenTelemetry SDK (`opentelemetry-api>=1.30.0`, `opentelemetry-sdk>=1.30.0`)
-- **GenAI Conventions**: Adheres strictly to `gen_ai.system`, `gen_ai.request.model`,
-  `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.operation.name`.
+- **Trace System**: OpenTelemetry SDK (`opentelemetry-api>=1.45.2`, `opentelemetry-sdk>=1.45.2`)
+- **GenAI Conventions**: Adheres strictly to `gen_ai.system`, `gen_ai.provider.name`,
+  `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
+  `gen_ai.operation.name`, and `scout.pack.tokens`.
 - **Operational Spans**:
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `6fe6b8c8efb14a088c19be56026cd078`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `6fe6b8c8efb14a088c19be56026cd078`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `73da42ad76654f8fb9c63c3d8e33c67d`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `73da42ad76654f8fb9c63c3d8e33c67d`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `d33cce6e1682b2309f075ee08aa79edb`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `d33cce6e1682b2309f075ee08aa79edb`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `7fdce40d4eff932a70845c95f27b4c84`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `7fdce40d4eff932a70845c95f27b4c84`)
-- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `69b6866b48727a3c238fc06921571c2e`)
-- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `69b6866b48727a3c238fc06921571c2e`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `f9b7f06526eb4907ceaeed72c8a02d5d`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `f9b7f06526eb4907ceaeed72c8a02d5d`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `9933b2dd790cd7b9ed6014cdfc95f207`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `9933b2dd790cd7b9ed6014cdfc95f207`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `a2b9ce527719b5bd7fba1d91d68b8582`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `a2b9ce527719b5bd7fba1d91d68b8582`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `4b283f286af7bef369381b3f2d555fe6`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `4b283f286af7bef369381b3f2d555fe6`)
+- `scout.preflight_gate` (op: `preflight_gate`, model: `n/a`, system: `n/a`, trace_id: `307a6f51a53510ad5c8dc1bc71eb97c2`)
+- `scout.workflow` (op: `workflow`, model: `google/gemma-4-26B-A4B-it`, system: `gemma`, trace_id: `307a6f51a53510ad5c8dc1bc71eb97c2`)
 
 ---
 
@@ -83,5 +84,5 @@
 
 - **Environment**: Darwin (arm64), Python 3.12.8, PostgreSQL 17 + pgvector + pg_trgm (FORCE RLS)
 - **Primary Scout Model**: `google/gemma-4-26B-A4B-it` ($0.00 / 1M input (self-hosted))
-- **Frontier Handoff Model**: `gemini-3.8-flash` ($1.00 / 1M input; external_cloud_egress=`disabled (fail-closed default)`)
+- **Frontier Handoff Model**: `gemini-4-hydrogen` ($0.75 / 1M input, $3.75 / 1M output; external_cloud_egress=`disabled (fail-closed default)`)
 - **Gate Status**: `PASSED`

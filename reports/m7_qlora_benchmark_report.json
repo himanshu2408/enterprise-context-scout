@@ -98,11 +98,8 @@
       "tuned_zero_shot_tokens_avg": 162.0,
       "tokens_eliminated_avg": 1856.0,
       "token_reduction_pct": 91.97,
-      "target_range": [
-        1500,
-        2000
-      ],
-      "passed": true
+      "passed": true,
+      "target_min_tokens": 1500
     },
     "latency_and_efficiency": {
       "prefill_latency_before_ms": 4813.09,

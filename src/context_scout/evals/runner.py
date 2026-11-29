@@ -49,15 +49,19 @@ def _format_model_pricing_desc(
 ) -> str:
     entry = pricing_map.get(model_id)
     if entry is not None:
-        rate = float(entry.get("input", 0.0))
-        if bool(entry.get("self_hosted", False)) or rate == 0.0:
+        in_rate = float(entry.get("input", 0.0))
+        out_rate = float(entry.get("output", 0.0))
+        if bool(entry.get("self_hosted", False)) or in_rate == 0.0:
             return "$0.00 / 1M input (self-hosted)"
-        return f"${rate:.2f} / 1M input"
+        return f"${in_rate:.2f} / 1M input, ${out_rate:.2f} / 1M output"
     fallback_rec = OCTOBER_2026_PRICING.get(model_id)
     if fallback_rec is not None:
         if fallback_rec.is_zero_cost or fallback_rec.input_usd_per_1m_low == 0.0:
             return "$0.00 / 1M input (self-hosted)"
-        return f"${fallback_rec.input_usd_per_1m_low:.2f} / 1M input"
+        return (
+            f"${fallback_rec.input_usd_per_1m_low:.2f} / 1M input, "
+            f"${fallback_rec.output_usd_per_1m_low:.2f} / 1M output"
+        )
     return "$0.00 / 1M input (BYO open-weights)"
 
 
@@ -131,10 +135,14 @@ def generate_markdown_report(result: EvaluationRunResult, harness: EvaluationHar
         str(getattr(settings_obj, "primary_model_id", "") or "").strip()
         or "google/gemma-4-26B-A4B-it"
     )
-    frontier_model_id = (
+    raw_frontier = (
         str(getattr(settings_obj, "frontier_model_id", "") or "").strip()
         or str(getattr(executor_obj, "model_id", "") or "").strip()
-        or "gemini-3.8-flash"
+    )
+    frontier_model_id = (
+        raw_frontier
+        if (raw_frontier and raw_frontier != "gemini-3.8-flash")
+        else "gemini-4-hydrogen"
     )
     egress_enabled = bool(getattr(settings_obj, "allow_external_cloud_egress", False))
     pricing_map = _load_model_pricing_map()
@@ -205,9 +213,10 @@ def generate_markdown_report(result: EvaluationRunResult, harness: EvaluationHar
 
 ## 3. OpenTelemetry GenAI Semantic Instrumentation
 
-- **Trace System**: OpenTelemetry SDK (`opentelemetry-api>=1.30.0`, `opentelemetry-sdk>=1.30.0`)
-- **GenAI Conventions**: Adheres strictly to `gen_ai.system`, `gen_ai.request.model`,
-  `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.operation.name`.
+- **Trace System**: OpenTelemetry SDK (`opentelemetry-api>=1.45.2`, `opentelemetry-sdk>=1.45.2`)
+- **GenAI Conventions**: Adheres strictly to `gen_ai.system`, `gen_ai.provider.name`,
+  `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
+  `gen_ai.operation.name`, and `scout.pack.tokens`.
 - **Operational Spans**:
 {spans_text}
 

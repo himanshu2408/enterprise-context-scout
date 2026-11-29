@@ -11,6 +11,7 @@ build/
 *.egg-info/
 
 # Tooling Caches
+.cache/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

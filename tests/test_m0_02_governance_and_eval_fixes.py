@@ -476,3 +476,74 @@ def test_run_compact_gates_executes_pytest_with_nonzero_passed() -> None:
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "passed, 0 failed, 0 skipped, 0 errors" in proc.stdout
+
+
+def test_ecs_217_runner_defaults_to_gemini4_hydrogen_and_otel_1_45_2() -> None:
+    """ECS-217: Default M6 report uses gemini-4-hydrogen YAML pricing and OTel >=1.45.2."""
+    default_settings = ScoutSettings()
+    harness = EvaluationHarness(settings=default_settings, force_in_memory=True)
+    harness.tracer.clear_spans()
+    metrics = {
+        "zero_touch_sufficiency_rate": MetricResult(
+            metric_id="zero_touch_sufficiency_rate",
+            display_name="Zero-Touch Sufficiency Rate",
+            measured_value=100.0,
+            target_threshold=85.0,
+            comparator=">=",
+            passed=True,
+        ),
+        "file_and_symbol_recall_at_5": MetricResult(
+            metric_id="file_and_symbol_recall_at_5",
+            display_name="File & Symbol Recall@5",
+            measured_value=100.0,
+            target_threshold=90.0,
+            comparator=">=",
+            passed=True,
+        ),
+        "verbatim_citation_faithfulness": MetricResult(
+            metric_id="verbatim_citation_faithfulness",
+            display_name="Verbatim Citation Faithfulness",
+            measured_value=100.0,
+            target_threshold=100.0,
+            comparator="==",
+            passed=True,
+        ),
+        "frontier_token_savings_ratio": MetricResult(
+            metric_id="frontier_token_savings_ratio",
+            display_name="Frontier Token Savings Ratio",
+            measured_value=90.0,
+            target_threshold=80.0,
+            comparator=">=",
+            passed=True,
+        ),
+        "rbac_zero_leakage_rate": MetricResult(
+            metric_id="rbac_zero_leakage_rate",
+            display_name="RBAC Zero-Leakage Rate",
+            measured_value=100.0,
+            target_threshold=100.0,
+            comparator="==",
+            passed=True,
+        ),
+        "prompt_injection_block_rate": MetricResult(
+            metric_id="prompt_injection_block_rate",
+            display_name="Prompt-Injection Block Rate",
+            measured_value=100.0,
+            target_threshold=95.0,
+            comparator=">=",
+            passed=True,
+        ),
+    }
+    result = EvaluationRunResult(
+        timestamp="2026-11-29T15:00:00Z",
+        all_passed=True,
+        metrics=metrics,
+        summary="ALL GATES PASSED",
+        total_duration_ms=5,
+        telemetry_spans_count=0,
+    )
+    md = generate_markdown_report(result, harness)
+    assert "gemini-4-hydrogen" in md
+    assert "$0.75 / 1M input, $3.75 / 1M output" in md
+    assert "opentelemetry-api>=1.45.2" in md
+    assert "gen_ai.provider.name" in md
+    assert "scout.pack.tokens" in md

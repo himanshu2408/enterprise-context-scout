@@ -14,7 +14,7 @@ Context Control Plane deployed inside private VPCs or air-gapped Kubernetes clus
 
 ## 2. Non-Negotiable Engineering & Local Git Invariants
 1. **Zero Vendor or Domain Lock-In:** Never block approved non-Google open-weights
-   models. Never hardcode finance/quant domain concepts in `src/`, `sql/`, `evals/`, or
+   models. Never hardcode finance/quant domain concepts in `src/`, `sql/`, or
    `web-ui/src/` (keep finance dogfooding isolated under `examples/quant_dogfood/`).
 2. **Database Kernel Security (`FORCE RLS`):** Every table in PostgreSQL 17 MUST enforce
    `tenant_id UUID NOT NULL`, `ENABLE ROW LEVEL SECURITY`, and `FORCE ROW LEVEL SECURITY`

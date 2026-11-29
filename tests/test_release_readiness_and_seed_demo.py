@@ -43,31 +43,31 @@ from context_scout.schemas.contracts import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_version_alignment_is_1_1_0_across_all_manifests() -> None:
-    """Verifies pyproject.toml, package, FastAPI, web-ui, and Helm chart/values all match 1.1.0."""
+def test_version_alignment_is_1_1_1_across_all_manifests() -> None:
+    """Verifies pyproject.toml, package, FastAPI, web-ui, and Helm chart/values all match 1.1.1."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.0"
-    assert context_scout.__version__ == "1.1.0"
-    assert create_app().version == "1.1.0"
+    assert pyproject["project"]["version"] == "1.1.1"
+    assert context_scout.__version__ == "1.1.1"
+    assert create_app().version == "1.1.1"
 
     webui_pkg = json.loads((REPO_ROOT / "web-ui" / "package.json").read_text(encoding="utf-8"))
-    assert webui_pkg["version"] == "1.1.0"
+    assert webui_pkg["version"] == "1.1.1"
 
     chart = yaml.safe_load(
         (REPO_ROOT / "deploy" / "helm" / "context-scout" / "Chart.yaml").read_text(encoding="utf-8")
     )
-    assert str(chart["version"]) == "1.1.0"
-    assert str(chart["appVersion"]) == "1.1.0"
+    assert str(chart["version"]) == "1.1.1"
+    assert str(chart["appVersion"]) == "1.1.1"
 
     helm_values = yaml.safe_load(
         (REPO_ROOT / "deploy" / "helm" / "context-scout" / "values.yaml").read_text(
             encoding="utf-8"
         )
     )
-    assert str(helm_values["api"]["image"]["tag"]) == "1.1.0"
-    assert str(helm_values["worker"]["image"]["tag"]) == "1.1.0"
-    assert str(helm_values["webui"]["image"]["tag"]) == "1.1.0"
-    assert str(helm_values["vllm"]["adapterSyncSidecar"]["image"]["tag"]) == "1.1.0"
+    assert str(helm_values["api"]["image"]["tag"]) == "1.1.1"
+    assert str(helm_values["worker"]["image"]["tag"]) == "1.1.1"
+    assert str(helm_values["webui"]["image"]["tag"]) == "1.1.1"
+    assert str(helm_values["vllm"]["adapterSyncSidecar"]["image"]["tag"]) == "1.1.1"
 
 
 def test_apache_2_0_license_and_notice_alignment_across_manifests() -> None:
@@ -618,7 +618,7 @@ def test_cli_db_upgrade_passes_settings_app_db_url(
 
 
 def test_health_endpoint_exposes_version_and_overall_status() -> None:
-    """GET /api/v1/health must return version == '1.1.0' and overall_status matching status."""
+    """GET /api/v1/health must return version == '1.1.1' and overall_status matching status."""
     from fastapi.testclient import TestClient
 
     from context_scout.api.main import create_app
@@ -628,7 +628,7 @@ def test_health_endpoint_exposes_version_and_overall_status() -> None:
     resp = client.get("/api/v1/health")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["version"] == "1.1.0"
+    assert body["version"] == "1.1.1"
     assert body["overall_status"] == body["status"]
     assert body["overall_status"] in {"healthy", "degraded", "unhealthy"}
 
@@ -887,3 +887,35 @@ def test_pr9_cmd_init_domain_honors_cli_persist_monkeypatch(
     assert out["domain_id"] == "eval_pr9_spy_test"
     assert len(calls) == 1
     assert calls[0]["domain_id"] == "eval_pr9_spy_test"
+
+
+def test_public_docs_have_valid_cli_targets_and_version() -> None:
+    """ECS-219/220: Public docs match __version__, have zero deleted evals CLI args & <=1200 LOC."""
+    sec_md = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    ver_parts = context_scout.__version__.split(".")
+    minor_branch = f"{ver_parts[0]}.{ver_parts[1]}.x"
+    assert minor_branch in sec_md
+    assert f"v{context_scout.__version__}" in sec_md
+
+    docs_dir = REPO_ROOT / "docs"
+    assert not (docs_dir / "00_MASTER_AUDIT_LEDGER_ECS001_TO_ECS108.md").exists()
+
+    tracked = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "ls-files"], text=True
+    ).splitlines()
+    stale_cli_re = re.compile(r"\b(?:ruff|mypy)\b[^\n]*\bevals\b")
+    for rel in tracked:
+        if rel.endswith(".md") or rel.endswith(".sh"):
+            if rel == "install_antigravity_kit.sh":
+                continue
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace")
+            assert stale_cli_re.search(text) is None, f"Stale evals CLI target in {rel}"
+
+    src_pkg = REPO_ROOT / "src" / "context_scout"
+    for py_path in sorted(src_pkg.rglob("*.py")):
+        if "__pycache__" in py_path.parts or (
+            "migrations" in py_path.parts and "versions" in py_path.parts
+        ):
+            continue
+        loc = len(py_path.read_text(encoding="utf-8").splitlines())
+        assert loc <= 1200, f"{py_path.relative_to(REPO_ROOT)} exceeded 1,200 LOC ({loc})"

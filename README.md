@@ -1,4 +1,4 @@
-# Enterprise Context Scout (`v1.1.0`)
+# Enterprise Context Scout (`v1.1.1`)
 
 **Enterprise Context Scout** is a 100% self-hosted, cloud- and model-agnostic **Enterprise Context Control Plane** for private VPCs and air-gapped Kubernetes clusters. It sits in front of coding agents, IDE MCP clients, and internal engineering assistants to resolve multi-repository codebases and enterprise wikis locally at `$0` API cost—enforcing tenant and document ACLs inside the PostgreSQL 17 kernel, verifying every citation and symbol deterministically before synthesis, and abstaining at `$0.00` paid tokens when indexed evidence is insufficient.
 
@@ -39,7 +39,7 @@ flowchart TD
 
   subgraph Retrieval["5-Pillar Code + Document Retrieval (PostgreSQL 17 23/23 FORCE RLS)"]
     P1["Pillar 1: Zoekt RE2 Trigram Search + CoW MR/PR Overlays"]
-    P2["Pillar 2: 12-Lang Tree-sitter & SCIP Call Graph + CODEOWNERS / Backstage"]
+    P2["Pillar 2: 15-Plugin Tree-sitter & SCIP Call Graph + CODEOWNERS / Backstage"]
     P3["Pillar 3: PG17 halfvec(D) Blue/Green HNSW (embedding_spaces)"]
     P4["Pillar 4: BM25 tsvector + pg_trgm + glossary.yaml + Docling Tables"]
     P5["Pillar 5: AST Side-Effects & Living Repo Wiki + ConflictDetector"]
@@ -70,7 +70,7 @@ flowchart TD
 
 ### 1. 5-Pillar Code + Document Retrieval & 3-Graph `google-adk` Orchestrator
 - **Pillar 1 (Exact & Overlay Search):** Zoekt RE2 trigram code search paired with Copy-on-Write (CoW) merge-request overlays (`ref_snapshots`, `overlay_file_deltas`) so unmerged branches are searchable in isolation without mutating the base index.
-- **Pillar 2 (12-Language AST/SCIP & Ownership):** Tree-sitter and SCIP extractors across 12 languages (Python, TypeScript/TSX, JavaScript/JSX, C#/.NET, Terraform HCL, Go, Rust, Java, SQL, YAML, Templates/i18n, React/Redux/Storybook) with fail-closed syntax-error abstention, `<250 ms` anti-ReDoS bounds, cross-boundary contract edges, and `CODEOWNERS` / Backstage ownership attribution.
+- **Pillar 2 (15-Plugin AST/SCIP & Ownership):** `15` built-in `LanguagePlugin`s (`6` Tree-sitter grammars + `9` structural/contract/SCIP extractors covering Python, TypeScript/TSX, JavaScript/JSX, C#/.NET, Terraform HCL, Go, Rust, Java, Kotlin, SQL/dbt, Protobuf/gRPC, API specs, Templates/i18n, React/Redux, Storybook, SCIP) with fail-closed syntax-error abstention, `<250 ms` anti-ReDoS bounds, cross-boundary contract edges, and `CODEOWNERS` / Backstage ownership attribution.
 - **Pillar 3 (Zero-Downtime Vectors):** PostgreSQL 17 `halfvec(D)` HNSW indexes managed by `embedding_spaces` blue/green shadow re-indexing (`768d <-> 1024d` / `2560d`) with `hnsw.iterative_scan = 'relaxed_order'` under RLS.
 - **Pillar 4 (Lexical, Glossary & Document Structure):** PostgreSQL FTS (`tsvector` BM25) + `pg_trgm` + domain `glossary.yaml` synonym expansion + lossless Docling/LaTeX table parsing + version-supersession filtering.
 - **Pillar 5 (Side-Effects & Living Repo Wiki):** Deterministic AST side-effect extraction (`side_effects` table: DB writes, HTTP calls, queue publishes, lock acquisitions), living repository wiki summaries, and code-vs-stale-RFC `ConflictDetector`.
@@ -162,19 +162,19 @@ Full empirical evidence, 95% Wilson confidence intervals, environment disclosure
 
 | Gate | Verification Scope | Measured Result | Status |
 |---|---|---|---|
-| **L1: Static, Types & Neutrality** | `ruff`, `mypy --strict`, `web-ui` lint/tsc/build, domain neutrality | `0` errors across `410` Python & `web-ui` TS files (`408` mypy strict); `FINANCE_PLUGIN_ALLOWLIST == frozenset()` | **PASS** |
-| **L2: Zero-Skip Test Suite** | Full `pytest` (`18` parallel batches, incl. PG17 / Testcontainers) + live Metal MLX & `vitest` | `1132/1132` `-m "not live"` `pytest` (`89` modules, `0` failed, `0` skipped) + `90/90` live Metal GPU & open-access arXiv tests; `83/83` `vitest` | **PASS** |
+| **L1: Static, Types & Neutrality** | `ruff`, `mypy --strict`, `web-ui` lint/tsc/build, domain neutrality | `0` errors across `409` Python (`mypy --strict src tests scripts examples`) & `web-ui` TS files; `FINANCE_PLUGIN_ALLOWLIST == frozenset()` | **PASS** |
+| **L2: Zero-Skip Test Suite** | Full `pytest` (`19` parallel batches, incl. PG17 / Testcontainers) + live Metal MLX & `vitest` | `1138/1138` `-m "not live"` `pytest` (`89` modules, `0` failed, `0` skipped) + `90/90` live Metal GPU & open-access arXiv tests; `83/83` `vitest` | **PASS** |
 | **L3: Kernel `FORCE RLS` & Alembic** | `squawk` PG17 DDL lint + catalog audit (`pg_class`/`pg_roles`) | `23` forward migrations (`0002`–`0024`) `0` violations; `23/23` tables `FORCE RLS` (`NOBYPASSRLS`) | **PASS** |
 | **L4: Transitive ACLs & `<60s` Purge** | GitLab `18.7+`, GitHub App, Confluence, Jira, air-gap bundle, purge | `100%` pass across all connector ACL, `429` backoff, and `<60s` purge suites | **PASS** |
-| **L5: Polyglot AST/SCIP & Overlays** | 12-lang AST/SCIP, anti-ReDoS `<250ms`, CoW MR overlays, Docling | `100%` pass; `100 KB` HCL `~24.7 ms` under heavy GC; syntax errors fail closed | **PASS** |
-| **L6: Retrieval, 10K Wiki & Economics** | PG17 eval harness, 60-case live Metal `verify-backend`, `10,000`-page wiki (`N=71`) | Sufficiency `100.0%` (`7/7`), Recall@5 `100.0%` (`5/5`), Faithfulness `100.0%`, Token Savings `91.58%`, 10K Wiki Conflicts `10/10`, Freshness `27/27`, Refusals `0/51`; `60/60` live Metal `verify-backend` PASS (`$0.00` cloud spend) | **PASS** |
+| **L5: Polyglot AST/SCIP & Overlays** | 15-plugin AST/SCIP, anti-ReDoS `<250ms`, CoW MR overlays, Docling | `100%` pass; `100 KB` HCL `~24.7 ms` under heavy GC; syntax errors fail closed | **PASS** |
+| **L6: Retrieval, 10K Wiki & Economics** | PG17 eval harness, 60-case live Metal `verify-backend`, `10,000`-page wiki (`N=71`) | Sufficiency `100.0%` (`7/7`), Recall@5 `100.0%` (`5/5`), Faithfulness `100.0%`, Token Savings `91.89%`, 10K Wiki Conflicts `10/10`, Freshness `27/27`, Refusals `0/51`; `60/60` live Metal `verify-backend` PASS (`$0.00` cloud spend) | **PASS** |
 | **L7: OWASP `ASI01`–`ASI10` & Fuzzing** | Security matrix, Schemathesis + Hypothesis fuzzing, mutation gates | `21/21` OWASP matrix; `62/62` Schemathesis subtests (`0` 5xx); `5/5` Hypothesis property invariants; `88.71%` AST mutation kill | **PASS** |
 | **L8: BYO-LLM & Multi-LoRA Safety** | Empirical Metal GPU `rsLoRA` M7 benchmark, 3-way splits, `0/10` canary, sidecar | Empirical M7 PASS: `100.0%` post-QLoRA schema & Recall@5, `-91.97%` prompt tokens (`1856` saved), `67.67 tok/s`; `4/4` domain packs pass split audit | **PASS** |
 | **L9: Concurrency & Chaos DR** | `50` mixed-tenant SSE+MCP, concurrent multi-tenant soak + failover, PITR DR | `50/50` (`25` SSE + `25` MCP) `0` leaks; `80/80` soak (`20.12 rps`, `0%` err, `151.39ms` chaos RTO, `0` RPO loss); `1.6 MB/s` air-gap bundle | **PASS** |
-| **L10: Air-Gapped UI & WCAG 2.2 AA** | Vitest + axe WCAG 2.2 AA + live Nginx/Chrome CDP network/CSP/wire smoke | `83/83` Vitest, `5/5` self-hosted `.woff2`, `41/41` live Nginx+Chrome smoke checks (`0` external requests, `4` tabs, `2848ms` SSE, `0` console/CSP errors) | **PASS** |
-| **L11a: IaC, AI-BOM & Slim Containers** | Helm, 4-cloud Terraform, 4 slim images (`v1.1.0`), CycloneDX `1.6` AI-BOM | All images `<2.0 GiB` (`api` `1896.37`, `worker` `1871.61`, `sidecar` `349.13`, `webui` `96.55 MiB`); `539`-component signed AI-BOM; `/health/{live,ready}` | **PASS** |
+| **L10: Air-Gapped UI & WCAG 2.2 AA** | Vitest + axe WCAG 2.2 AA + live Nginx/Chrome CDP network/CSP/wire smoke | `83/83` Vitest, `5/5` self-hosted `.woff2`, `41/41` live Nginx+Chrome smoke checks (`0` external requests, `4` tabs, `2729ms` SSE, `0` console/CSP errors) | **PASS** |
+| **L11a: IaC, AI-BOM & Slim Containers** | Helm, 4-cloud Terraform, 4 slim images (`v1.1.1`), CycloneDX `1.6` AI-BOM | All images `<2.0 GiB` (`api` `1896.41`, `worker` `1871.67`, `sidecar` `349.18`, `webui` `96.55 MiB`); `539`-component signed AI-BOM; `/health/{live,ready}` | **PASS** |
 | **L11b: Distroless Base OS Image** | Upstream `gcr.io/distroless/python3-debian12:nonroot` OS layer | `0` app/webui CVEs; upstream Debian 12 OS-layer CVEs formally risk-accepted (`v1.2.0` base migration tracked) | **DOCUMENTED** |
-| **L12: Baseline Ledger & Scorecard** | Tracked-file hygiene, 10-dimension baseline comparison, `v1.1.0` scorecard | `0` internal scaffolding identifiers across `git ls-files`; `v1.0.1->v1.1.0` live MLX TTFE `-65.72%`; `0` baseline SLA violations; `v1.1.0` parity | **PASS** |
+| **L12: Baseline Ledger & Scorecard** | Tracked-file hygiene, 10-dimension baseline comparison, `v1.1.1` scorecard | `0` internal scaffolding identifiers across `git ls-files`; `v1.0.1->v1.1.1` live MLX TTFE `-65.72%`; `0` baseline SLA violations; `v1.1.1` parity | **PASS** |
 
 ---
 
@@ -182,9 +182,9 @@ Full empirical evidence, 95% Wilson confidence intervals, environment disclosure
 
 | Document | Contents |
 |---|---|
-| **[`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md)** | Full `v1.1.0` system architecture, 23-table Alembic PostgreSQL 17 schema (`0001`–`0024`), Pydantic v2 contracts, 5-pillar retrieval, 3-graph ADK orchestration, and BYO-LLM/rsLoRA design |
+| **[`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md)** | Full `v1.1.1` system architecture, 23-table Alembic PostgreSQL 17 schema (`0001`–`0024`), Pydantic v2 contracts, 5-pillar retrieval, 3-graph ADK orchestration, and BYO-LLM/rsLoRA design |
 | **[`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md)** | Zero-trust Cloud IAP/OIDC/SCIM 2.0 auth, PG17 `FORCE RLS`, `OWASP ASI01`–`ASI10` controls, `<60s` secret purge, WORM audit chain, and deployment topology |
-| **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)** | Authoritative `v1.1.0` `L1`–`L12` verification scorecard with Wilson CIs, empirical Metal GPU M7 metrics, 10-dimension baseline comparison, and environment disclosures |
+| **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)** | Authoritative `v1.1.1` `L1`–`L12` verification scorecard with Wilson CIs, empirical Metal GPU M7 metrics, 10-dimension baseline comparison, and environment disclosures |
 | **[`docs/ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md)** | Deep dive into internal pipeline stages, AST closure, contextual document indexing, and SSE streaming |
 | **[`docs/CUSTOM_DOMAINS_AND_TRAINING.md`](docs/CUSTOM_DOMAINS_AND_TRAINING.md)** | Authoring declarative `domains/<id>/{domain,specialization,glossary}.yaml` packs, distillation, and `rsLoRA` training |
 | **[`docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md`](docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md)** | Implementing custom `LanguagePlugin`, `DomainPlugin`, and `SourceConnectorPlugin` extensions |
