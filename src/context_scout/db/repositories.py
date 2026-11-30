@@ -56,6 +56,9 @@ from context_scout.db.repos.types_and_helpers import (
     _trigram_similarity as _trigram_similarity,
 )
 from context_scout.db.repos.types_and_helpers import (
+    deterministic_doc_chunk_uuid as deterministic_doc_chunk_uuid,
+)
+from context_scout.db.repos.types_and_helpers import (
     normalize_purge_selectors as normalize_purge_selectors,
 )
 from context_scout.db.schema import (

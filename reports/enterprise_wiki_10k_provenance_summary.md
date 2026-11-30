@@ -4,7 +4,7 @@ Every document section and Markdown/HTML table in Suite 3.1 was harvested from r
 
 - **Total Indexed Confluence Pages Constructed**: `10000`
 - **Unique Real Source Files Used**: `463`
-- **Real Documentation Sections Harvested**: `67270`
+- **Real Documentation Sections Harvested**: `66952`
 - **Real Markdown & HTML Tables Harvested**: `76`
 - **Deterministic Corpus Manifest SHA-256**: `cbf278aad71b2c8b85fb42849e9e8e6ea31347844f6299672c67ba536095e53e`
 

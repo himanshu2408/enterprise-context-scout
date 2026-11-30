@@ -281,7 +281,9 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
             if doc_chunks is not None
             else (
                 doc_records_multi
-                or fed_bound_repo.list_visible_doc_chunks(active_principal, research_domain)
+                or fed_bound_repo.search_visible_doc_chunks(
+                    active_principal, research_domain, user_prompt, limit=20
+                )
             )
         )
         active_chunks = filter_doc_chunks_by_source(raw_active_chunks, source_filter)
@@ -667,8 +669,12 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
             list(active_chunks)
             if isinstance(active_chunks, list)
             else (
-                doc_bound_repo.list_visible_doc_chunks(active_principal, research_domain)
-                + doc_bound_repo.list_visible_doc_chunks(active_principal, code_domain)
+                doc_bound_repo.search_visible_doc_chunks(
+                    active_principal, research_domain, user_prompt, limit=20
+                )
+                + doc_bound_repo.search_visible_doc_chunks(
+                    active_principal, code_domain, user_prompt, limit=20
+                )
             )
         )
         conflicts = _detect_pack_conflicts(

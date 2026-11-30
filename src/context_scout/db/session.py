@@ -98,6 +98,8 @@ class RLSConnectionManager:
         lock_timeout_ms: int | None = None,
         idle_tx_timeout_ms: int | None = None,
         connect_timeout_s: int | None = None,
+        hnsw_ef_search: int = 80,
+        hnsw_max_scan_tuples: int = 40_000,
     ) -> None:
         self._app_db_url = app_db_url
         self._use_pool = use_pool
@@ -105,6 +107,8 @@ class RLSConnectionManager:
         self._min_size = max(1, min_size)
         self._connect_timeout_s = _resolve_connect_timeout_s(connect_timeout_s)
         self._pool_timeout_s = _resolve_pool_timeout_s(self._connect_timeout_s)
+        self._hnsw_ef_search = max(10, hnsw_ef_search)
+        self._hnsw_max_scan_tuples = max(1000, hnsw_max_scan_tuples)
         if pool_role == PoolRole.INGESTION:
             self._max_size = max_size if max_size is not None else 8
             self._statement_timeout_ms = (
@@ -196,6 +200,11 @@ class RLSConnectionManager:
         )
         if enable_hnsw_iterative_scan:
             conn.execute("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
+            conn.execute(
+                "SELECT set_config('hnsw.ef_search', %s, true), "
+                "set_config('hnsw.max_scan_tuples', %s, true)",
+                (str(self._hnsw_ef_search), str(self._hnsw_max_scan_tuples)),
+            )
 
     @contextmanager
     def scoped_transaction(

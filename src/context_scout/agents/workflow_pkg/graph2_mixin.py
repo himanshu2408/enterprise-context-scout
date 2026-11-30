@@ -223,7 +223,9 @@ class Graph2Mixin:
         principal: PrincipalContext = run_ctx["principal"]
         domain_id: str = run_ctx["domain_id"]
         run_ctx["g2_jira_issues"] = bound_repo.list_visible_jira_issues(principal, domain_id)
-        repo_docs = doc_bound_repo.list_visible_doc_chunks(principal, domain_id)
+        repo_docs = doc_bound_repo.search_visible_doc_chunks(
+            principal, domain_id, str(run_ctx.get("effective_query") or ""), limit=30
+        )
         filtered_docs = run_ctx.get("filtered_doc_chunks")
         if isinstance(filtered_docs, list):
             seen_ids = {str(c.chunk_id) for c in filtered_docs}

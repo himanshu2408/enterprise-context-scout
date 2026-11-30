@@ -1,15 +1,15 @@
 {
   "suite": "Suite 3.1: 10,000-Page Enterprise Wiki Scale & Lifecycle Qualification",
-  "generated_at_utc": "2026-11-19T22:40:11.589867+00:00",
-  "head_commit": "d07b073",
+  "generated_at_utc": "2026-11-30T19:14:08.832339+00:00",
+  "head_commit": "ae23c196",
   "baseline_commit": "5d85e3e",
   "embedding_model": "google/embeddinggemma-2",
-  "embedding_elapsed_seconds": 108.1,
+  "embedding_elapsed_seconds": 108.17,
   "provenance": {
     "total_pages_constructed": 10000,
     "unique_source_files_used": 463,
     "total_real_tables_harvested": 76,
-    "total_real_sections_harvested": 67270,
+    "total_real_sections_harvested": 66952,
     "collections_breakdown": {
       "data/unseen_repos_v2": 10073
     },
@@ -155,8 +155,8 @@
     {
       "checkpoint_pages": 1000,
       "total_queries": 71,
-      "latency_p50_ms": 128.61,
-      "latency_p95_ms": 168.63,
+      "latency_p50_ms": 91.49,
+      "latency_p95_ms": 126.61,
       "noise_rejection_clean": 12,
       "noise_rejection_total": 12,
       "noise_rejection_ci95": [
@@ -200,8 +200,8 @@
     {
       "checkpoint_pages": 5000,
       "total_queries": 71,
-      "latency_p50_ms": 301.06,
-      "latency_p95_ms": 453.72,
+      "latency_p50_ms": 250.29,
+      "latency_p95_ms": 380.06,
       "noise_rejection_clean": 12,
       "noise_rejection_total": 12,
       "noise_rejection_ci95": [
@@ -245,8 +245,8 @@
     {
       "checkpoint_pages": 10000,
       "total_queries": 71,
-      "latency_p50_ms": 541.16,
-      "latency_p95_ms": 764.14,
+      "latency_p50_ms": 445.96,
+      "latency_p95_ms": 645.89,
       "noise_rejection_clean": 12,
       "noise_rejection_total": 12,
       "noise_rejection_ci95": [
@@ -296,8 +296,8 @@
     "checkpoints": [
       {
         "checkpoint_pages": 1000,
-        "latency_p50_ms": 46.5,
-        "latency_p95_ms": 49.59,
+        "latency_p50_ms": 54.45,
+        "latency_p95_ms": 59.34,
         "noise_rejection_clean": 1,
         "noise_rejection_total": 12,
         "conflict_disambig_passed": 0,
@@ -307,9 +307,9 @@
       },
       {
         "checkpoint_pages": 5000,
-        "latency_p50_ms": 176.53,
-        "latency_p95_ms": 189.41,
-        "noise_rejection_clean": 1,
+        "latency_p50_ms": 200.2,
+        "latency_p95_ms": 214.2,
+        "noise_rejection_clean": 0,
         "noise_rejection_total": 12,
         "conflict_disambig_passed": 0,
         "conflict_disambig_total": 10,
@@ -318,8 +318,8 @@
       },
       {
         "checkpoint_pages": 10000,
-        "latency_p50_ms": 315.96,
-        "latency_p95_ms": 342.28,
+        "latency_p50_ms": 360.11,
+        "latency_p95_ms": 386.9,
         "noise_rejection_clean": 0,
         "noise_rejection_total": 12,
         "conflict_disambig_passed": 0,

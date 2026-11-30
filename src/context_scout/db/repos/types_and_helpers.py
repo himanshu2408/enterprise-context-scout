@@ -506,6 +506,34 @@ def _compute_calibrated_relevance(
     return calibrated, round(lexical_coverage, 4), False
 
 
+def deterministic_doc_chunk_uuid(
+    tenant_id: UUID,
+    domain_id: str,
+    doc_id: str,
+    chunk_ordinal: int,
+) -> UUID:
+    """Returns deterministic UUIDv5 for idempotent natural-key DocChunk upserts."""
+    from uuid import NAMESPACE_DNS, uuid5
+
+    return uuid5(NAMESPACE_DNS, f"{tenant_id}:{domain_id}:{doc_id}:{chunk_ordinal}")
+
+
+def _format_doc_chunk_vectors(vec: Sequence[float]) -> tuple[str | None, str]:
+    """Validates non-zero norm and returns (vector_768_or_none, halfvec_literal).
+
+    Never fabricates truncated, folded, or tiled 768-d projections for non-768d models.
+    """
+    checked = validate_non_zero_embedding(vec)
+    halfvec_literal = "[" + ",".join(f"{v:.6f}" for v in checked) + "]"
+    if len(checked) == 768:
+        if all(abs(v) < 5e-7 for v in checked):
+            normed768 = normalize_embedding(checked, target_dim=768, supports_matryoshka=True)
+            lit = "[" + ",".join(f"{v:.6f}" for v in normed768) + "]"
+            return lit, lit
+        return halfvec_literal, halfvec_literal
+    return None, halfvec_literal
+
+
 def _format_db_vector_and_halfvec(vec: Sequence[float]) -> tuple[str, str]:
     """Validates non-zero norm at DB boundary and returns (vector_768_literal, halfvec_literal)."""
     checked = validate_non_zero_embedding(vec)

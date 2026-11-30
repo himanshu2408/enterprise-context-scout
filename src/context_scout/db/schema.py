@@ -276,6 +276,8 @@ class ASTSymbolRecord:
     bare_name: str | None = None
     tenant_id: UUID = DEFAULT_TENANT_ID
     embedding_space_id: str = "embeddinggemma-2-768"
+    chunk_ordinal: int = 0
+    is_low_signal: bool = False
 
 
 @dataclass(frozen=True)
@@ -314,6 +316,8 @@ class DocChunkRecord:
     stale_reason: str | None = None
     tenant_id: UUID = DEFAULT_TENANT_ID
     embedding_space_id: str = "embeddinggemma-2-768"
+    chunk_ordinal: int = 0
+    is_low_signal: bool = False
 
 
 @dataclass(frozen=True)

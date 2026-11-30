@@ -92,7 +92,7 @@ class DocBriefSynthesizerMixin:
         chunks: list[DocChunkRecord],
         max_total_chars: int = 28_000,
         max_chunk_chars: int = 3_600,
-        max_chunks: int = 8,
+        max_chunks: int = 15,
         max_per_doc: int = 3,
         *,
         nonce: str | None = None,
@@ -464,11 +464,11 @@ class DocBriefSynthesizerMixin:
             .lower()
             not in {"exclude", "demote"}
         ]
-        self._last_chunks_fed = min(8, len(fresh_chunks))
+        self._last_chunks_fed = min(15, len(fresh_chunks))
         chunks_by_id = {str(c.chunk_id): c for c in fresh_chunks}
         verified_citations = self._extract_verified_doc_citations(
             fresh_chunks,
-            max_citations=max(8, len(plan.facets) * 2),
+            max_citations=max(12, len(plan.facets) * 2),
             diversify_docs=True,
             all_chunks=fresh_chunks,
         )

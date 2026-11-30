@@ -521,6 +521,11 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
             self.insert_doc_chunk(principal, record)
         return len(records)
 
+    def upsert_doc_chunks_copy_batch(
+        self, principal: PrincipalContext, records: list[DocChunkRecord]
+    ) -> int:
+        return self.insert_doc_chunks_batch(principal, records)
+
     def list_visible_doc_chunks(
         self,
         principal: PrincipalContext,

@@ -338,7 +338,11 @@ class Graph1RetrievalMixin:
         if (
             not has_visible_docs
             and research_domain_id != domain_id
-            and doc_bound_repo.list_visible_doc_chunks(principal, research_domain_id)
+            and (
+                doc_bound_repo.has_visible_doc_chunks(principal, research_domain_id)
+                if hasattr(doc_bound_repo, "has_visible_doc_chunks")
+                else bool(doc_bound_repo.list_visible_doc_chunks(principal, research_domain_id))
+            )
         ):
             has_visible_docs = True
         intent_decision = QueryIntentClassifier.classify(
@@ -793,8 +797,8 @@ class Graph1RetrievalMixin:
 
         conflict_doc_chunks: list[DocChunkRecord] = list(reranked_s1_docs)
         if not conflict_doc_chunks and (auto_research_route or used_research_domain):
-            conflict_doc_chunks = doc_bound_repo.list_visible_doc_chunks(
-                principal, research_domain_id
+            conflict_doc_chunks = doc_bound_repo.search_visible_doc_chunks(
+                principal, research_domain_id, effective_query, limit=20
             )
         conflicts = _detect_pack_conflicts(hydrated_slices, conflict_doc_chunks)
 

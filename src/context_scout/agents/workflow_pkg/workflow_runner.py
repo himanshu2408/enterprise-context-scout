@@ -809,7 +809,15 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             else:
                 s1_raw_chunks = []
         else:
-            s1_raw_chunks = doc_bound_repo.list_visible_doc_chunks(principal, domain_id)
+            if retrieval_query.strip():
+                s1_raw_chunks, _ = doc_bound_repo.search_visible_doc_chunks_calibrated(
+                    principal=principal,
+                    domain_id=domain_id,
+                    query_text=retrieval_query,
+                    limit=12,
+                )
+            else:
+                s1_raw_chunks = []
             stale_excluded_s1 = sum(1 for c in s1_raw_chunks if bool(getattr(c, "is_stale", False)))
             visible_chunks_s1 = len(s1_raw_chunks) - stale_excluded_s1
         s1_ms = max(1, int((time.perf_counter() - s1_t0) * 1000))

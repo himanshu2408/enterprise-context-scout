@@ -184,7 +184,9 @@ def create_doc_corpus_mcp_server(
             if target_chunk is None:
                 visible_chunks = [
                     c
-                    for c in bound_repo.list_visible_doc_chunks(principal, domain_id)
+                    for c in bound_repo.search_visible_doc_chunks(
+                        principal, domain_id, chunk_id, limit=20
+                    )
                     if not getattr(c, "is_stale", False)
                 ]
                 target_chunk = next(
@@ -256,7 +258,9 @@ def create_doc_corpus_mcp_server(
 
             visible_chunks = [
                 c
-                for c in bound_repo.list_visible_doc_chunks(principal, domain_id)
+                for c in bound_repo.search_visible_doc_chunks(
+                    principal, domain_id, doc_id, limit=30
+                )
                 if not getattr(c, "is_stale", False)
             ]
             matching = [

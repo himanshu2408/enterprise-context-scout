@@ -674,11 +674,20 @@ class PostgresScoutGraphAdapter:
         ]
         with scoped_db_session(self.connection_manager, principal) as conn:
             if not words:
-                return self.list_visible_doc_chunks(
-                    principal=principal,
-                    domain_id=domain_id,
-                    market_scope=market_scope,
-                )
+                rows = conn.execute(
+                    """
+                    SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
+                           market_scope, published_date, authority_weight,
+                           section_heading, contextual_header, verbatim_content,
+                           metadata_json, allowed_scopes
+                    FROM doc_chunks
+                    WHERE domain_id = %s AND is_stale = FALSE
+                    ORDER BY authority_weight DESC, doc_id ASC, chunk_id ASC
+                    LIMIT %s;
+                    """,
+                    (domain_id, limit),
+                ).fetchall()
+                return [self._row_to_doc_chunk(r) for r in rows]
 
             score_parts: list[str] = []
             where_parts: list[str] = []
@@ -745,39 +754,7 @@ class PostgresScoutGraphAdapter:
                 limit,
             ]
             rows = conn.execute(fts_sql, tuple(fts_params)).fetchall()
-            if rows:
-                return [self._row_to_doc_chunk(r) for r in rows]
-
-            where_expr = " OR ".join(where_parts)
-
-            sql = f"""
-                SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
-                       market_scope, published_date, authority_weight,
-                       section_heading, contextual_header, verbatim_content,
-                       metadata_json, allowed_scopes
-                FROM doc_chunks
-                WHERE domain_id = %s
-                  AND is_stale = FALSE
-                  AND ({where_expr})
-                ORDER BY ({score_expr}) DESC, authority_weight DESC, doc_id ASC, chunk_id ASC
-                LIMIT %s;
-            """
-            full_params: list[object] = [
-                domain_id,
-                *where_params,
-                *score_params,
-                *market_bonus_params,
-                limit,
-            ]
-            rows = conn.execute(sql, tuple(full_params)).fetchall()
-            if rows:
-                return [self._row_to_doc_chunk(r) for r in rows]
-
-            return self.list_visible_doc_chunks(
-                principal=principal,
-                domain_id=domain_id,
-                market_scope=market_scope,
-            )
+            return [self._row_to_doc_chunk(r) for r in rows]
 
     def get_doc_chunks_by_ids(
         self,

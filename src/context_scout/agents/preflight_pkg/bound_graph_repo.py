@@ -361,7 +361,11 @@ class BoundGraphRepository(BoundGraphPgMixin):
         principal: PrincipalContext,
         domain_id: str,
         chunk_ids: list[str],
+        *,
+        include_stale: bool = False,
     ) -> list[DocChunkRecord]:
+        if not chunk_ids:
+            return []
         if hasattr(self._repo, "get_doc_chunks_by_ids"):
             try:
                 result = self._repo.get_doc_chunks_by_ids(
@@ -373,21 +377,22 @@ class BoundGraphRepository(BoundGraphPgMixin):
                     return result
             except Exception as e:
                 logger.debug("get_doc_chunks_by_ids fallback: %s", e)
-        if self._use_pg17() and chunk_ids:
+        if self._use_pg17():
             parsed_uuids: list[UUID] = []
             for cid in chunk_ids:
                 try:
                     parsed_uuids.append(UUID(str(cid)))
                 except ValueError:
                     continue
-            if parsed_uuids:
-                return self._query_pg_doc_chunks(
-                    principal=principal,
-                    domain_id=domain_id,
-                    include_stale=False,
-                    chunk_ids=parsed_uuids,
-                )
-        visible = self.list_visible_doc_chunks(principal, domain_id)
+            if not parsed_uuids:
+                return []
+            return self._query_pg_doc_chunks(
+                principal=principal,
+                domain_id=domain_id,
+                include_stale=include_stale,
+                chunk_ids=parsed_uuids,
+            )
+        visible = self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale)
         wanted = set(chunk_ids)
         return [c for c in visible if str(c.chunk_id) in wanted]
 
