@@ -165,6 +165,7 @@ def test_m1_squawk_zero_violations_and_idempotent_upgrade() -> None:
         "0025_m8_leakproof_fts_vec_swap",
         "0026_m8_doc_chunks_conc_idx",
         "0027_m8_validate_vec_chk",
+        "0028_m8_leakproof_title_fts",
     ]
 
     scan_dirs = (

@@ -493,17 +493,39 @@ class LocalSemanticEmbedder:
             try:
                 raw_embeddings = model.encode(encode_inputs, **kwargs)
             except Exception as err:
-                logger.warning(
-                    "Encode on device '%s' failed (%s); retrying batch on CPU",
-                    self.device,
-                    err,
-                )
+                last_err: Exception = err
+                retry_succeeded = False
                 if self.device == "mps" and torch.backends.mps.is_available():
                     torch.mps.empty_cache()
-                cpu_kwargs = dict(kwargs)
-                cpu_kwargs["device"] = "cpu"
-                cpu_kwargs["batch_size"] = min(batch_size, 8)
-                raw_embeddings = model.encode(encode_inputs, **cpu_kwargs)
+                    smaller_bs = max(1, min(batch_size // 4, 8))
+                    if smaller_bs < batch_size:
+                        retry_kwargs = dict(kwargs)
+                        retry_kwargs["batch_size"] = smaller_bs
+                        try:
+                            raw_embeddings = model.encode(encode_inputs, **retry_kwargs)
+                        except Exception as retry_err:
+                            last_err = retry_err
+                        else:
+                            retry_succeeded = True
+                if not retry_succeeded:
+                    logger.warning(
+                        "Encode on device '%s' failed (%s); retrying single batch on CPU float32",
+                        self.device,
+                        last_err,
+                    )
+                    orig_device = self.device
+                    try:
+                        if orig_device in ("mps", "cuda") and hasattr(model, "to"):
+                            model.to("cpu", dtype=torch.float32)
+                        cpu_kwargs = dict(kwargs)
+                        cpu_kwargs["device"] = "cpu"
+                        cpu_kwargs["batch_size"] = min(batch_size, 8)
+                        raw_embeddings = model.encode(encode_inputs, **cpu_kwargs)
+                    finally:
+                        if orig_device in ("mps", "cuda") and hasattr(model, "to"):
+                            model.to(orig_device, dtype=torch.bfloat16)
+                        if orig_device == "mps" and torch.backends.mps.is_available():
+                            torch.mps.empty_cache()
 
         with _TEXT_VECTOR_CACHE_LOCK:
             for m_idx, raw_vec in zip(missing_indices, raw_embeddings, strict=True):

@@ -195,3 +195,59 @@ def test_teacher_distiller_fails_closed_on_missing_ceiling_and_offline_template(
 
     with pytest.raises(ValueError):
         distiller.resolve_ceiling_principal("nonexistent_domain")
+
+
+def test_ecs_240_mps_oom_retries_smaller_mps_batch_and_restores_model_device() -> None:
+    """ECS-240: Transient MPS OOM retries smaller MPS batch and restores MPS device after CPU."""
+    from typing import Any, cast
+
+    import torch
+
+    from context_scout.retrieval.embedder import LocalSemanticEmbedder
+
+    class _FakeModel:
+        def __init__(self, fail_small_mps: bool) -> None:
+            self.prompts: dict[str, str] = {}
+            self.fail_small_mps = fail_small_mps
+            self.to_calls: list[tuple[str, Any]] = []
+            self.encode_calls: list[dict[str, Any]] = []
+
+        def to(self, device: str, dtype: Any = None) -> _FakeModel:
+            self.to_calls.append((device, dtype))
+            return self
+
+        def encode(self, inputs: list[str], **kwargs: Any) -> list[list[float]]:
+            self.encode_calls.append(dict(kwargs))
+            if "device" not in kwargs:
+                if kwargs.get("batch_size", 32) >= 32:
+                    raise RuntimeError("MPS backend out of memory")
+                if self.fail_small_mps:
+                    raise RuntimeError("MPS retry still OOM")
+            return [[0.1] * 768 for _ in inputs]
+
+    # Case 1: smaller MPS retry succeeds without touching CPU.
+    emb1 = LocalSemanticEmbedder(model_id="google/embeddinggemma-2", device="mps")
+    m1 = _FakeModel(fail_small_mps=False)
+    emb1._model = cast(Any, m1)
+    with (
+        patch("torch.backends.mps.is_available", return_value=True),
+        patch("torch.mps.empty_cache"),
+    ):
+        out1 = emb1.embed_batch(["hello world"], batch_size=32)
+    assert len(out1) == 1
+    assert all("device" not in c for c in m1.encode_calls)
+    assert any(c.get("batch_size") == 8 for c in m1.encode_calls)
+
+    # Case 2: CPU fallback restores model back to ("mps", bfloat16) in finally.
+    emb2 = LocalSemanticEmbedder(model_id="google/embeddinggemma-2", device="mps")
+    m2 = _FakeModel(fail_small_mps=True)
+    emb2._model = cast(Any, m2)
+    with (
+        patch("torch.backends.mps.is_available", return_value=True),
+        patch("torch.mps.empty_cache"),
+    ):
+        out2 = emb2.embed_batch(["hello world 2"], batch_size=32)
+    assert len(out2) == 1
+    assert ("cpu", torch.float32) in m2.to_calls
+    assert m2.to_calls[-1] == ("mps", torch.bfloat16)
+    assert emb2.device == "mps"

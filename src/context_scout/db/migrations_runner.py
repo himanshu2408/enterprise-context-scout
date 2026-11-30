@@ -133,6 +133,8 @@ def _reconcile_m1_halfvec_spaces(admin_db_url: str) -> None:
     with psycopg.connect(admin_db_url, connect_timeout=10) as conn:
         conn.execute("ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) LEAKPROOF;")
         conn.execute("ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) LEAKPROOF;")
+        conn.execute("ALTER FUNCTION pg_catalog.to_tsvector(regconfig, text) LEAKPROOF;")
+        conn.execute("ALTER FUNCTION pg_catalog.textcat(text, text) LEAKPROOF;")
         conn.execute(
             """
             CREATE OR REPLACE FUNCTION sync_default_embedding_halfvec() RETURNS trigger AS $$

@@ -9,7 +9,7 @@ services:
     image: pgvector/pgvector:pg17
     container_name: context-scout-pg17
     restart: unless-stopped
-    shm_size: "8gb"
+    shm_size: "2gb"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_local_admin_pw}
@@ -19,6 +19,7 @@ services:
     volumes:
       - ./.postgres_data:/var/lib/postgresql/data
       - ./sql/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+      - ./sql/002_production_enterprise_schema.sql:/docker-entrypoint-initdb.d/002_production_enterprise_schema.sql:ro
     command:
       - "postgres"
       - "-c"
@@ -36,7 +37,7 @@ services:
     profiles: ["bench"]
     container_name: context-scout-pg17-bench
     restart: unless-stopped
-    shm_size: "8gb"
+    shm_size: "6gb"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_local_admin_pw}
@@ -46,6 +47,7 @@ services:
     volumes:
       - scout_bench_pgdata:/var/lib/postgresql/data
       - ./sql/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+      - ./sql/002_production_enterprise_schema.sql:/docker-entrypoint-initdb.d/002_production_enterprise_schema.sql:ro
     command:
       - "postgres"
       - "-c"
@@ -53,9 +55,13 @@ services:
       - "-c"
       - "work_mem=64MB"
       - "-c"
-      - "maintenance_work_mem=2GB"
+      - "maintenance_work_mem=3GB"
       - "-c"
       - "max_parallel_maintenance_workers=4"
+      - "-c"
+      - "max_wal_size=8GB"
+      - "-c"
+      - "checkpoint_timeout=30min"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_BENCH_DB:-context_scout_bench}"]
       interval: 3s

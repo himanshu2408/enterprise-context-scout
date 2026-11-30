@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Sequence
 from datetime import date
+from itertools import combinations
 from uuid import UUID
 
 from psycopg import Connection
@@ -411,6 +412,34 @@ class _PgDocChunksSearchMixin:
         non_market_or = " OR ".join(non_market_tokens) if non_market_tokens else or_query
         market_only_query = bool(inferred_markets and not non_market_tokens)
 
+        unique_tokens = list(dict.fromkeys(content_tokens))
+        spec_tokens = sorted(
+            unique_tokens,
+            key=lambda t: (any(c.isdigit() for c in t), len(t)),
+            reverse=True,
+        )
+        fts_tier1_q = (
+            or_query
+            if is_disjunctive_query
+            else (" ".join(spec_tokens[:5]) if spec_tokens else and_query)
+        )
+        if is_disjunctive_query:
+            fts_tier2_q = or_query
+        elif len(spec_tokens) >= 3:
+            fts_tier2_q = " OR ".join(" ".join(c) for c in combinations(spec_tokens[:5], 3))
+        elif len(spec_tokens) == 2:
+            fts_tier2_q = f"{spec_tokens[0]} {spec_tokens[1]}"
+        else:
+            fts_tier2_q = fts_tier1_q
+
+        nm_unique = list(dict.fromkeys(non_market_tokens)) or unique_tokens
+        nm_spec = sorted(
+            nm_unique,
+            key=lambda t: (any(c.isdigit() for c in t), len(t)),
+            reverse=True,
+        )
+        title_tier1_q = " ".join(nm_spec[:4]) if nm_spec else non_market_or
+
         title_vec_expr = (
             "to_tsvector('english', "
             "COALESCE(doc_title, '') || ' ' || COALESCE(section_heading, ''))"
@@ -418,46 +447,48 @@ class _PgDocChunksSearchMixin:
         fts_market_clause = (
             """
                           OR (
-                              sh.markets <> '{}'::text[]
-                              AND market_scope::text = ANY(sh.markets)
+                              %s <> '{}'::text[]
+                              AND market_scope::text = ANY(%s)
                           )
             """
             if market_only_query
             else ""
         )
+        market_clause_params: tuple[object, ...] = (
+            (inferred_markets, inferred_markets) if market_only_query else ()
+        )
         query = f"""
             WITH scope_hint AS (
                 SELECT %s::text[] AS markets, %s::text AS aliases, %s::text AS nm_or
             ),
-            fts_ranked AS (
-                SELECT chunk_id,
-                       fts_score,
-                       ROW_NUMBER() OVER (
-                           ORDER BY fts_score DESC, chunk_id
-                       ) AS fts_rank
-                FROM (
-                    SELECT chunk_id,
-                           (
-                               ts_rank_cd(fts_doc, plainto_tsquery('english', %s)) * 3.0
-                               + ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
-                               + ts_rank_cd(
-                                   setweight({title_vec_expr}, 'A'),
-                                   websearch_to_tsquery('english', sh.nm_or)
-                               ) * 2.5
-                               + CASE
-                                   WHEN sh.markets <> '{{}}'::text[]
-                                        AND market_scope::text = ANY(sh.markets)
-                                        AND {title_vec_expr}
-                                            @@ websearch_to_tsquery('english', sh.nm_or)
-                                   THEN 0.50
-                                   WHEN sh.markets <> '{{}}'::text[]
-                                        AND market_scope::text = ANY(sh.markets)
-                                   THEN 0.25
-                                   ELSE 0.0
-                                 END
-                           ) * authority_weight AS fts_score
+            fts_pool AS (
+                (
+                    SELECT chunk_id
                     FROM doc_chunks
-                    CROSS JOIN scope_hint sh
+                    WHERE domain_id = %s
+                      AND (%s::text IS NULL OR market_scope = %s)
+                      AND authority_weight > 0.0
+                      AND (%s OR NOT is_stale)
+                      AND NOT is_low_signal
+                      AND fts_doc @@ websearch_to_tsquery('english', %s)
+                    LIMIT 250
+                )
+                UNION
+                (
+                    SELECT chunk_id
+                    FROM doc_chunks
+                    WHERE domain_id = %s
+                      AND (%s::text IS NULL OR market_scope = %s)
+                      AND authority_weight > 0.0
+                      AND (%s OR NOT is_stale)
+                      AND NOT is_low_signal
+                      AND fts_doc @@ websearch_to_tsquery('english', %s)
+                    LIMIT 250
+                )
+                UNION
+                (
+                    SELECT chunk_id
+                    FROM doc_chunks
                     WHERE domain_id = %s
                       AND (%s::text IS NULL OR market_scope = %s)
                       AND authority_weight > 0.0
@@ -467,7 +498,51 @@ class _PgDocChunksSearchMixin:
                           fts_doc @@ websearch_to_tsquery('english', %s)
                           {fts_market_clause}
                       )
-                    ORDER BY fts_score DESC, chunk_id
+                    LIMIT 150
+                )
+            ),
+            fts_ranked AS (
+                SELECT chunk_id,
+                       fts_score,
+                       ROW_NUMBER() OVER (
+                           ORDER BY fts_score DESC, chunk_id
+                       ) AS fts_rank
+                FROM (
+                    SELECT d.chunk_id,
+                           (
+                               ts_rank_cd(d.fts_doc, plainto_tsquery('english', %s)) * 3.0
+                               + ts_rank_cd(d.fts_doc, websearch_to_tsquery('english', %s))
+                               + ts_rank_cd(
+                                   setweight(
+                                       to_tsvector(
+                                           'english',
+                                           COALESCE(d.doc_title, '') || ' ' ||
+                                           COALESCE(d.section_heading, '')
+                                       ),
+                                       'A'
+                                   ),
+                                   websearch_to_tsquery('english', sh.nm_or)
+                               ) * 2.5
+                               + CASE
+                                   WHEN sh.markets <> '{{}}'::text[]
+                                        AND d.market_scope::text = ANY(sh.markets)
+                                        AND to_tsvector(
+                                            'english',
+                                            COALESCE(d.doc_title, '') || ' ' ||
+                                            COALESCE(d.section_heading, '')
+                                        ) @@ websearch_to_tsquery('english', sh.nm_or)
+                                   THEN 0.50
+                                   WHEN sh.markets <> '{{}}'::text[]
+                                        AND d.market_scope::text = ANY(sh.markets)
+                                   THEN 0.25
+                                   ELSE 0.0
+                                 END
+                           ) * d.authority_weight AS fts_score
+                    FROM fts_pool fp
+                    JOIN doc_chunks d ON d.chunk_id = fp.chunk_id
+                    CROSS JOIN scope_hint sh
+                    WHERE d.domain_id = %s
+                    ORDER BY fts_score DESC, d.chunk_id
                     LIMIT %s
                 ) fts_sub
             ),
@@ -490,6 +565,31 @@ class _PgDocChunksSearchMixin:
                     LIMIT %s
                 ) vec_sub
             ),
+            title_pool AS (
+                (
+                    SELECT chunk_id
+                    FROM doc_chunks
+                    WHERE domain_id = %s
+                      AND (%s::text IS NULL OR market_scope = %s)
+                      AND authority_weight > 0.0
+                      AND (%s OR NOT is_stale)
+                      AND NOT is_low_signal
+                      AND {title_vec_expr} @@ websearch_to_tsquery('english', %s)
+                    LIMIT 150
+                )
+                UNION
+                (
+                    SELECT chunk_id
+                    FROM doc_chunks
+                    WHERE domain_id = %s
+                      AND (%s::text IS NULL OR market_scope = %s)
+                      AND authority_weight > 0.0
+                      AND (%s OR NOT is_stale)
+                      AND NOT is_low_signal
+                      AND {title_vec_expr} @@ websearch_to_tsquery('english', %s)
+                    LIMIT 150
+                )
+            ),
             title_ranked AS (
                 SELECT chunk_id,
                        title_score,
@@ -497,20 +597,20 @@ class _PgDocChunksSearchMixin:
                            ORDER BY title_score DESC, chunk_id
                        ) AS title_rank
                 FROM (
-                    SELECT chunk_id,
+                    SELECT d.chunk_id,
                            ts_rank_cd(
-                               {title_vec_expr},
+                               to_tsvector(
+                                   'english',
+                                   COALESCE(d.doc_title, '') || ' ' ||
+                                   COALESCE(d.section_heading, '')
+                               ),
                                websearch_to_tsquery('english', sh.nm_or)
-                           ) * authority_weight AS title_score
-                    FROM doc_chunks
+                           ) * d.authority_weight AS title_score
+                    FROM title_pool tp
+                    JOIN doc_chunks d ON d.chunk_id = tp.chunk_id
                     CROSS JOIN scope_hint sh
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND {title_vec_expr} @@ websearch_to_tsquery('english', sh.nm_or)
-                    ORDER BY title_score DESC, chunk_id
+                    WHERE d.domain_id = %s
+                    ORDER BY title_score DESC, d.chunk_id
                     LIMIT %s
                 ) title_sub
             ),
@@ -548,17 +648,29 @@ class _PgDocChunksSearchMixin:
               AND (%s OR NOT d.is_stale)
               AND NOT d.is_low_signal;
         """
-        params = (
+        params: tuple[object, ...] = (
             inferred_markets,
             inferred_alias_str,
             non_market_or,
+            domain_id,
+            market_str,
+            market_str,
+            include_stale,
+            fts_tier1_q,
+            domain_id,
+            market_str,
+            market_str,
+            include_stale,
+            fts_tier2_q,
+            domain_id,
+            market_str,
+            market_str,
+            include_stale,
+            or_query,
+            *market_clause_params,
             and_query,
             or_query,
             domain_id,
-            market_str,
-            market_str,
-            include_stale,
-            or_query,
             candidate_pool,
             vec_literal,
             domain_id,
@@ -571,6 +683,13 @@ class _PgDocChunksSearchMixin:
             market_str,
             market_str,
             include_stale,
+            title_tier1_q,
+            domain_id,
+            market_str,
+            market_str,
+            include_stale,
+            non_market_or,
+            domain_id,
             candidate_pool,
             penalty_rank,
             penalty_rank,

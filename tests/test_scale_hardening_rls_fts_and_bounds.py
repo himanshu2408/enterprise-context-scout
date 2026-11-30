@@ -448,6 +448,16 @@ def test_hundred_to_one_tenant_skew_hnsw_recall_and_zero_leak() -> None:
             hit_ids = {h.item_id for h in hits}
             assert hit_ids == expected_ids
             assert hit_ids.isdisjoint(big_ids)
+
+            # Multi-word natural-language query must succeed via 3-tier bounded FTS pool.
+            multi_hits = pg_repo.search_doc_chunks_hybrid_rrf(
+                conn=conn,
+                domain_id=domain_id,
+                query_text="What are the kubernetes pods configuration settings in small?",
+                query_embedding=target_vec,
+                top_k=5,
+            )
+            assert any(h.item_id in expected_ids for h in multi_hits)
     finally:
         _cleanup_tenant(settings.db_admin_url, tenant_big)
         _cleanup_tenant(settings.db_admin_url, tenant_small)

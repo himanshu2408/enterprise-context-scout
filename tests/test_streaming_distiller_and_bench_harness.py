@@ -466,6 +466,64 @@ def test_isolated_bench_harness_oracle_cache_and_layer_a_pg17(tmp_path: Path) ->
     assert baseline_after == baseline_before
 
 
+def test_hf_parquet_manifest_stratified_sampling_and_test_guard(tmp_path: Path) -> None:
+    """Parquet loader locks 30/70 split, samples stratified docs, and blocks test on subset."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from context_scout.evals.enterprise_rag_bench.hf_runner import (
+        load_and_lock_questions,
+        run_oracle_and_layer_a,
+        select_doc_ids_for_scale,
+    )
+
+    q_path = tmp_path / "questions.parquet"
+    d_path = tmp_path / "documents.parquet"
+    q_table = pa.table(
+        {
+            "question_id": [f"q_{i:03d}" for i in range(20)],
+            "question_type": ["Basic" if i % 2 == 0 else "Info Not Found" for i in range(20)],
+            "question": [f"Question {i}?" for i in range(20)],
+            "expected_doc_ids": [[f"dsid_{i:03d}"] if i % 2 == 0 else [] for i in range(20)],
+            "gold_answer": [f"Answer {i}" for i in range(20)],
+            "answer_facts": [[f"fact_{i}"] for i in range(20)],
+        }
+    )
+    pq.write_table(q_table, q_path)
+
+    d_table = pa.table(
+        {
+            "doc_id": [f"dsid_{i:03d}" for i in range(100)],
+            "source_type": ["slack" if i < 60 else "confluence" for i in range(100)],
+            "title": [f"Doc {i}" for i in range(100)],
+            "content": [f"Body {i}" for i in range(100)],
+        }
+    )
+    pq.write_table(d_table, d_path)
+
+    qs, manifest = load_and_lock_questions(q_path, tmp_path / "lock.json")
+    assert len(qs) == 20
+    assert len(manifest.dev_ids) == 6
+    assert len(manifest.test_ids) == 14
+
+    gold_ids = {did for q in qs for did in q.gold_doc_ids}
+    selected, restricted = select_doc_ids_for_scale(
+        d_path, all_gold_doc_ids=gold_ids, target_docs=50, restricted_count=5
+    )
+    assert selected is not None
+    assert len(selected) == 50
+    assert gold_ids.issubset(selected)
+    assert len(restricted) == 5 and restricted.issubset(selected)
+
+    with pytest.raises(ValueError, match="held-out 'test' split"):
+        run_oracle_and_layer_a(
+            bench_app_url="postgresql://scout_app_user:scout_app_pw@127.0.0.1:54330/context_scout_bench",
+            cache_dir=tmp_path,
+            scale="50k",
+            split="test",
+        )
+
+
 def test_core_src_and_sql_are_benchmark_blind() -> None:
     """Permanent neutrality guard: zero benchmark identifiers in core src/ or sql/."""
     forbidden = re.compile(

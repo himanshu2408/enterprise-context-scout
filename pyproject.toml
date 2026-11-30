@@ -120,6 +120,7 @@ dev = [
     "scipy>=1.14.0,<2.0.0",
     "squawk-cli>=2.0.0,<3.0.0",
     "schemathesis>=4.33.0,<5.0.0",
+    "pyarrow>=26.0.1,<27.0.0",
 ]
 
 [dependency-groups]
@@ -140,6 +141,7 @@ dev = [
     "brotli>=1.1.0,<2.0.0",
     "squawk-cli>=2.0.0,<3.0.0",
     "schemathesis>=4.33.0,<5.0.0",
+    "pyarrow>=26.0.1,<27.0.0",
 ]
 
 [tool.uv]
@@ -231,6 +233,8 @@ module = [
     "accelerate.*",
     "sentence_transformers",
     "sentence_transformers.*",
+    "pyarrow",
+    "pyarrow.*",
 ]
 ignore_missing_imports = true
 
