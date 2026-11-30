@@ -433,17 +433,8 @@ class _PgDocChunksSearchMixin:
             fts_tier2_q = fts_tier1_q
 
         nm_unique = list(dict.fromkeys(non_market_tokens)) or unique_tokens
-        nm_spec = sorted(
-            nm_unique,
-            key=lambda t: (any(c.isdigit() for c in t), len(t)),
-            reverse=True,
-        )
-        title_tier1_q = " ".join(nm_spec[:4]) if nm_spec else non_market_or
+        _ = nm_unique
 
-        title_vec_expr = (
-            "to_tsvector('english', "
-            "COALESCE(doc_title, '') || ' ' || COALESCE(section_heading, ''))"
-        )
         fts_market_clause = (
             """
                           OR (
@@ -565,30 +556,10 @@ class _PgDocChunksSearchMixin:
                     LIMIT %s
                 ) vec_sub
             ),
-            title_pool AS (
-                (
-                    SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND {title_vec_expr} @@ websearch_to_tsquery('english', %s)
-                    LIMIT 150
-                )
+            base_candidates AS (
+                SELECT chunk_id FROM fts_ranked
                 UNION
-                (
-                    SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND {title_vec_expr} @@ websearch_to_tsquery('english', %s)
-                    LIMIT 150
-                )
+                SELECT chunk_id FROM vec_ranked
             ),
             title_ranked AS (
                 SELECT chunk_id,
@@ -606,20 +577,21 @@ class _PgDocChunksSearchMixin:
                                ),
                                websearch_to_tsquery('english', sh.nm_or)
                            ) * d.authority_weight AS title_score
-                    FROM title_pool tp
-                    JOIN doc_chunks d ON d.chunk_id = tp.chunk_id
+                    FROM base_candidates bc
+                    JOIN doc_chunks d ON d.chunk_id = bc.chunk_id
                     CROSS JOIN scope_hint sh
                     WHERE d.domain_id = %s
+                      AND to_tsvector(
+                          'english',
+                          COALESCE(d.doc_title, '') || ' ' ||
+                          COALESCE(d.section_heading, '')
+                      ) @@ websearch_to_tsquery('english', sh.nm_or)
                     ORDER BY title_score DESC, d.chunk_id
                     LIMIT %s
                 ) title_sub
             ),
             candidate_ids AS (
-                SELECT chunk_id FROM fts_ranked
-                UNION
-                SELECT chunk_id FROM vec_ranked
-                UNION
-                SELECT chunk_id FROM title_ranked
+                SELECT chunk_id FROM base_candidates
             )
             SELECT d.chunk_id, d.doc_title, d.section_heading,
                    COALESCE(f.fts_rank, %s) AS fts_rank,
@@ -679,16 +651,6 @@ class _PgDocChunksSearchMixin:
             include_stale,
             vec_literal,
             candidate_pool,
-            domain_id,
-            market_str,
-            market_str,
-            include_stale,
-            title_tier1_q,
-            domain_id,
-            market_str,
-            market_str,
-            include_stale,
-            non_market_or,
             domain_id,
             candidate_pool,
             penalty_rank,

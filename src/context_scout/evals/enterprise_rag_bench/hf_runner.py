@@ -280,6 +280,7 @@ def ingest_enterprise_rag_bench(
     cache_dir: Path,
     scale: ScaleLabel,
     reset_domain: bool = False,
+    confirm_wipe_512k: bool = False,
     resume: bool = True,
     embed_batch_size: int = 32,
     copy_batch_size: int = 1000,
@@ -303,6 +304,17 @@ def ingest_enterprise_rag_bench(
         with psycopg.connect(bench_admin_url) as conn:
             conn.execute("SELECT set_config('app.tenant_id', %s, true);", (str(BENCH_TENANT_ID),))
             if scale == "512k":
+                existing_512k_docs = conn.execute(
+                    "SELECT COUNT(DISTINCT doc_id) FROM doc_chunks "
+                    "WHERE tenant_id = %s AND domain_id = 'bench_redwood_512k';",
+                    (BENCH_TENANT_ID,),
+                ).fetchone()
+                n_512k = int(existing_512k_docs[0]) if existing_512k_docs else 0
+                if n_512k >= 100_000 and not confirm_wipe_512k:
+                    raise RuntimeError(
+                        f"Refusing to wipe persisted bench_redwood_512k ({n_512k} docs)! "
+                        "Omit --reset-domain to keep/resume it, or pass --confirm-wipe-512k."
+                    )
                 conn.execute(
                     "DELETE FROM doc_chunks "
                     "WHERE tenant_id = %s AND domain_id LIKE 'bench_redwood_%%';",
@@ -461,6 +473,7 @@ def ingest_enterprise_rag_bench(
             conn.execute(
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_chunks_halfvec_768 "
                 "ON doc_chunks USING hnsw ((embedding_halfvec::halfvec(768)) halfvec_cosine_ops) "
+                "WITH (m = 24, ef_construction = 128) "
                 "WHERE (vector_dims(embedding_halfvec) = 768);"
             )
             conn.execute("ANALYZE doc_chunks;")

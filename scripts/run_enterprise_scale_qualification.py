@@ -71,6 +71,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--reset-domain", action="store_true", help="Reset target bench domain")
     parser.add_argument(
+        "--confirm-wipe-512k",
+        action="store_true",
+        help="Required alongside --reset-domain if bench_redwood_512k already has >=100k docs",
+    )
+    parser.add_argument(
         "--no-resume", action="store_true", help="Disable skipping already-ingested doc_ids"
     )
     parser.add_argument(
@@ -117,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             scale=scale,
             reset_domain=args.reset_domain,
+            confirm_wipe_512k=args.confirm_wipe_512k,
             resume=not args.no_resume,
         )
     if args.stage in {"oracle", "eval-layer-a", "run-all"}:
