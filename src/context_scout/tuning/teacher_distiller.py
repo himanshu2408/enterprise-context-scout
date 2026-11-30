@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import random
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -31,8 +31,16 @@ from context_scout.plugins.registry import PluginRegistry
 from context_scout.schemas.contracts import DEFAULT_TENANT_ID, PrincipalContext, RoleType
 from context_scout.security.pre_index_scrubber import PreIndexScrubber
 from context_scout.tuning.distiller_pkg.code_distiller import _CodeDistillerMixin
-from context_scout.tuning.distiller_pkg.doc_distiller import _DocDistillerMixin
-from context_scout.tuning.distiller_pkg.dpo_miner import DPOPairCollector, GitMRJiraDiffMiner
+from context_scout.tuning.distiller_pkg.doc_distiller import (
+    _DocDistillerMixin,
+    mutate_research_example_counterfactually,
+)
+from context_scout.tuning.distiller_pkg.dpo_miner import (
+    DPOPairCollector,
+    GitMRJiraDiffMiner,
+    IetfRfcDocument,
+    IetfRfcObsoletesMiner,
+)
 from context_scout.tuning.distiller_pkg.models_and_splits import (
     CODE_EVAL_MODULE_PREFIXES,
     DEFAULT_TEACHER_MODEL,
@@ -251,62 +259,80 @@ class TeacherDistiller(_CodeDistillerMixin, _DocDistillerMixin, _QualityAndIOMix
             rows = self.graph_adapter.list_visible_ast_edges(principal, target_domain)
         return [r for r in rows if set(r.allowed_scopes).intersection(ceiling)]
 
-    def get_all_doc_chunks(
+    def iter_doc_chunks_streaming(
         self,
         domain_id: str | None = None,
+        *,
         market_scope: Any | None = None,
         max_chunks_per_doc: int = 5,
-    ) -> list[DocChunkRecord]:
-        """Loads doc chunks strictly bounded by ``training_scope_ceiling`` via RLS."""
+        batch_size: int = 500,
+        principal: PrincipalContext | None = None,
+    ) -> Iterator[DocChunkRecord]:
+        """Keyset-streams doc chunks ordered by (doc_id, chunk_ordinal, chunk_id) under RLS."""
         target_domain = domain_id or self.research_domain_id
-        principal = self.resolve_ceiling_principal(target_domain)
-        ceiling = set(principal.allowed_scopes)
+        eff_principal = principal or self.resolve_ceiling_principal(target_domain)
+        ceiling = set(eff_principal.allowed_scopes)
         if self.in_memory_repo is not None:
-            mem_rows = self.in_memory_repo.list_visible_doc_chunks(principal, target_domain)
+            mem_rows = self.in_memory_repo.list_visible_doc_chunks(eff_principal, target_domain)
             if market_scope is not None:
                 ms_val = market_scope.value if hasattr(market_scope, "value") else str(market_scope)
                 mem_rows = [r for r in mem_rows if str(r.market_scope) == ms_val]
-            grouped: dict[str, list[DocChunkRecord]] = {}
-            for r in sorted(mem_rows, key=lambda x: (x.doc_id, str(x.chunk_id))):
+            per_doc: dict[str, int] = {}
+            for r in sorted(mem_rows, key=lambda x: (x.doc_id, x.chunk_ordinal, str(x.chunk_id))):
                 if not set(r.allowed_scopes).intersection(ceiling):
                     continue
-                bucket = grouped.setdefault(r.doc_id, [])
-                if len(bucket) < max_chunks_per_doc:
-                    bucket.append(r)
-            return [c for doc_list in grouped.values() for c in doc_list]
+                cnt = per_doc.get(r.doc_id, 0)
+                if cnt < max_chunks_per_doc:
+                    per_doc[r.doc_id] = cnt + 1
+                    yield r
+            return
 
-        with self.conn_mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as conn:
-            scope_filter = ""
-            params: list[object] = [target_domain]
-            if market_scope is not None:
-                scope_filter = "AND market_scope = %s"
-                params.append(
-                    market_scope.value if hasattr(market_scope, "value") else str(market_scope)
-                )
-            params.append(max_chunks_per_doc)
+        scope_filter = ""
+        base_params: list[object] = [target_domain]
+        if market_scope is not None:
+            scope_filter = "AND market_scope = %s"
+            base_params.append(
+                market_scope.value if hasattr(market_scope, "value") else str(market_scope)
+            )
+        safe_batch = max(1, min(5000, int(batch_size)))
+        cursor_doc_id = ""
+        cursor_ordinal = -1
+        cursor_chunk_id = UUID("00000000-0000-0000-0000-000000000000")
+        per_doc_counts: dict[str, int] = {}
 
+        while True:
             query = f"""
                 SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
                        market_scope, published_date, authority_weight,
                        section_heading, contextual_header, verbatim_content,
-                       metadata_json, allowed_scopes
-                FROM (
-                    SELECT *, row_number() OVER (PARTITION BY doc_id ORDER BY chunk_id) as rn
-                    FROM doc_chunks
-                    WHERE domain_id = %s {scope_filter}
-                ) sub
-                WHERE rn <= %s
-                ORDER BY doc_id, chunk_id;
+                       metadata_json, allowed_scopes, source_type, chunk_ordinal
+                FROM doc_chunks
+                WHERE domain_id = %s {scope_filter}
+                  AND (doc_id, chunk_ordinal, chunk_id) > (%s, %s, %s)
+                ORDER BY doc_id, chunk_ordinal, chunk_id
+                LIMIT %s;
             """
-            rows = conn.execute(query, tuple(params)).fetchall()
-            results: list[DocChunkRecord] = []
+            params = [*base_params, cursor_doc_id, cursor_ordinal, cursor_chunk_id, safe_batch]
+            with self.conn_mgr.scoped_transaction(
+                eff_principal, enable_hnsw_iterative_scan=False
+            ) as conn:
+                rows = conn.execute(query, tuple(params)).fetchall()
+            if not rows:
+                break
             for db_row in rows:
+                cursor_chunk_id = UUID(str(db_row[0]))
+                cursor_doc_id = str(db_row[2])
+                cursor_ordinal = int(str(db_row[14]))
                 scopes_raw = db_row[12]
                 scopes_list = (
                     [str(s) for s in scopes_raw] if isinstance(scopes_raw, (list, tuple)) else []
                 )
                 if not set(scopes_list).intersection(ceiling):
                     continue
+                cnt = per_doc_counts.get(cursor_doc_id, 0)
+                if cnt >= max_chunks_per_doc:
+                    continue
+                per_doc_counts[cursor_doc_id] = cnt + 1
                 raw_pub = db_row[6]
                 if isinstance(raw_pub, date):
                     pub_date: date | None = raw_pub
@@ -314,26 +340,42 @@ class TeacherDistiller(_CodeDistillerMixin, _DocDistillerMixin, _QualityAndIOMix
                     pub_date = date.fromisoformat(str(raw_pub))
                 else:
                     pub_date = None
-                results.append(
-                    DocChunkRecord(
-                        chunk_id=UUID(str(db_row[0])),
-                        domain_id=str(db_row[1]),
-                        doc_id=str(db_row[2]),
-                        doc_title=str(db_row[3]),
-                        source_uri=str(db_row[4]),
-                        market_scope=str(db_row[5]),
-                        published_date=pub_date,
-                        authority_weight=float(str(db_row[7])),
-                        section_heading=str(db_row[8]),
-                        contextual_header=str(db_row[9]),
-                        verbatim_content=str(db_row[10]),
-                        metadata_json=db_row[11] if isinstance(db_row[11], dict) else {},
-                        allowed_scopes=scopes_list,
-                        embedding=[],
-                        tenant_id=principal.tenant_id,
-                    )
+                yield DocChunkRecord(
+                    chunk_id=cursor_chunk_id,
+                    domain_id=str(db_row[1]),
+                    doc_id=cursor_doc_id,
+                    doc_title=str(db_row[3]),
+                    source_uri=str(db_row[4]),
+                    market_scope=str(db_row[5]),
+                    published_date=pub_date,
+                    authority_weight=float(str(db_row[7])),
+                    section_heading=str(db_row[8]),
+                    contextual_header=str(db_row[9]),
+                    verbatim_content=str(db_row[10]),
+                    metadata_json=db_row[11] if isinstance(db_row[11], dict) else {},
+                    allowed_scopes=scopes_list,
+                    embedding=[],
+                    tenant_id=eff_principal.tenant_id,
+                    source_type=str(db_row[13]),
+                    chunk_ordinal=cursor_ordinal,
                 )
-            return results
+            if len(rows) < safe_batch:
+                break
+
+    def get_all_doc_chunks(
+        self,
+        domain_id: str | None = None,
+        market_scope: Any | None = None,
+        max_chunks_per_doc: int = 5,
+    ) -> list[DocChunkRecord]:
+        """Loads doc chunks strictly bounded by ``training_scope_ceiling`` via RLS."""
+        return list(
+            self.iter_doc_chunks_streaming(
+                domain_id=domain_id,
+                market_scope=market_scope,
+                max_chunks_per_doc=max_chunks_per_doc,
+            )
+        )
 
     def distill_domain(
         self,
@@ -444,12 +486,15 @@ __all__ = [
     "DistillationStats",
     "DistillationV2Report",
     "GitMRJiraDiffMiner",
+    "IetfRfcDocument",
+    "IetfRfcObsoletesMiner",
     "SelfPlayTaskSpec",
     "SyntheticCanary",
     "TeacherDistiller",
     "build_general_replay_buffer",
     "generate_synthetic_canaries",
     "inject_canaries_into_train_context",
+    "mutate_research_example_counterfactually",
     "partition_dpo_by_split_ids",
     "partition_repo_time_disjoint_80_10_10",
     "repair_and_constrain_code_pointers_json",

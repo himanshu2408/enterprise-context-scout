@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from datetime import date
 from uuid import UUID
 
@@ -260,7 +261,7 @@ class _PgDocChunksSearchMixin:
                    COALESCE(embedding_halfvec::text, embedding::text) AS active_vec,
                    source_type, version_str, is_stale, stale_reason,
                    COALESCE(embedding_space_id, 'embeddinggemma-2-768') AS space_id,
-                   chunk_ordinal, is_low_signal
+                   chunk_ordinal, is_low_signal, tenant_id
             FROM doc_chunks
             WHERE domain_id = %s
         """
@@ -274,62 +275,89 @@ class _PgDocChunksSearchMixin:
         query += " ORDER BY doc_id, chunk_ordinal, chunk_id;"
 
         rows = conn.execute(query, tuple(params)).fetchall()
-        results: list[DocChunkRecord] = []
-        for r in rows:
-            raw_emb = r[13]
-            if isinstance(raw_emb, str):
-                emb_floats = [float(x.strip()) for x in raw_emb.strip("[]").split(",") if x.strip()]
-            elif hasattr(raw_emb, "tolist"):
-                emb_floats = [float(x) for x in raw_emb.tolist()]
-            elif isinstance(raw_emb, (list, tuple)):
-                emb_floats = [float(x) for x in raw_emb]
-            else:
-                emb_floats = []
+        return [self._row_to_doc_chunk_record(r) for r in rows]
 
-            meta = r[11]
-            if isinstance(meta, str):
-                meta_dict = json.loads(meta)
-            elif isinstance(meta, dict):
-                meta_dict = meta
-            else:
-                meta_dict = {}
+    def get_doc_chunks_by_ids(
+        self,
+        conn: Connection[tuple[object, ...]],
+        domain_id: str,
+        chunk_ids: Sequence[UUID],
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """Fetches specific DocChunkRecords by chunk_id under FORCE RLS."""
+        if not chunk_ids:
+            return []
+        query = """
+            SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
+                   market_scope, published_date, authority_weight,
+                   section_heading, contextual_header, verbatim_content,
+                   metadata_json, allowed_scopes,
+                   COALESCE(embedding_halfvec::text, embedding::text) AS active_vec,
+                   source_type, version_str, is_stale, stale_reason,
+                   COALESCE(embedding_space_id, 'embeddinggemma-2-768') AS space_id,
+                   chunk_ordinal, is_low_signal, tenant_id
+            FROM doc_chunks
+            WHERE domain_id = %s
+              AND chunk_id = ANY(%s::uuid[])
+        """
+        if not include_stale:
+            query += " AND NOT is_stale"
+        query += " ORDER BY doc_id, chunk_ordinal, chunk_id;"
+        rows = conn.execute(query, (domain_id, list(chunk_ids))).fetchall()
+        return [self._row_to_doc_chunk_record(r) for r in rows]
 
-            pub_date = r[6]
-            if isinstance(pub_date, str):
-                pub_date = date.fromisoformat(pub_date)
-            elif not isinstance(pub_date, date):
-                pub_date = None
+    @staticmethod
+    def _row_to_doc_chunk_record(r: tuple[object, ...]) -> DocChunkRecord:
+        raw_emb = r[13]
+        if isinstance(raw_emb, str):
+            emb_floats = [float(x.strip()) for x in raw_emb.strip("[]").split(",") if x.strip()]
+        elif hasattr(raw_emb, "tolist"):
+            emb_floats = [float(x) for x in raw_emb.tolist()]
+        elif isinstance(raw_emb, (list, tuple)):
+            emb_floats = [float(x) for x in raw_emb]
+        else:
+            emb_floats = []
 
-            raw_scopes = r[12]
-            scopes_list = (
-                [str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple)) else []
-            )
-            results.append(
-                DocChunkRecord(
-                    chunk_id=UUID(str(r[0])),
-                    domain_id=str(r[1]),
-                    doc_id=str(r[2]),
-                    doc_title=str(r[3]),
-                    source_uri=str(r[4]),
-                    market_scope=_parse_market_scope(r[5]),
-                    published_date=pub_date,
-                    authority_weight=float(str(r[7])),
-                    section_heading=str(r[8]),
-                    contextual_header=str(r[9]),
-                    verbatim_content=str(r[10]),
-                    metadata_json=meta_dict,
-                    allowed_scopes=scopes_list,
-                    embedding=emb_floats,
-                    source_type=str(r[14]) if r[14] is not None else "enterprise_doc",
-                    version_str=str(r[15]) if r[15] is not None else "1",
-                    is_stale=bool(r[16]),
-                    stale_reason=str(r[17]) if r[17] is not None else None,
-                    embedding_space_id=str(r[18]) if r[18] is not None else "embeddinggemma-2-768",
-                    chunk_ordinal=int(str(r[19] or 0)),
-                    is_low_signal=bool(r[20]),
-                )
-            )
-        return results
+        meta = r[11]
+        if isinstance(meta, str):
+            meta_dict = json.loads(meta)
+        elif isinstance(meta, dict):
+            meta_dict = meta
+        else:
+            meta_dict = {}
+
+        pub_date = r[6]
+        if isinstance(pub_date, str):
+            pub_date = date.fromisoformat(pub_date)
+        elif not isinstance(pub_date, date):
+            pub_date = None
+
+        raw_scopes = r[12]
+        scopes_list = [str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple)) else []
+        return DocChunkRecord(
+            chunk_id=UUID(str(r[0])),
+            domain_id=str(r[1]),
+            doc_id=str(r[2]),
+            doc_title=str(r[3]),
+            source_uri=str(r[4]),
+            market_scope=_parse_market_scope(r[5]),
+            published_date=pub_date,
+            authority_weight=float(str(r[7])),
+            section_heading=str(r[8]),
+            contextual_header=str(r[9]),
+            verbatim_content=str(r[10]),
+            metadata_json=meta_dict,
+            allowed_scopes=scopes_list,
+            embedding=emb_floats,
+            source_type=str(r[14]) if r[14] is not None else "enterprise_doc",
+            version_str=str(r[15]) if r[15] is not None else "1",
+            is_stale=bool(r[16]),
+            stale_reason=str(r[17]) if r[17] is not None else None,
+            embedding_space_id=str(r[18]) if r[18] is not None else "embeddinggemma-2-768",
+            chunk_ordinal=int(str(r[19] or 0)),
+            is_low_signal=bool(r[20]),
+            tenant_id=UUID(str(r[21])),
+        )
 
     def search_doc_chunks_hybrid_rrf(
         self,

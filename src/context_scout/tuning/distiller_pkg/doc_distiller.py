@@ -7,6 +7,7 @@ import logging
 import random
 import re
 import unicodedata
+from dataclasses import replace as dc_replace
 from typing import Any, Literal
 
 from pydantic import ValidationError
@@ -698,3 +699,64 @@ class _DocDistillerMixin:
             100.0 * total_bounces / max(1, len(train_examples) + len(valid_examples)),
         )
         return train_examples, valid_examples
+
+
+_PORT_RE = re.compile(r"\bport\s+(\d{3,5})\b", re.IGNORECASE)
+_VERSION_RE = re.compile(r"\bv(\d+\.\d+\.\d+)\b")
+_PCT_RE = re.compile(r"\b(\d{2}\.\d{1,2})%")
+
+
+def mutate_research_example_counterfactually(
+    chunk: DocChunkRecord,
+    brief: DomainKnowledgeBrief,
+    *,
+    seed: int = 42,
+) -> tuple[DocChunkRecord, DomainKnowledgeBrief, dict[str, str]]:
+    """Deterministically mutates structured entities in chunk & brief keeping citations exact."""
+    rng = random.Random(seed)
+    replacements: dict[str, str] = {}
+
+    for m in _PORT_RE.finditer(chunk.verbatim_content):
+        orig = m.group(1)
+        if orig not in replacements:
+            new_port = str(7000 + ((int(orig) + rng.randint(17, 499)) % 2000))
+            if new_port != orig:
+                replacements[orig] = new_port
+
+    for m in _VERSION_RE.finditer(chunk.verbatim_content):
+        orig_v = m.group(1)
+        if orig_v not in replacements:
+            parts = orig_v.split(".")
+            bumped = f"{int(parts[0]) + 1}.{int(parts[1])}.{int(parts[2]) + 2}"
+            replacements[orig_v] = bumped
+
+    for m in _PCT_RE.finditer(chunk.verbatim_content):
+        orig_pct = m.group(1)
+        if orig_pct not in replacements:
+            val = float(orig_pct)
+            alt = max(10.0, min(98.5, round(val - 1.35, 2)))
+            replacements[orig_pct] = f"{alt:.2f}"
+
+    def _apply(text: str) -> str:
+        out = text
+        for old_tok in sorted(replacements, key=len, reverse=True):
+            out = re.sub(
+                rf"(?<![A-Za-z0-9.]){re.escape(old_tok)}(?![A-Za-z0-9.])",
+                replacements[old_tok],
+                out,
+            )
+        return out
+
+    mut_chunk = dc_replace(chunk, verbatim_content=_apply(chunk.verbatim_content))
+    mut_cits = [
+        c.model_copy(update={"verbatim_quote": _apply(c.verbatim_quote)})
+        for c in brief.verified_citations
+    ]
+    mut_brief = brief.model_copy(
+        update={
+            "executive_summary": _apply(brief.executive_summary),
+            "core_findings_and_rules": [_apply(r) for r in brief.core_findings_and_rules],
+            "verified_citations": mut_cits,
+        }
+    )
+    return mut_chunk, mut_brief, replacements

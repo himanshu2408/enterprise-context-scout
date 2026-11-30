@@ -92,7 +92,7 @@ class DocBriefSynthesizerMixin:
         chunks: list[DocChunkRecord],
         max_total_chars: int = 28_000,
         max_chunk_chars: int = 3_600,
-        max_chunks: int = 15,
+        max_chunks: int = 8,
         max_per_doc: int = 3,
         *,
         nonce: str | None = None,
@@ -538,7 +538,9 @@ class DocBriefSynthesizerMixin:
                 "live_qlora_json" if uses_lora else "live_base_gemma4_json"
             )
             request_nonce = generate_untrusted_nonce()
-            chunk_lines = self._format_full_chunks_for_synthesis(fresh_chunks, nonce=request_nonce)
+            chunk_lines = self._format_full_chunks_for_synthesis(
+                fresh_chunks, max_chunks=15, nonce=request_nonce
+            )
             if not chunk_lines:
                 chunk_lines = [
                     f"Retrieved Corpus Chunk (chunk_id={c.chunk_id}):\n"

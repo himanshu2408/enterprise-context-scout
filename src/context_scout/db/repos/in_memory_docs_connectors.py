@@ -544,6 +544,26 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
             and _connector_ingest_or_scopes_intersect(d.allowed_scopes, principal.allowed_scopes)
         ]
 
+    def get_doc_chunks_by_ids(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        chunk_ids: Sequence[UUID],
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        if not chunk_ids:
+            return []
+        wanted = set(chunk_ids)
+        return [
+            d
+            for d in self._docs.values()
+            if d.chunk_id in wanted
+            and d.tenant_id == principal.tenant_id
+            and d.domain_id == domain_id
+            and (include_stale or not d.is_stale)
+            and _connector_ingest_or_scopes_intersect(d.allowed_scopes, principal.allowed_scopes)
+        ]
+
     def search_doc_chunks_hybrid_rrf(
         self,
         principal: PrincipalContext,

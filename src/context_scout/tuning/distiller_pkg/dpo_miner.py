@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -434,3 +435,68 @@ class DPOPairCollector:
             verified.append(cleaned_pair)
 
         return verified, scrubbed_total
+
+
+@dataclass(frozen=True)
+class IetfRfcDocument:
+    """Structured IETF RFC metadata for lineage-based DPO pair mining."""
+
+    rfc_number: int
+    title: str
+    published_year: int
+    obsoletes: tuple[int, ...] = ()
+    updates: tuple[int, ...] = ()
+    abstract: str = ""
+
+
+class IetfRfcObsoletesMiner:
+    """Mines DPO preference pairs strictly from RFC ``Obsoletes:`` lineage headers.
+
+    ``Updates:`` / ``Updated-By:`` headers are intentionally ignored because an updating RFC
+    often amends only a small section rather than superseding the full specification.
+    """
+
+    def __init__(self, *, scrubber: PreIndexScrubber | None = None) -> None:
+        self.scrubber = scrubber or PreIndexScrubber(use_gitleaks_cli=False)
+
+    def mine_obsoletes_pairs(
+        self,
+        rfcs: Sequence[IetfRfcDocument],
+        *,
+        domain_id: str = "enterprise_docs_scout",
+    ) -> list[dict[str, Any]]:
+        by_num = {r.rfc_number: r for r in rfcs}
+        pairs: list[dict[str, Any]] = []
+        for newer in sorted(rfcs, key=lambda r: r.rfc_number):
+            for old_num in newer.obsoletes:
+                older = by_num.get(old_num)
+                if older is None or newer.rfc_number == older.rfc_number:
+                    continue
+                prompt = (
+                    f"Which RFC specification is authoritative between RFC {older.rfc_number} "
+                    f"({older.title}) and RFC {newer.rfc_number} ({newer.title})?"
+                )
+                chosen = (
+                    f"RFC {newer.rfc_number} ({newer.title}, {newer.published_year}) is "
+                    f"authoritative because it explicitly obsoletes RFC {older.rfc_number}. "
+                    f"{newer.abstract}".strip()
+                )
+                rejected = (
+                    f"RFC {older.rfc_number} ({older.title}, {older.published_year}) is "
+                    f"current and authoritative. {older.abstract}".strip()
+                )
+                record = {
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "metadata": {
+                        "domain_id": domain_id,
+                        "dpo_source": "ietf_rfc_obsoletes",
+                        "chosen_rfc": newer.rfc_number,
+                        "rejected_rfc": older.rfc_number,
+                        "split_group_id": f"rfc:{older.rfc_number}->{newer.rfc_number}",
+                    },
+                }
+                cleaned, _ = scrub_dpo_record(record, self.scrubber)
+                pairs.append(cleaned)
+        return pairs

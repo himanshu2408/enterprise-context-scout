@@ -501,7 +501,7 @@ def _compute_calibrated_relevance(
     if lexical_coverage == 0.0 and bm25_score <= 0.0:
         calibrated = min(calibrated, cos_clamped * 0.68)
 
-    auth_factor = 0.85 + 0.15 * min(1.0, max(0.0, authority_weight))
+    auth_factor = 0.85 + 0.15 * min(2.0, max(0.0, authority_weight))
     calibrated = round(min(1.0, max(0.0, calibrated * auth_factor)), 6)
     return calibrated, round(lexical_coverage, 4), False
 

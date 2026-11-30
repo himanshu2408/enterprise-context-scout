@@ -8,9 +8,6 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE EXTENSION IF NOT EXISTS btree_gin;
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
-ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) LEAKPROOF;
-ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) LEAKPROOF;
-
 -- -----------------------------------------------------------------------------
 -- 1. DomainPack Registry
 -- -----------------------------------------------------------------------------
