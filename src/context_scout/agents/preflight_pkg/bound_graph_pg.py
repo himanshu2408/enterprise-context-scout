@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+import psycopg
 from psycopg import Connection
 
 from context_scout.agents.preflight_pkg.constants_and_state import (
@@ -32,6 +33,10 @@ from context_scout.schemas.contracts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class RepositoryQueryError(RuntimeError):
+    """Raised when a live PostgreSQL 17 RLS query fails or times out (fail-closed)."""
 
 
 class BoundGraphPgMixin:
@@ -104,6 +109,16 @@ class BoundGraphPgMixin:
                 )
                 for r in rows
             ]
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG17 code_files query failed for domain '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            raise RepositoryQueryError(
+                f"PG17 code_files query failed for domain '{domain_id}': {exc}"
+            ) from exc
         except Exception as exc:
             logger.warning(
                 "PG17 code_files query failed for domain '%s' (%s): %s",
@@ -168,6 +183,16 @@ class BoundGraphPgMixin:
                 )
                 for r in rows
             ]
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG17 ast_symbols query failed for domain '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            raise RepositoryQueryError(
+                f"PG17 ast_symbols query failed for domain '{domain_id}': {exc}"
+            ) from exc
         except Exception as exc:
             logger.warning(
                 "PG17 ast_symbols query failed for domain '%s' (%s): %s",
@@ -209,6 +234,16 @@ class BoundGraphPgMixin:
                 )
                 for r in rows
             ]
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG17 ast_edges query failed for domain '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            raise RepositoryQueryError(
+                f"PG17 ast_edges query failed for domain '{domain_id}': {exc}"
+            ) from exc
         except Exception as exc:
             logger.warning(
                 "PG17 ast_edges query failed for domain '%s' (%s): %s",
@@ -248,10 +283,7 @@ class BoundGraphPgMixin:
                     mkt_val = (
                         market_scope.value if hasattr(market_scope, "value") else str(market_scope)
                     )
-                    query += (
-                        " AND (market_scope = %s OR market_scope = 'GLOBAL' "
-                        "OR market_scope = 'ENTERPRISE_DOC' OR market_scope IS NULL)"
-                    )
+                    query += " AND (market_scope = %s OR market_scope IS NULL)"
                     params.append(mkt_val)
                 rows = conn.execute(query, tuple(params)).fetchall()
             out: list[DocChunkRecord] = []
@@ -293,6 +325,16 @@ class BoundGraphPgMixin:
                     )
                 )
             return out
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG17 doc_chunks query failed for domain '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            raise RepositoryQueryError(
+                f"PG17 doc_chunks query failed for domain '{domain_id}': {exc}"
+            ) from exc
         except Exception as exc:
             logger.warning(
                 "PG17 doc_chunks query failed for domain '%s' (%s): %s",
@@ -706,6 +748,41 @@ class BoundGraphPgMixin:
         self._chunks_cache[cache_key] = pg_chunks
         return list(pg_chunks)
 
+    def has_visible_doc_chunks(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        *,
+        include_stale: bool = False,
+    ) -> bool:
+        """O(1) existence check for visible doc_chunks without loading rows into RAM."""
+        if not self._use_pg17():
+            if hasattr(self._repo, "count_visible_doc_chunks"):
+                res = self._repo.count_visible_doc_chunks(principal, domain_id)
+                if isinstance(res, tuple) and len(res) == 2:
+                    return (int(res[0]) + (int(res[1]) if include_stale else 0)) > 0
+            return bool(
+                self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale)
+            )
+        try:
+            with self._pg_tx(principal) as conn:
+                sql = "SELECT EXISTS (SELECT 1 FROM doc_chunks WHERE domain_id = %s"
+                if not include_stale:
+                    sql += " AND is_stale = FALSE"
+                sql += ");"
+                row = conn.execute(sql, (domain_id,)).fetchone()
+                return bool(row and row[0])
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG17 has_visible_doc_chunks failed for '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            raise RepositoryQueryError(
+                f"PG17 has_visible_doc_chunks failed for domain '{domain_id}': {exc}"
+            ) from exc
+
     def count_visible_doc_chunks(
         self,
         principal: PrincipalContext,
@@ -737,13 +814,14 @@ class BoundGraphPgMixin:
                 ).fetchone()
             if row is not None:
                 return int(str(row[0] or 0)), int(str(row[1] or 0))
-        except Exception as exc:
-            logger.debug(
-                "PG17 count_visible_doc_chunks fallback for '%s' (%s): %s",
+            return 0, 0
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG17 count_visible_doc_chunks failed for '%s' (%s): %s",
                 domain_id,
                 type(exc).__name__,
                 exc,
             )
-        raw = self.list_visible_doc_chunks(principal, domain_id, include_stale=True)
-        stale_n = sum(1 for c in raw if bool(getattr(c, "is_stale", False)))
-        return len(raw) - stale_n, stale_n
+            raise RepositoryQueryError(
+                f"PG17 count_visible_doc_chunks failed for domain '{domain_id}': {exc}"
+            ) from exc

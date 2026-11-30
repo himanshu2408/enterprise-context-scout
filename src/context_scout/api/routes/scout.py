@@ -136,19 +136,6 @@ def _resolve_federated_doc_chunks(
                     type(exc).__name__,
                     exc,
                 )
-        if hasattr(repo, "list_visible_doc_chunks"):
-            try:
-                visible = repo.list_visible_doc_chunks(principal, target_dom)
-                filtered_visible = filter_doc_chunks_by_source(list(visible), source_filter)
-                for chk in filtered_visible[:12]:
-                    chunks_map[str(chk.chunk_id)] = chk.verbatim_content
-            except Exception as exc:
-                logger.warning(
-                    "Failed loading visible doc chunks for domain '%s' (%s): %s",
-                    target_dom,
-                    type(exc).__name__,
-                    exc,
-                )
     return chunks_map
 
 

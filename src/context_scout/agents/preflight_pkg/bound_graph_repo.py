@@ -9,7 +9,10 @@ from uuid import UUID
 
 from psycopg import Connection
 
-from context_scout.agents.preflight_pkg.bound_graph_pg import BoundGraphPgMixin
+from context_scout.agents.preflight_pkg.bound_graph_pg import (
+    BoundGraphPgMixin,
+    RepositoryQueryError,
+)
 from context_scout.agents.preflight_pkg.constants_and_state import (
     PROMPT_STOPWORDS,
     _embed_query_for_hybrid_rrf,
@@ -123,12 +126,21 @@ class BoundGraphRepository(BoundGraphPgMixin):
                 ranked_chunks = [by_id[cid] for cid in ordered_ids if cid in by_id]
                 matched_hits = [h for h in cal_hits if str(h.item_id) in by_id]
                 return ranked_chunks[:limit], matched_hits[:limit]
+            except RepositoryQueryError:
+                raise
             except Exception as exc:
-                logger.debug(
-                    "PG17 calibrated hybrid RRF doc search fallback (%s): %s",
+                if "psycopg" in type(exc).__module__:
+                    raise RepositoryQueryError(
+                        f"PG17 calibrated hybrid RRF doc search failed: {exc}"
+                    ) from exc
+                logger.warning(
+                    "PG17 calibrated hybrid RRF doc search unavailable (%s): %s",
                     type(exc).__name__,
                     exc,
                 )
+                raise RepositoryQueryError(
+                    f"PG17 calibrated hybrid RRF doc search unavailable: {exc}"
+                ) from exc
 
         base_chunks = self.list_visible_doc_chunks(principal, domain_id, market_scope)
         if not base_chunks and market_scope is not None:

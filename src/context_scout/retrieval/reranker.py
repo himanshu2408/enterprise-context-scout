@@ -28,6 +28,7 @@ from context_scout.config import ModelGovernancePolicy, ScoutSettings
 logger = logging.getLogger(__name__)
 
 DEFAULT_RERANKER_MODEL: Final[str] = "BAAI/bge-reranker-v2-m3"
+DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID: Final[str] = "deterministic-lexical-reranker-v1"
 DEFAULT_QWEN3_RERANKER_INSTRUCTION: Final[str] = (
     "Given a technical engineering or enterprise documentation search query, "
     "retrieve the most relevant and authoritative code or document passages."
@@ -881,9 +882,19 @@ class SentenceTransformersRerankerProvider:
 class LocalDeterministicCrossReranker:
     """Zero-network deterministic cross-attention feature reranker with glossary awareness."""
 
-    def __init__(self, *, model_id: str = DEFAULT_RERANKER_MODEL) -> None:
-        self._spec = resolve_reranker_model_spec(model_id)
-        self._model_id = model_id.strip()
+    def __init__(self, *, model_id: str = DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID) -> None:
+        cleaned = model_id.strip() or DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID
+        if cleaned == DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID:
+            self._spec = RerankerModelSpec(
+                pattern=DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID,
+                family="local_deterministic",
+                max_length=32768,
+                supports_instruction=False,
+                default_instruction=None,
+            )
+        else:
+            self._spec = resolve_reranker_model_spec(cleaned)
+        self._model_id = cleaned
 
     @property
     def model_id(self) -> str:
@@ -891,7 +902,7 @@ class LocalDeterministicCrossReranker:
 
     @property
     def provider_name(self) -> str:
-        return "local-cross-feature"
+        return "local_deterministic"
 
     def _score_pair_raw(self, query: str, doc_text: str) -> float:
         q_tokens = _tokenize_terms(query)
@@ -924,10 +935,11 @@ class LocalDeterministicCrossReranker:
             else recall
         )
 
-        # Penalize explicit deprecation / superseded / archival disclaimers inside candidate body.
+        # Penalize explicit deprecation / superseded / archival status disclaimers.
         deprecation_penalty = 0.0
         query_lower = query.lower()
-        for marker in (
+        header_lower = "\n".join(doc_lower.splitlines()[:3])
+        explicit_markers = (
             "deprecated",
             "superseded",
             "legacy policy",
@@ -936,11 +948,20 @@ class LocalDeterministicCrossReranker:
             "historical notes",
             "do not use",
             "obsolete",
-            "archived",
-        ):
-            if marker in doc_lower and marker not in query_lower:
-                deprecation_penalty = 0.22
-                break
+        )
+        status_archive_markers = (
+            "status: archived",
+            "[archived]",
+            "(archived)",
+        )
+        has_explicit_marker = any(
+            marker in doc_lower and marker not in query_lower for marker in explicit_markers
+        )
+        has_status_archive = any(
+            m in header_lower and m not in query_lower for m in status_archive_markers
+        )
+        if has_explicit_marker or has_status_archive:
+            deprecation_penalty = 0.22
 
         raw = 0.45 * recall + 0.20 * f1 + 0.20 * bigram_overlap + 0.15 * ident_bonus
         return round(max(0.0, min(1.0, raw - deprecation_penalty)), 6)
@@ -1008,7 +1029,8 @@ def get_reranker_provider(
     if resolved_mode == "sentence-transformers":
         return SentenceTransformersRerankerProvider(model_id=resolved_model)
 
-    return LocalDeterministicCrossReranker(model_id=resolved_model)
+    local_id = DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID if model_id is None else resolved_model
+    return LocalDeterministicCrossReranker(model_id=local_id)
 
 
 __all__ = [

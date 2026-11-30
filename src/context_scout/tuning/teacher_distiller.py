@@ -181,17 +181,13 @@ class TeacherDistiller(_CodeDistillerMixin, _DocDistillerMixin, _QualityAndIOMix
                             if str(s).strip()
                         ]
                 except yaml.YAMLError as exc:
-                    logger.debug(
-                        "Ignoring unreadable domain.yaml during ceiling resolution (%s): %s",
-                        type(exc).__name__,
-                        exc,
-                    )
+                    raise ValueError(
+                        f"Invalid domain.yaml for '{domain_id}' during ceiling resolution: {exc}"
+                    ) from exc
             if not scopes:
                 dom_plugin = PluginRegistry.get_domain_plugin(domain_id)
                 if dom_plugin is not None:
                     scopes = [s.strip() for s in dom_plugin.get_default_scopes() if s.strip()]
-            if not scopes:
-                scopes = ["public", "public_eng", f"domain:{domain_id}"]
 
         if not scopes:
             raise ValueError(

@@ -468,8 +468,8 @@ class _DocDistillerMixin:
 
                 if regime == "insufficient":
                     val_user_prompt = (
-                        f"Explain the unindexed protocol `ZetaConsensus-99` and its formal "
-                        f"byzantine fault-tolerance proof in `{target_domain}`."
+                        f"Explain the unindexed protocol `UnindexedSpec-{generated_for_split}` and "
+                        f"its formal verification rules in `{target_domain}`."
                     )
                 elif regime == "partial":
                     val_user_prompt = (
@@ -552,7 +552,9 @@ class _DocDistillerMixin:
                             verified_citations=[citation],
                             completeness_ratio=0.0,
                             sufficiency_verdict="insufficient",
-                            missing_aspects=["ZetaConsensus-99 specification and formal proof"],
+                            missing_aspects=[
+                                f"UnindexedSpec-{generated_for_split} specification and proof"
+                            ],
                         )
                     elif regime == "partial":
                         brief = DomainKnowledgeBrief(

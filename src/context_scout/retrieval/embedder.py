@@ -479,9 +479,6 @@ class LocalSemanticEmbedder:
             encode_inputs = [f"{self._spec.query_instruction_prefix}{t}" for t in missing_texts]
 
         with self._lock:
-            if self.device == "mps" and torch.backends.mps.is_available():
-                torch.mps.empty_cache()
-
             kwargs: dict[str, Any] = {
                 "batch_size": batch_size,
                 "normalize_embeddings": True,
@@ -497,23 +494,16 @@ class LocalSemanticEmbedder:
                 raw_embeddings = model.encode(encode_inputs, **kwargs)
             except Exception as err:
                 logger.warning(
-                    "Encode on device '%s' failed (%s); completing batch on CPU",
+                    "Encode on device '%s' failed (%s); retrying batch on CPU",
                     self.device,
                     err,
                 )
                 if self.device == "mps" and torch.backends.mps.is_available():
                     torch.mps.empty_cache()
-                if hasattr(model, "to"):
-                    model = model.to("cpu")
-                    self._model = model
-                self.device = "cpu"
                 cpu_kwargs = dict(kwargs)
                 cpu_kwargs["device"] = "cpu"
                 cpu_kwargs["batch_size"] = min(batch_size, 8)
                 raw_embeddings = model.encode(encode_inputs, **cpu_kwargs)
-            finally:
-                if self.device == "mps" and torch.backends.mps.is_available():
-                    torch.mps.empty_cache()
 
         with _TEXT_VECTOR_CACHE_LOCK:
             for m_idx, raw_vec in zip(missing_indices, raw_embeddings, strict=True):
