@@ -543,3 +543,319 @@ def test_core_src_and_sql_are_benchmark_blind() -> None:
             if m:
                 violations.append(f"{rel}: matched {m.group(0)!r}")
     assert not violations, f"Benchmark contamination in core code: {violations}"
+
+
+def test_ecs_245_exact_knn_oracle_raises_local_timeout_only_for_brute_force_scan() -> None:
+    """ECS-245: exact-kNN oracle keeps HNSW under session timeout and sets 180s for seq scan."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from typing import Any
+
+    from context_scout.evals.enterprise_rag_bench.exact_knn_oracle import (
+        evaluate_hnsw_vs_exact_knn,
+    )
+
+    executed_sql: list[str] = []
+
+    class _FakeResult:
+        def __init__(self, rows: list[tuple[str]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[str]]:
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, sql: str, params: object = None) -> _FakeResult:
+            executed_sql.append(" ".join(sql.split()))
+            if "SELECT chunk_id" in sql:
+                return _FakeResult([("00000000-0000-0000-0000-000000000001",)])
+            return _FakeResult([])
+
+    class _FakeMgr:
+        @contextmanager
+        def scoped_transaction(
+            self, principal: PrincipalContext, enable_hnsw_iterative_scan: bool = True
+        ) -> Any:
+            yield _FakeConn()
+
+    principal = PrincipalContext(
+        user_id="u1",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=uuid.uuid4(),
+    )
+    rep = evaluate_hnsw_vs_exact_knn(
+        conn_mgr=_FakeMgr(),  # type: ignore[arg-type]
+        principal=principal,
+        domain_id="bench_redwood_512k",
+        query_vectors=[[0.1] * 4],
+        top_k=5,
+    )
+    assert rep.recall_at_k == 1.0
+    assert any("SET LOCAL statement_timeout = '180s'" in s for s in executed_sql)
+    idx_hnsw = next(i for i, s in enumerate(executed_sql) if "SELECT chunk_id" in s)
+    idx_timeout = next(
+        i for i, s in enumerate(executed_sql) if "SET LOCAL statement_timeout = '180s'" in s
+    )
+    idx_seq_off = next(i for i, s in enumerate(executed_sql) if "enable_indexscan = off" in s)
+    assert idx_hnsw < idx_timeout < idx_seq_off
+    assert SimpleNamespace(queries=rep.queries_evaluated).queries == 1
+
+
+def test_ecs_246_ingest_resume_noop_preserves_summary_and_skips_valid_hnsw_drop(
+    tmp_path: Path,
+) -> None:
+    """ECS-246: 0-doc resume preserves ingest_summary_*.json and does not drop a valid HNSW."""
+    import json
+    from unittest.mock import MagicMock
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from context_scout.evals.enterprise_rag_bench import hf_runner
+
+    q_path = tmp_path / "questions.parquet"
+    d_path = tmp_path / "documents.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "question_id": ["q_0"],
+                "question_type": ["Basic"],
+                "question": ["What is X?"],
+                "expected_doc_ids": [["dsid_0"]],
+                "gold_answer": ["X is Y"],
+                "answer_facts": [["Y"]],
+            }
+        ),
+        q_path,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "doc_id": ["dsid_0"],
+                "source_type": ["slack"],
+                "title": ["Doc 0"],
+                "content": ["X is Y"],
+            }
+        ),
+        d_path,
+    )
+    summary_path = tmp_path / "ingest_summary_1k.json"
+    orig_summary = {
+        "scale": "1k",
+        "domain_id": "bench_redwood_1k",
+        "docs_ingested": 1000,
+        "chunks_ingested": 4200,
+        "cache_hits": 0,
+        "cache_misses": 4200,
+        "hnsw_build_seconds": 12.5,
+        "total_elapsed_seconds": 99.0,
+    }
+    summary_path.write_text(json.dumps(orig_summary), encoding="utf-8")
+
+    executed: list[str] = []
+
+    class _FakePgConn:
+        def __enter__(self) -> _FakePgConn:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: object = None) -> MagicMock:
+            executed.append(sql)
+            m = MagicMock()
+            m.fetchall.return_value = [("dsid_0",)]
+            return m
+
+    with (
+        patch.object(hf_runner, "download_enterprise_rag_bench", return_value=(q_path, d_path)),
+        patch.object(hf_runner, "run_alembic_upgrade"),
+        patch.object(hf_runner, "_ensure_bench_domain"),
+        patch.object(hf_runner, "_check_hnsw_768_index_state", return_value=(True, True)),
+        patch("psycopg.connect", return_value=_FakePgConn()),
+    ):
+        res = hf_runner.ingest_enterprise_rag_bench(
+            bench_admin_url="postgresql://postgres:pw@127.0.0.1:54330/context_scout_bench",
+            bench_app_url="postgresql://scout_app_user:pw@127.0.0.1:54330/context_scout_bench",
+            cache_dir=tmp_path,
+            scale="1k",
+            reset_domain=False,
+            resume=True,
+        )
+
+    assert res["resumed_noop"] is True
+    assert res["docs_ingested"] == 1000
+    assert json.loads(summary_path.read_text(encoding="utf-8")) == orig_summary
+    assert not any("DROP INDEX" in s or "CREATE INDEX" in s for s in executed)
+
+
+def test_ecs_247_count_visible_doc_chunks_max_scan_rows_live_pg17() -> None:
+    """ECS-247: count_visible_doc_chunks(max_scan_rows=...) bounds PG17 scan under FORCE RLS."""
+    from context_scout.agents.preflight_gate import BoundGraphRepository
+    from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
+
+    settings = ScoutSettings()
+    tenant_id = uuid.uuid4()
+    domain_id = f"ecs247_{uuid.uuid4().hex[:8]}"
+    principal = PrincipalContext(
+        user_id="ecs247_user",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng", "system:connector_ingest"],
+        tenant_id=tenant_id,
+    )
+    repo = PostgresRLSRepository()
+    _bootstrap_domain(settings.db_admin_url, tenant_id, domain_id)
+    try:
+        with RLSConnectionManager(settings.db_app_url, use_pool=False) as mgr:
+            with mgr.scoped_transaction(principal) as conn:
+                for i in range(8):
+                    repo.insert_doc_chunk(
+                        conn,
+                        DocChunkRecord(
+                            chunk_id=deterministic_doc_chunk_uuid(
+                                tenant_id, domain_id, f"d_{i}", 0
+                            ),
+                            tenant_id=tenant_id,
+                            domain_id=domain_id,
+                            doc_id=f"d_{i}",
+                            doc_title=f"Doc {i}",
+                            source_uri=f"bench://doc/{i}",
+                            market_scope=DocumentScope.ENTERPRISE_DOC,
+                            published_date=date(2026, 1, 1),
+                            authority_weight=1.0,
+                            section_heading="Body",
+                            contextual_header=f"Doc {i}",
+                            verbatim_content=f"Content row {i} for bounded count test.",
+                            metadata_json={},
+                            allowed_scopes=["public_eng"],
+                            embedding=[0.01] * 768,
+                            source_type="enterprise_doc",
+                            chunk_ordinal=0,
+                        ),
+                    )
+            adapter = PostgresScoutGraphAdapter(mgr, settings=settings)
+            assert adapter.count_visible_doc_chunks(principal, domain_id) == (8, 0)
+            assert adapter.count_visible_doc_chunks(principal, domain_id, max_scan_rows=5) == (
+                5,
+                0,
+            )
+            bound = BoundGraphRepository(adapter)
+            assert bound.count_visible_doc_chunks(principal, domain_id, max_scan_rows=5) == (5, 0)
+    finally:
+        _cleanup_tenant(settings.db_admin_url, tenant_id)
+
+
+def test_ecs_248_layer_b_extracts_brief_rules_and_honors_pack_is_abstention(
+    tmp_path: Path,
+) -> None:
+    """ECS-248: Layer B scores DomainKnowledgeBrief rules & honors pack.is_abstention."""
+    import json
+    from unittest.mock import MagicMock
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from context_scout.evals.enterprise_rag_bench import hf_runner
+    from context_scout.schemas.contracts import (
+        DocCitationSpan,
+        DomainKnowledgeBrief,
+        ImplementationContextPack,
+        InsufficientContextDiagnostic,
+        PreFlightValidationReport,
+    )
+
+    q_path = tmp_path / "questions.parquet"
+    d_path = tmp_path / "documents.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "question_id": ["q_abstain", "q_grounded"],
+                "question_type": ["Basic", "Basic"],
+                "question": ["Q1?", "Q2?"],
+                "expected_doc_ids": [["d1"], ["d2"]],
+                "gold_answer": ["A1", "Retention is 90 days"],
+                "answer_facts": [["A1"], ["90 days"]],
+            }
+        ),
+        q_path,
+    )
+    pq.write_table(
+        pa.table({"doc_id": ["d1"], "source_type": ["slack"], "title": ["T"], "content": ["C"]}),
+        d_path,
+    )
+    hf_runner.load_and_lock_questions(q_path, tmp_path / "split_manifest_30_70.json")
+    manifest = json.loads((tmp_path / "split_manifest_30_70.json").read_text(encoding="utf-8"))
+    manifest["dev_ids"] = ["q_abstain", "q_grounded"]
+    (tmp_path / "split_manifest_30_70.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    preflight = PreFlightValidationReport(
+        passed=True,
+        normalized_rrf_score=0.9,
+        citations_verified_100_pct=True,
+    )
+    pack_abstain = InsufficientContextDiagnostic(
+        trace_id=str(uuid.uuid4()),
+        domain_id="bench_redwood_1k",
+        reason="Insufficient context",
+        missing_symbols=[],
+        partial_candidate_files=[],
+        paid_tokens_spent=0,
+    )
+    cit = DocCitationSpan(
+        chunk_id=str(uuid.uuid4()),
+        doc_id="d2",
+        doc_title="Retention Policy",
+        source_uri="bench://slack/d2",
+        section_heading="Policy",
+        verbatim_quote="Logs expire automatically.",
+    )
+    pack_grounded = ImplementationContextPack(
+        trace_id=str(uuid.uuid4()),
+        domain_id="bench_redwood_1k",
+        user_task="Q2?",
+        architectural_execution_plan=["Apply 90 days TTL."],
+        is_abstention=False,
+        local_tokens_consumed=10,
+        pack_token_count=50,
+        supporting_doc_citations=[cit],
+        domain_knowledge_brief=DomainKnowledgeBrief(
+            brief_title="Retention",
+            domain_id="bench_redwood_1k",
+            executive_summary="See policy rules.",
+            formal_expression_or_rule="TTL = 90 days",
+            core_findings_and_rules=["Retention window is 90 days."],
+            domain_constraints_and_caveats=["Applies to production logs."],
+            known_risks_and_failure_modes=["Purge is irreversible after TTL."],
+            verified_citations=[cit],
+        ),
+        preflight_report=preflight,
+    )
+
+    fake_wf = MagicMock()
+    fake_wf.run.side_effect = [pack_abstain, pack_grounded]
+
+    with (
+        patch.object(hf_runner, "download_enterprise_rag_bench", return_value=(q_path, d_path)),
+        patch("context_scout.agents.scout_workflow.ScoutWorkflow", return_value=fake_wf),
+        patch("context_scout.agents.scout_workflow.LocalGemmaClient"),
+    ):
+        summary = hf_runner.run_layer_b_live_eval(
+            bench_app_url="postgresql://scout_app_user:pw@127.0.0.1:54330/context_scout_bench",
+            cache_dir=tmp_path,
+            scale="1k",
+            split="dev",
+        )
+
+    assert summary["queries_evaluated"] == 2
+    assert summary["answer_correctness"] == 0.5
+    lines = [
+        json.loads(line)
+        for line in (tmp_path / "reports" / "layer_b_generations_1k_dev.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert lines[0]["abstained"] is True and lines[0]["answer_correct"] == 0
+    assert lines[1]["abstained"] is False and lines[1]["answer_correct"] == 1
+    assert lines[1]["cited_doc_ids"] == ["d2"]
+    assert "90 days" in lines[1]["answer_excerpt"]

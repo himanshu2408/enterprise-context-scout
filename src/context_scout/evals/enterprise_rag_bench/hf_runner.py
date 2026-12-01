@@ -7,7 +7,6 @@ import hashlib
 import json
 import time
 from collections import defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -249,11 +248,20 @@ def select_doc_ids_for_scale(
     return selected, restricted_ids
 
 
-def _make_embed_fn(embedder: Any, batch_size: int) -> Callable[[list[str]], list[list[float]]]:
-    def _fn(texts: list[str]) -> list[list[float]]:
-        return list(embedder.embed_documents(texts, batch_size=batch_size))
-
-    return _fn
+def _check_hnsw_768_index_state(admin_url: str) -> tuple[bool, bool]:
+    """Returns (exists, is_valid) for idx_doc_chunks_halfvec_768."""
+    with psycopg.connect(admin_url) as conn:
+        row = conn.execute(
+            """
+            SELECT i.indisvalid
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            WHERE c.relname = 'idx_doc_chunks_halfvec_768';
+            """
+        ).fetchone()
+    if row is None:
+        return (False, False)
+    return (True, bool(row[0]))
 
 
 def _ensure_bench_domain(admin_url: str, domain_id: str) -> None:
@@ -337,17 +345,12 @@ def ingest_enterprise_rag_bench(
             ).fetchall()
             already_ingested = {str(r[0]) for r in rows}
 
-    # Drop HNSW halfvec_768 before bulk COPY; always rebuild in finally.
-    with psycopg.connect(bench_admin_url, autocommit=True) as conn:
-        conn.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_doc_chunks_halfvec_768;")
-
     t0 = time.perf_counter()
     docs_ingested = 0
     chunks_ingested = 0
+    index_dropped = False
     emb_cache = DiskEmbeddingCache(cache_dir=cache_dir / "embeddings", dim=768)
-    embedder: LocalSemanticEmbedder | None = LocalSemanticEmbedder(
-        model_id="google/embeddinggemma-2"
-    )
+    embedder: LocalSemanticEmbedder | None = None
     ingest_principal = PrincipalContext(
         user_id="bench_ingest",
         role=RoleType.ENGINEER,
@@ -356,17 +359,26 @@ def ingest_enterprise_rag_bench(
     )
     restricted_titles: dict[str, str] = {}
 
+    def _lazy_embed_fn(texts: list[str]) -> list[list[float]]:
+        nonlocal embedder
+        if embedder is None:
+            embedder = LocalSemanticEmbedder(model_id="google/embeddinggemma-2")
+        return list(embedder.embed_documents(texts, batch_size=embed_batch_size))
+
     try:
-        embed_fn = _make_embed_fn(embedder, embed_batch_size)
         pf = pq.ParquetFile(d_parquet)
         pending_chunks: list[DocChunkRecord] = []
 
         def _flush_pending() -> None:
-            nonlocal chunks_ingested
+            nonlocal chunks_ingested, index_dropped
             if not pending_chunks:
                 return
+            if not index_dropped:
+                with psycopg.connect(bench_admin_url, autocommit=True) as conn:
+                    conn.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_doc_chunks_halfvec_768;")
+                index_dropped = True
             vecs = emb_cache.embed_with_cache(
-                pending_chunks, embed_fn=embed_fn, batch_size=embed_batch_size
+                pending_chunks, embed_fn=_lazy_embed_fn, batch_size=embed_batch_size
             )
             try:
                 import torch
@@ -464,24 +476,42 @@ def ingest_enterprise_rag_bench(
                     )
         _flush_pending()
     finally:
-        embedder = None
-        release_accelerator_memory()
-        t_idx0 = time.perf_counter()
-        with psycopg.connect(bench_admin_url, autocommit=True) as conn:
-            conn.execute("SET maintenance_work_mem = '3GB';")
-            conn.execute("SET max_parallel_maintenance_workers = 4;")
-            conn.execute(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_chunks_halfvec_768 "
-                "ON doc_chunks USING hnsw ((embedding_halfvec::halfvec(768)) halfvec_cosine_ops) "
-                "WITH (m = 24, ef_construction = 128) "
-                "WHERE (vector_dims(embedding_halfvec) = 768);"
-            )
-            conn.execute("ANALYZE doc_chunks;")
-        hnsw_build_sec = round(time.perf_counter() - t_idx0, 2)
+        if embedder is not None:
+            embedder = None
+            release_accelerator_memory()
+        idx_exists, idx_valid = _check_hnsw_768_index_state(bench_admin_url)
+        if not index_dropped and idx_exists and idx_valid:
+            hnsw_build_sec = 0.0
+        else:
+            t_idx0 = time.perf_counter()
+            with psycopg.connect(bench_admin_url, autocommit=True) as conn:
+                if idx_exists and not idx_valid:
+                    conn.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_doc_chunks_halfvec_768;")
+                conn.execute("SET maintenance_work_mem = '3GB';")
+                conn.execute("SET max_parallel_maintenance_workers = 4;")
+                conn.execute(
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_chunks_halfvec_768 "
+                    "ON doc_chunks USING hnsw "
+                    "((embedding_halfvec::halfvec(768)) halfvec_cosine_ops) "
+                    "WITH (m = 24, ef_construction = 128) "
+                    "WHERE (vector_dims(embedding_halfvec) = 768);"
+                )
+                conn.execute("ANALYZE doc_chunks;")
+            hnsw_build_sec = round(time.perf_counter() - t_idx0, 2)
 
     restricted_meta_path = cache_dir / f"restricted_docs_{scale}.json"
     if restricted_titles:
         restricted_meta_path.write_text(json.dumps(restricted_titles, indent=2), encoding="utf-8")
+
+    summary_path = cache_dir / f"ingest_summary_{scale}.json"
+    if docs_ingested == 0 and resume and not reset_domain and summary_path.is_file():
+        existing_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if int(existing_summary.get("docs_ingested", 0)) > 0:
+            return {
+                **existing_summary,
+                "resumed_noop": True,
+                "hnsw_rebuild_seconds": hnsw_build_sec,
+            }
 
     summary = {
         "scale": scale,
@@ -493,9 +523,7 @@ def ingest_enterprise_rag_bench(
         "hnsw_build_seconds": hnsw_build_sec,
         "total_elapsed_seconds": round(time.perf_counter() - t0, 2),
     }
-    (cache_dir / f"ingest_summary_{scale}.json").write_text(
-        json.dumps(summary, indent=2), encoding="utf-8"
-    )
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
@@ -759,13 +787,30 @@ def run_layer_b_live_eval(
                 if q.query_id in done_ids:
                     continue
                 res = workflow.run(user_prompt=q.query, principal=eval_p, domain_id=domain_id)
-                abstained = isinstance(res, InsufficientContextDiagnostic)
+                abstained = isinstance(res, InsufficientContextDiagnostic) or bool(
+                    getattr(res, "is_abstention", False)
+                )
                 ans_text = ""
-                if isinstance(res, ImplementationContextPack):
+                cited_doc_ids: list[str] = []
+                if isinstance(res, ImplementationContextPack) and not abstained:
+                    cited_doc_ids = list(
+                        dict.fromkeys(c.doc_id for c in res.supporting_doc_citations if c.doc_id)
+                    )
                     parts = [c.verbatim_quote for c in res.supporting_doc_citations]
+                    if res.architectural_execution_plan:
+                        parts.extend(res.architectural_execution_plan)
                     if res.domain_knowledge_brief is not None:
-                        parts.append(res.domain_knowledge_brief.executive_summary)
-                    ans_text = " ".join(parts)
+                        brief = res.domain_knowledge_brief
+                        parts.extend(
+                            [
+                                brief.executive_summary,
+                                brief.formal_expression_or_rule or "",
+                                "\n".join(brief.core_findings_and_rules),
+                                "\n".join(brief.domain_constraints_and_caveats),
+                                "\n".join(brief.known_risks_and_failure_modes),
+                            ]
+                        )
+                    ans_text = " ".join(p for p in parts if p)
                 low_ans = ans_text.lower()
                 if q.expected_abstain:
                     correct = 1 if abstained else 0
@@ -786,10 +831,20 @@ def run_layer_b_live_eval(
                     "expected_abstain": q.expected_abstain,
                     "answer_correct": correct,
                     "completeness": completeness,
+                    "cited_doc_ids": cited_doc_ids,
+                    "answer_excerpt": ans_text[:2000],
                 }
                 fh.write(json.dumps(row_rec) + "\n")
                 fh.flush()
                 rows_out.append(row_rec)
+                if len(rows_out) % 5 == 0 or len(rows_out) == len(split_qs):
+                    corr_avg = sum(int(r["answer_correct"]) for r in rows_out) / len(rows_out)
+                    comp_avg = sum(float(r["completeness"]) for r in rows_out) / len(rows_out)
+                    print(
+                        f"[LAYER-B {scale}/{split}] {len(rows_out)}/{len(split_qs)} "
+                        f"correct_avg={corr_avg:.3f} comp_avg={comp_avg:.3f}",
+                        flush=True,
+                    )
     finally:
         release_accelerator_memory()
 

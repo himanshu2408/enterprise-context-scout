@@ -49,6 +49,9 @@ def evaluate_hnsw_vs_exact_knn(
                 """,
                 (domain_id, dim, hv_lit, top_k),
             ).fetchall()
+            conn.execute("SET LOCAL statement_timeout = '180s';")
+            conn.execute("SET LOCAL max_parallel_workers_per_gather = 4;")
+            conn.execute("SET LOCAL jit = off;")
             conn.execute("SET LOCAL enable_indexscan = off;")
             conn.execute("SET LOCAL enable_bitmapscan = off;")
             exact_rows = conn.execute(

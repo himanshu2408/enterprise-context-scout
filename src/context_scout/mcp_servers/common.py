@@ -572,19 +572,37 @@ class PostgresScoutGraphAdapter:
         self,
         principal: PrincipalContext,
         domain_id: str,
+        *,
+        max_scan_rows: int | None = None,
     ) -> tuple[int, int]:
         """Returns (active_non_stale_count, stale_count) visible to principal under RLS."""
         with scoped_db_session(self.connection_manager, principal) as conn:
-            row = conn.execute(
-                """
-                SELECT
-                    COUNT(*) FILTER (WHERE NOT COALESCE(is_stale, FALSE)),
-                    COUNT(*) FILTER (WHERE COALESCE(is_stale, FALSE))
-                FROM doc_chunks
-                WHERE domain_id = %s;
-                """,
-                (domain_id,),
-            ).fetchone()
+            if max_scan_rows is not None and max_scan_rows > 0:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) FILTER (WHERE NOT COALESCE(is_stale, FALSE)),
+                        COUNT(*) FILTER (WHERE COALESCE(is_stale, FALSE))
+                    FROM (
+                        SELECT is_stale
+                        FROM doc_chunks
+                        WHERE domain_id = %s
+                        LIMIT %s
+                    ) AS bounded_doc_chunks;
+                    """,
+                    (domain_id, int(max_scan_rows)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) FILTER (WHERE NOT COALESCE(is_stale, FALSE)),
+                        COUNT(*) FILTER (WHERE COALESCE(is_stale, FALSE))
+                    FROM doc_chunks
+                    WHERE domain_id = %s;
+                    """,
+                    (domain_id,),
+                ).fetchone()
             if row is None:
                 return (0, 0)
             return (int(str(row[0] or 0)), int(str(row[1] or 0)))
