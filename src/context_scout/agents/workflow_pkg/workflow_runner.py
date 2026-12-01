@@ -809,7 +809,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
                     principal=principal,
                     domain_id=domain_id,
                     query_text=retrieval_query,
-                    limit=12,
+                    limit=36,
                 )
             else:
                 s1_raw_chunks = []
@@ -819,7 +819,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
                     principal=principal,
                     domain_id=domain_id,
                     query_text=retrieval_query,
-                    limit=12,
+                    limit=36,
                 )
             else:
                 s1_raw_chunks = []

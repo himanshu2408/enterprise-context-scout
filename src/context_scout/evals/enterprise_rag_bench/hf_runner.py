@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -29,8 +30,7 @@ from context_scout.evals.enterprise_rag_bench.chat_aware_chunker import (
 )
 from context_scout.evals.enterprise_rag_bench.evaluator import (
     BenchQueryCase,
-    LayerARetrievalReport,
-    evaluate_layer_a_retrieval,
+    evaluate_layer_a_with_breakdown,
 )
 from context_scout.evals.enterprise_rag_bench.exact_knn_oracle import (
     evaluate_hnsw_vs_exact_knn,
@@ -534,9 +534,11 @@ def run_oracle_and_layer_a(
     scale: ScaleLabel,
     split: SplitLabel,
     allow_test_on_subset: bool = False,
+    run_oracle: bool = True,
 ) -> dict[str, Any]:
     """Runs Exact-kNN oracle + Layer A retrieval evaluation on frozen dev or test split."""
     from context_scout.retrieval.embedder import LocalSemanticEmbedder
+    from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
 
     if split == "test" and scale != "512k" and not allow_test_on_subset:
         raise ValueError(
@@ -623,14 +625,20 @@ def run_oracle_and_layer_a(
         tenant_id=BENCH_TENANT_ID,
     )
 
-    pos_vecs = [c.query_embedding for c in cases if not c.expected_abstain][:50]
-    oracle_rep = evaluate_hnsw_vs_exact_knn(
-        conn_mgr=mgr,
-        principal=eval_principal,
-        domain_id=domain_id,
-        query_vectors=pos_vecs,
-        top_k=10,
-    )
+    if run_oracle:
+        pos_vecs = [c.query_embedding for c in cases if not c.expected_abstain][:50]
+        oracle_rep = evaluate_hnsw_vs_exact_knn(
+            conn_mgr=mgr,
+            principal=eval_principal,
+            domain_id=domain_id,
+            query_vectors=pos_vecs,
+            top_k=10,
+        )
+        oracle_recall_val: float | None = oracle_rep.recall_at_k
+        oracle_queries_val = oracle_rep.queries_evaluated
+    else:
+        oracle_recall_val = None
+        oracle_queries_val = 0
 
     latencies_ms: list[float] = []
     for c in cases[:60]:
@@ -648,23 +656,47 @@ def run_oracle_and_layer_a(
     p50_ms = round(lat_sorted[len(lat_sorted) // 2], 2) if lat_sorted else 0.0
     p95_ms = round(lat_sorted[int(0.95 * (len(lat_sorted) - 1))], 2) if lat_sorted else 0.0
 
-    overall_rep = evaluate_layer_a_retrieval(
-        conn_mgr=mgr,
-        pg_repo=pg_repo,
-        principal=eval_principal,
-        domain_id=domain_id,
-        cases=cases,
+    q_sub_cache_path = cache_dir / f"subquery_vecs_{split}.json"
+    cached_subvecs: dict[str, list[float]] = (
+        json.loads(q_sub_cache_path.read_text(encoding="utf-8"))
+        if q_sub_cache_path.is_file()
+        else {}
     )
-    by_cat: dict[str, dict[str, Any]] = {}
-    for cat in sorted({c.category for c in cases}):
-        sub = [c for c in cases if c.category == cat]
-        sub_rep: LayerARetrievalReport = evaluate_layer_a_retrieval(
+    sub_embedder: LocalSemanticEmbedder | None = None
+    sub_dirty = False
+
+    def _subquery_embed_fn(text: str) -> list[float]:
+        nonlocal sub_embedder, sub_dirty
+        hit_vec = cached_subvecs.get(text)
+        if hit_vec is not None:
+            return hit_vec
+        if sub_embedder is None:
+            sub_embedder = LocalSemanticEmbedder(model_id="google/embeddinggemma-2")
+        vec = list(sub_embedder.embed_batch([text], is_query=True, batch_size=1)[0])
+        cached_subvecs[text] = vec
+        sub_dirty = True
+        return vec
+
+    reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
+    try:
+        overall_rep, cat_reports = evaluate_layer_a_with_breakdown(
             conn_mgr=mgr,
             pg_repo=pg_repo,
             principal=eval_principal,
             domain_id=domain_id,
-            cases=sub,
+            cases=cases,
+            reranker=reranker,
+            subquery_embed_fn=_subquery_embed_fn,
         )
+    finally:
+        if sub_dirty:
+            q_sub_cache_path.write_text(json.dumps(cached_subvecs), encoding="utf-8")
+        if sub_embedder is not None:
+            sub_embedder = None
+        release_accelerator_memory()
+
+    by_cat: dict[str, dict[str, Any]] = {}
+    for cat, sub_rep in cat_reports.items():
         by_cat[cat] = {
             "queries": sub_rep.total_queries,
             "doc_recall_at_5": sub_rep.doc_recall_at_5,
@@ -682,8 +714,8 @@ def run_oracle_and_layer_a(
         "split": split,
         "domain_id": domain_id,
         "manifest_sha256": manifest.manifest_sha256,
-        "oracle_hnsw_recall_at_10": oracle_rep.recall_at_k,
-        "oracle_queries": oracle_rep.queries_evaluated,
+        "oracle_hnsw_recall_at_10": oracle_recall_val,
+        "oracle_queries": oracle_queries_val,
         "latency_p50_ms": p50_ms,
         "latency_p95_ms": p95_ms,
         "overall": {
@@ -709,6 +741,91 @@ def run_oracle_and_layer_a(
     return report
 
 
+_FACT_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "when",
+        "where",
+        "which",
+        "what",
+        "how",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "not",
+        "but",
+        "can",
+        "will",
+        "would",
+        "should",
+        "could",
+        "they",
+        "their",
+        "them",
+        "there",
+        "these",
+        "those",
+        "also",
+        "about",
+        "after",
+        "before",
+        "between",
+        "under",
+        "over",
+        "only",
+    }
+)
+_WORD_NUMBERS: dict[str, str] = {
+    "0": "zero",
+    "1": "one",
+    "2": "two",
+    "3": "three",
+    "4": "four",
+    "5": "five",
+    "6": "six",
+    "7": "seven",
+    "8": "eight",
+    "9": "nine",
+    "10": "ten",
+}
+
+
+def _score_fact_grounding(fact: str, answer_text: str) -> bool:
+    """ECS-250: requires >=50% substantive token coverage plus numeric grounding if present."""
+    low_ans = answer_text.lower()
+    if not low_ans.strip():
+        return False
+    nums = re.findall(r"\b\d[\d.,:%/-]*\b", fact.lower())
+    if nums:
+        num_hit = any(
+            n in low_ans or (_WORD_NUMBERS.get(n, "") != "" and _WORD_NUMBERS[n] in low_ans)
+            for n in nums
+        )
+        if not num_hit:
+            return False
+    raw_toks = re.findall(r"[a-z0-9]{3,}", fact.lower())
+    substantive = [t for t in raw_toks if t not in _FACT_STOPWORDS and not t.isdigit()]
+    if not substantive:
+        return bool(nums) or fact.strip().lower() in low_ans
+    matched = 0
+    for tok in substantive:
+        if re.search(rf"\b{re.escape(tok)}\b", low_ans) or (
+            len(tok) >= 6 and re.search(rf"\b{re.escape(tok[:5])}[a-z0-9]*\b", low_ans)
+        ):
+            matched += 1
+    return (matched / len(substantive)) >= 0.5
+
+
 def run_layer_b_live_eval(
     *,
     bench_app_url: str,
@@ -721,6 +838,7 @@ def run_layer_b_live_eval(
     from context_scout.agents.domain_registry import DomainRegistry
     from context_scout.agents.scout_workflow import LocalGemmaClient, ScoutWorkflow
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
+    from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
     from context_scout.schemas.contracts import (
         AuthorityRules,
         DomainPackManifest,
@@ -754,14 +872,20 @@ def run_layer_b_live_eval(
             lora_adapter_path="adapters/none",
             mcp_read_tools_allowed=["list_visible_doc_chunks"],
             authority_rules=AuthorityRules(primary_truth_source="document"),
-            output_contract="ImplementationContextPack",
+            output_contract="DomainKnowledgeBrief",
             default_scopes=["public_eng", "public_docs"],
         )
     )
     workflow = ScoutWorkflow(
         registry=registry,
         repo=adapter,
-        local_client=LocalGemmaClient(offline_mode=False),
+        local_client=LocalGemmaClient(
+            offline_mode=False,
+            use_live_mlx=True,
+            require_live_llm=True,
+            timeout_seconds=120.0,
+        ),
+        reranker=SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3"),
     )
     eval_p = PrincipalContext(
         user_id="bench_layer_b",
@@ -787,11 +911,19 @@ def run_layer_b_live_eval(
                 if q.query_id in done_ids:
                     continue
                 res = workflow.run(user_prompt=q.query, principal=eval_p, domain_id=domain_id)
-                abstained = isinstance(res, InsufficientContextDiagnostic) or bool(
-                    getattr(res, "is_abstention", False)
+                abstained = (
+                    isinstance(res, InsufficientContextDiagnostic)
+                    or bool(getattr(res, "is_abstention", False))
+                    or (
+                        isinstance(res, ImplementationContextPack)
+                        and res.domain_knowledge_brief is not None
+                        and res.domain_knowledge_brief.sufficiency_verdict == "insufficient"
+                        and not res.supporting_doc_citations
+                    )
                 )
                 ans_text = ""
                 cited_doc_ids: list[str] = []
+                synthesis_mode = "abstained"
                 if isinstance(res, ImplementationContextPack) and not abstained:
                     cited_doc_ids = list(
                         dict.fromkeys(c.doc_id for c in res.supporting_doc_citations if c.doc_id)
@@ -801,6 +933,7 @@ def run_layer_b_live_eval(
                         parts.extend(res.architectural_execution_plan)
                     if res.domain_knowledge_brief is not None:
                         brief = res.domain_knowledge_brief
+                        synthesis_mode = brief.synthesis_mode
                         parts.extend(
                             [
                                 brief.executive_summary,
@@ -810,18 +943,15 @@ def run_layer_b_live_eval(
                                 "\n".join(brief.known_risks_and_failure_modes),
                             ]
                         )
+                    else:
+                        synthesis_mode = res.synthesis_mode
                     ans_text = " ".join(p for p in parts if p)
-                low_ans = ans_text.lower()
                 if q.expected_abstain:
                     correct = 1 if abstained else 0
                     completeness = 1.0 if abstained else 0.0
                 else:
                     facts = q.answer_facts or (q.gold_answer,)
-                    matched = sum(
-                        1
-                        for f in facts
-                        if any(tok in low_ans for tok in f.lower().split() if len(tok) >= 4)
-                    )
+                    matched = sum(1 for f in facts if _score_fact_grounding(f, ans_text))
                     completeness = round(matched / max(1, len(facts)), 4)
                     correct = 1 if (not abstained and completeness >= 0.5) else 0
                 row_rec = {
@@ -831,6 +961,7 @@ def run_layer_b_live_eval(
                     "expected_abstain": q.expected_abstain,
                     "answer_correct": correct,
                     "completeness": completeness,
+                    "synthesis_mode": synthesis_mode,
                     "cited_doc_ids": cited_doc_ids,
                     "answer_excerpt": ans_text[:2000],
                 }
@@ -852,10 +983,16 @@ def run_layer_b_live_eval(
     overall_score = round(
         sum(float(r["answer_correct"]) * float(r["completeness"]) for r in rows_out) / n, 6
     )
+    live_mlx_count = sum(
+        1
+        for r in rows_out
+        if str(r.get("synthesis_mode", "")) in {"live_base_gemma4_json", "live_qlora_json"}
+    )
     summary = {
         "scale": scale,
         "split": split,
         "queries_evaluated": len(rows_out),
+        "live_mlx_syntheses": live_mlx_count,
         "overall_score": overall_score,
         "answer_correctness": round(sum(int(r["answer_correct"]) for r in rows_out) / n, 6),
         "answer_completeness": round(sum(float(r["completeness"]) for r in rows_out) / n, 6),

@@ -11,6 +11,8 @@ from datetime import date
 from typing import Any, Final
 from uuid import UUID
 
+import psycopg
+
 from context_scout.config import ScoutSettings
 from context_scout.db.repositories import (
     ASTEdgeRecord,
@@ -629,6 +631,7 @@ class PostgresScoutGraphAdapter:
         ):
             try:
                 from context_scout.agents.preflight_gate import _embed_query_for_hybrid_rrf
+                from context_scout.agents.preflight_pkg.bound_graph_pg import RepositoryQueryError
                 from context_scout.db.repositories import PostgresRLSRepository
 
                 query_vec = _embed_query_for_hybrid_rrf(query_text)
@@ -649,6 +652,8 @@ class PostgresScoutGraphAdapter:
                     ranked_hits = [by_id[cid] for cid in ordered_ids if cid in by_id]
                     if ranked_hits:
                         return ranked_hits[:limit]
+            except (psycopg.Error, RepositoryQueryError):
+                raise
             except Exception as exc:
                 logger.debug(
                     "PG17 hybrid RRF doc search fallback (%s): %s",
@@ -679,34 +684,14 @@ class PostgresScoutGraphAdapter:
                 "implement",
                 "implementing",
                 "implementation",
-                "strategy",
-                "strategies",
-                "market",
-                "markets",
-                "stock",
-                "stocks",
                 "using",
                 "from",
                 "into",
             }
         ]
+        if not words:
+            return []
         with scoped_db_session(self.connection_manager, principal) as conn:
-            if not words:
-                rows = conn.execute(
-                    """
-                    SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
-                           market_scope, published_date, authority_weight,
-                           section_heading, contextual_header, verbatim_content,
-                           metadata_json, allowed_scopes
-                    FROM doc_chunks
-                    WHERE domain_id = %s AND is_stale = FALSE
-                    ORDER BY authority_weight DESC, doc_id ASC, chunk_id ASC
-                    LIMIT %s;
-                    """,
-                    (domain_id, limit),
-                ).fetchall()
-                return [self._row_to_doc_chunk(r) for r in rows]
-
             score_parts: list[str] = []
             where_parts: list[str] = []
             score_params: list[object] = []
@@ -735,11 +720,11 @@ class PostgresScoutGraphAdapter:
                 market_bonus_params.append(m_val)
 
             score_expr = " + ".join(score_parts) + f" + {market_bonus_sql}"
-            tsquery_str = " | ".join(words[:8])
+            tsquery_str = " OR ".join(words[:8])
 
             fts_sql = f"""
                 WITH q AS (
-                    SELECT to_tsquery('english', %s) AS tsq
+                    SELECT websearch_to_tsquery('english', %s) AS tsq
                 ),
                 candidates AS (
                     SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,

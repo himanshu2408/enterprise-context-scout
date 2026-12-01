@@ -492,14 +492,15 @@ def _compute_calibrated_relevance(
         )
     else:
         calibrated = (
-            0.50 * cos_clamped
-            + 0.30 * lex_strength
-            + 0.10 * trgm_norm
+            0.58 * cos_clamped
+            + 0.24 * lex_strength
+            + 0.08 * trgm_norm
             + 0.10 * max(0.0, min(1.0, raw_rrf_score))
             + scope_bonus
         )
     if lexical_coverage == 0.0 and bm25_score <= 0.0:
-        calibrated = min(calibrated, cos_clamped * 0.68)
+        cap_factor = 0.88 if cos_clamped >= 0.70 else 0.68
+        calibrated = min(calibrated, cos_clamped * cap_factor)
 
     auth_factor = 0.85 + 0.15 * min(2.0, max(0.0, authority_weight))
     calibrated = round(min(1.0, max(0.0, calibrated * auth_factor)), 6)

@@ -83,6 +83,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--max-layer-b-queries", type=int, default=None)
     parser.add_argument(
+        "--skip-oracle",
+        action="store_true",
+        help="Skip 50-query Exact-kNN brute-force oracle during eval-layer-a",
+    )
+    parser.add_argument(
         "--bench-admin-url",
         default=os.environ.get(
             "SCOUT_BENCH_DB_ADMIN_URL",
@@ -131,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir,
             scale=scale,
             split=split,
+            run_oracle=not args.skip_oracle,
         )
     if args.stage == "eval-layer-b" or (args.stage == "run-all" and args.with_layer_b):
         out["layer_b"] = run_layer_b_live_eval(

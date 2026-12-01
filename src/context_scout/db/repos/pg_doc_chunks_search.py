@@ -607,8 +607,12 @@ class _PgDocChunksSearchMixin:
                        )
                    END AS vec_cos,
                    COALESCE(t.title_score, 0.0) AS title_score,
-                   LEFT(d.verbatim_content, 1800) AS content_preview,
-                   d.market_scope::text AS market_scope_val
+                   LEFT(
+                       COALESCE(d.contextual_header, '') || ' ' || d.verbatim_content,
+                       2000
+                   ) AS content_preview,
+                   d.market_scope::text AS market_scope_val,
+                   d.doc_id
             FROM candidate_ids c
             JOIN doc_chunks d ON d.chunk_id = c.chunk_id
             LEFT JOIN fts_ranked f ON d.chunk_id = f.chunk_id
@@ -664,7 +668,7 @@ class _PgDocChunksSearchMixin:
             include_stale,
         )
         rows = conn.execute(query, params).fetchall()
-        scored_hits: list[tuple[float, float, float, CalibratedRankedSearchHit]] = []
+        scored_hits: list[tuple[float, float, float, str, CalibratedRankedSearchHit]] = []
         for r in rows:
             chunk_id = UUID(str(r[0]))
             doc_title = str(r[1])
@@ -678,6 +682,7 @@ class _PgDocChunksSearchMixin:
             title_score = float(str(r[9]))
             content_preview = str(r[10] or "")
             row_market_scope = str(r[11]) if r[11] is not None else None
+            doc_id_str = str(r[12])
             is_scope_mismatch = bool(
                 market_str is None
                 and inferred_markets
@@ -709,7 +714,7 @@ class _PgDocChunksSearchMixin:
                 continue
             passes_floor = (
                 (vec_cos >= 0.46 and (lexical_cov > 0.0 or not content_tokens))
-                or (vec_cos >= 0.54)
+                or (vec_cos >= 0.50)
                 or (vec_rank <= 5 and vec_cos >= 0.48)
                 or (
                     lexical_cov >= 0.34
@@ -738,6 +743,22 @@ class _PgDocChunksSearchMixin:
                 lexical_coverage=lexical_cov,
                 is_boilerplate=is_boiler,
             )
-            scored_hits.append((calibrated_score, weighted_score, auth_weight, hit))
+            scored_hits.append((calibrated_score, weighted_score, auth_weight, doc_id_str, hit))
         scored_hits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        return [item[3] for item in scored_hits[:top_k]]
+        selected: list[RankedSearchHit] = []
+        overflow: list[RankedSearchHit] = []
+        per_doc_counts: dict[str, int] = {}
+        max_primary_per_doc = 2
+        for item in scored_hits:
+            did_key = item[3]
+            cnt = per_doc_counts.get(did_key, 0)
+            if cnt < max_primary_per_doc:
+                selected.append(item[4])
+                per_doc_counts[did_key] = cnt + 1
+                if len(selected) >= top_k:
+                    break
+            else:
+                overflow.append(item[4])
+        if len(selected) < top_k and overflow:
+            selected.extend(overflow[: top_k - len(selected)])
+        return selected

@@ -239,6 +239,7 @@ class Graph1GateMixin:
             user_prompt=effective_query,
             supporting_doc_citations=supporting_doc_citations,
             normalized_rrf_score=effective_rrf_score,
+            cross_encoder_score=g1_state.get("cross_encoder_score"),
             repo=run_bound_repo,
             principal=principal,
             domain_id=val_domain,
@@ -393,6 +394,7 @@ class Graph1GateMixin:
                 user_prompt=effective_query,
                 supporting_doc_citations=supporting_doc_citations,
                 normalized_rrf_score=effective_rrf_score,
+                cross_encoder_score=g1_state.get("cross_encoder_score"),
                 repo=run_bound_repo,
                 principal=principal,
                 domain_id=val_domain,
@@ -535,7 +537,7 @@ class Graph1GateMixin:
         )
         llm_verified_sufficient = (
             pack_synth_mode in live_synth_modes
-            and raw_brief_verdict == "sufficient"
+            and raw_brief_verdict in ("sufficient", "partial")
             and bool(supporting_doc_citations)
             and final_report.citations_verified_100_pct
             and not floor_failed
@@ -543,6 +545,7 @@ class Graph1GateMixin:
         if (
             pack_facets
             and grounded_facet_count == 0
+            and partial_facet_count == 0
             and not has_direct_symbol_hit
             and not llm_verified_sufficient
         ):

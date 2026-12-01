@@ -260,6 +260,7 @@ class BoundGraphPgMixin:
         market_scope: DocumentScope | None = None,
         include_stale: bool = False,
         chunk_ids: list[UUID] | None = None,
+        max_rows: int = 5000,
     ) -> list[DocChunkRecord]:
         try:
             with self._pg_tx(principal) as conn:
@@ -285,6 +286,9 @@ class BoundGraphPgMixin:
                     )
                     query += " AND (market_scope = %s OR market_scope IS NULL)"
                     params.append(mkt_val)
+                if chunk_ids is None:
+                    query += " ORDER BY chunk_id LIMIT %s"
+                    params.append(max(1, int(max_rows)))
                 rows = conn.execute(query, tuple(params)).fetchall()
             out: list[DocChunkRecord] = []
             for r in rows:

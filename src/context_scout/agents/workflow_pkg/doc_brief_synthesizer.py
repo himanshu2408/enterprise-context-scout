@@ -445,8 +445,8 @@ class DocBriefSynthesizerMixin:
                 principal=active_principal,
                 domain_id=domain_id,
                 plan=plan,
-                per_facet_limit=6,
-                max_total=12,
+                per_facet_limit=10,
+                max_total=24,
             )
         else:
             chunks = bound_repo.search_visible_doc_chunks(
@@ -481,8 +481,16 @@ class DocBriefSynthesizerMixin:
             code_slices=[],
             domain_id=domain_id,
         )
-        # If ALL facets are not_found, abstain cleanly instead of returning unrelated chunks
-        if query_facets and all(f.status == "not_found" for f in query_facets):
+        all_facets_not_found = bool(
+            query_facets and all(f.status == "not_found" for f in query_facets)
+        )
+        can_run_live_llm = bool(
+            not has_injected_chunks
+            and not self.offline_mode
+            and (self.use_live_mlx or self.is_online())
+        )
+        # If ALL facets are not_found and no live LLM can verify semantics, abstain cleanly
+        if all_facets_not_found and not can_run_live_llm:
             return None
 
         def _finalize_kb(
@@ -500,6 +508,18 @@ class DocBriefSynthesizerMixin:
                     cit.full_section_content = _stitch_section_content(
                         chunks_by_id[cit.chunk_id], fresh_chunks
                     )
+            if (
+                mode in ("live_qlora_json", "live_base_gemma4_json")
+                and kb.sufficiency_verdict == "sufficient"
+                and not kb.missing_aspects
+                and all_facets_not_found
+            ):
+                kb.query_facets = query_facets
+                kb.missing_or_unverified_aspects = []
+                kb.missing_aspects = []
+                kb.completeness_ratio = 1.0
+                kb.synthesis_mode = mode
+                return kb
             kb.query_facets = query_facets
             kb.missing_or_unverified_aspects = list(
                 dict.fromkeys([*missing_aspects, *kb.missing_aspects])
@@ -629,6 +649,8 @@ class DocBriefSynthesizerMixin:
                         priority=priority,
                     )
                 if rag_kb is not None:
+                    if rag_kb.sufficiency_verdict == "insufficient" and all_facets_not_found:
+                        return None
                     grounded_cits = [
                         cit
                         for cit in rag_kb.verified_citations
@@ -658,6 +680,9 @@ class DocBriefSynthesizerMixin:
             and self._has_configured_live_backend()
         ):
             self._gpu_degraded_reason = "vllm_endpoint_unreachable"
+
+        if all_facets_not_found:
+            return None
 
         fallback_mode: Literal[
             "deterministic_extractive_fallback", "degraded_extractive_reranked"

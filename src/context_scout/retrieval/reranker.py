@@ -163,6 +163,15 @@ def resolve_reranker_model_spec(model_id: str) -> RerankerModelSpec:
     )
 
 
+def _logit_to_prob(raw_logit: float) -> float:
+    """Validates finite raw logit and maps strictly monotonically via sigmoid onto [0.0, 1.0]."""
+    val = float(raw_logit)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite reranker logit received: {raw_logit!r}")
+    clamped = max(-40.0, min(40.0, val))
+    return round(1.0 / (1.0 + math.exp(-clamped)), 6)
+
+
 def _normalize_score(raw_score: float) -> float:
     """Validates finite score and maps raw logits onto [0.0, 1.0]."""
     val = float(raw_score)
@@ -823,17 +832,28 @@ class SentenceTransformersRerankerProvider:
         return "sentence-transformers"
 
     def _get_model(self) -> Any:
-        cache_key = (self._model_id, self._spec.max_length)
+        eff_max_len = min(self._spec.max_length, 1024)
+        cache_key = (self._model_id, eff_max_len)
         with _CROSS_ENCODER_LOCK:
             cached = _CROSS_ENCODER_CACHE.get(cache_key)
             if cached is not None:
                 return cached
+            import torch
             from sentence_transformers import CrossEncoder
 
+            device = (
+                "mps"
+                if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+                else ("cuda" if torch.cuda.is_available() else "cpu")
+            )
+            model_kwargs = {"dtype": torch.float16} if device in {"mps", "cuda"} else None
             model = CrossEncoder(
                 self._model_id,
-                max_length=self._spec.max_length,
+                device=device,
+                max_length=eff_max_len,
                 trust_remote_code=False,
+                activation_fn=torch.nn.Identity(),
+                model_kwargs=model_kwargs,
             )
             _CROSS_ENCODER_CACHE[cache_key] = model
             return model
@@ -849,13 +869,24 @@ class SentenceTransformersRerankerProvider:
         )
         model = self._get_model()
         pairs = [(formatted, doc) for doc in docs]
-        raw_preds = model.predict(pairs)
+        try:
+            raw_preds = model.predict(pairs, batch_size=32, show_progress_bar=False)
+        except RuntimeError as exc:
+            err_l = str(exc).lower()
+            if "out of memory" in err_l or "mps" in err_l:
+                import torch
+
+                if hasattr(torch, "mps") and torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
+                raw_preds = model.predict(pairs, batch_size=8, show_progress_bar=False)
+            else:
+                raise
         scores = [float(val) for val in list(raw_preds)]
         if len(scores) != len(docs):
             raise ValueError(
                 f"CrossEncoder score mismatch: expected {len(docs)}, got {len(scores)}"
             )
-        return [_normalize_score(s) for s in scores]
+        return [_logit_to_prob(s) for s in scores]
 
     def rerank(
         self,
