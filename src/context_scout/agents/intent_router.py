@@ -386,7 +386,12 @@ def evaluate_facet_grounding(
         is_grounded = best_cohesive_hits >= 2 and coverage_ratio >= 1.0
         is_partial = not is_grounded and best_cohesive_hits >= 1 and best_hits >= 2
     else:
-        is_grounded = coverage_ratio >= 0.65 and best_cohesive_hits >= 2 and best_hits >= 2
+        min_single_source_hits = max(2, (total_terms + 2) // 3) if total_terms >= 6 else 2
+        is_grounded = (
+            coverage_ratio >= 0.65
+            and best_cohesive_hits >= 2
+            and best_hits >= min_single_source_hits
+        )
         is_partial = (
             not is_grounded
             and coverage_ratio > 0.0

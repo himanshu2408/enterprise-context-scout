@@ -545,7 +545,7 @@ class Graph1GateMixin:
         if (
             pack_facets
             and grounded_facet_count == 0
-            and partial_facet_count == 0
+            and (partial_facet_count == 0 or not llm_verified_sufficient)
             and not has_direct_symbol_hit
             and not llm_verified_sufficient
         ):

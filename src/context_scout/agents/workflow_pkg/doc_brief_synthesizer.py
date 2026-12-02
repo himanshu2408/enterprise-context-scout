@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -477,7 +478,7 @@ class DocBriefSynthesizerMixin:
 
         query_facets, missing_aspects, completeness_ratio = _evaluate_query_plan_coverage(
             plan,
-            doc_chunks=fresh_chunks,
+            doc_chunks=fresh_chunks[:15],
             code_slices=[],
             domain_id=domain_id,
         )
@@ -508,6 +509,11 @@ class DocBriefSynthesizerMixin:
                     cit.full_section_content = _stitch_section_content(
                         chunks_by_id[cit.chunk_id], fresh_chunks
                     )
+            kb.brief_title = unicodedata.normalize("NFKC", kb.brief_title)
+            kb.executive_summary = unicodedata.normalize("NFKC", kb.executive_summary)
+            kb.core_findings_and_rules = [
+                unicodedata.normalize("NFKC", r) for r in kb.core_findings_and_rules
+            ]
             if (
                 mode in ("live_qlora_json", "live_base_gemma4_json")
                 and kb.sufficiency_verdict == "sufficient"

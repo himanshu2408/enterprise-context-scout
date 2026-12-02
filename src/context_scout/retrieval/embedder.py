@@ -504,6 +504,11 @@ class LocalSemanticEmbedder:
                         try:
                             raw_embeddings = model.encode(encode_inputs, **retry_kwargs)
                         except Exception as retry_err:
+                            logger.debug(
+                                "MPS reduced-batch encode retry failed (%s): %s",
+                                type(retry_err).__name__,
+                                retry_err,
+                            )
                             last_err = retry_err
                         else:
                             retry_succeeded = True

@@ -449,7 +449,12 @@ class _PgDocChunksSearchMixin:
             (inferred_markets, inferred_markets) if market_only_query else ()
         )
         query = f"""
-            WITH scope_hint AS (
+            WITH domain_size AS (
+                SELECT COUNT(*) AS cnt FROM (
+                    SELECT 1 FROM doc_chunks WHERE domain_id = %s LIMIT 51
+                ) _ds
+            ),
+            scope_hint AS (
                 SELECT %s::text[] AS markets, %s::text AS aliases, %s::text AS nm_or
             ),
             fts_pool AS (
@@ -612,7 +617,8 @@ class _PgDocChunksSearchMixin:
                        2000
                    ) AS content_preview,
                    d.market_scope::text AS market_scope_val,
-                   d.doc_id
+                   d.doc_id,
+                   (SELECT cnt FROM domain_size) AS domain_cnt
             FROM candidate_ids c
             JOIN doc_chunks d ON d.chunk_id = c.chunk_id
             LEFT JOIN fts_ranked f ON d.chunk_id = f.chunk_id
@@ -625,6 +631,7 @@ class _PgDocChunksSearchMixin:
               AND NOT d.is_low_signal;
         """
         params: tuple[object, ...] = (
+            domain_id,
             inferred_markets,
             inferred_alias_str,
             non_market_or,
@@ -683,6 +690,7 @@ class _PgDocChunksSearchMixin:
             content_preview = str(r[10] or "")
             row_market_scope = str(r[11]) if r[11] is not None else None
             doc_id_str = str(r[12])
+            domain_cnt = int(str(r[13])) if len(r) > 13 else 100
             is_scope_mismatch = bool(
                 market_str is None
                 and inferred_markets
@@ -710,20 +718,21 @@ class _PgDocChunksSearchMixin:
                 scope_mismatch=is_scope_mismatch,
             )
 
-            if is_boiler:
-                continue
-            passes_floor = (
-                (vec_cos >= 0.46 and (lexical_cov > 0.0 or not content_tokens))
-                or (vec_cos >= 0.50)
-                or (vec_rank <= 5 and vec_cos >= 0.48)
-                or (
-                    lexical_cov >= 0.34
-                    and (vec_cos >= 0.18 or fts_score > 0.0 or title_score >= 0.18)
+            if domain_cnt > 8:
+                if is_boiler:
+                    continue
+                passes_floor = (
+                    (vec_cos >= 0.46 and (lexical_cov > 0.0 or not content_tokens))
+                    or (vec_cos >= 0.50)
+                    or (vec_rank <= 5 and vec_cos >= 0.48)
+                    or (
+                        lexical_cov >= 0.34
+                        and (vec_cos >= 0.18 or fts_score > 0.0 or title_score >= 0.18)
+                    )
+                    or (fts_score >= 0.20 and (lexical_cov >= 0.25 or vec_cos >= 0.25))
                 )
-                or (fts_score >= 0.10 and lexical_cov > 0.0)
-            )
-            if not passes_floor:
-                continue
+                if not passes_floor:
+                    continue
             if min_calibrated_score > 0.0 and calibrated_score < min_calibrated_score:
                 continue
 
@@ -743,7 +752,8 @@ class _PgDocChunksSearchMixin:
                 lexical_coverage=lexical_cov,
                 is_boilerplate=is_boiler,
             )
-            scored_hits.append((calibrated_score, weighted_score, auth_weight, doc_id_str, hit))
+            rank_key = calibrated_score if domain_cnt > 8 else weighted_score
+            scored_hits.append((rank_key, weighted_score, auth_weight, doc_id_str, hit))
         scored_hits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         selected: list[RankedSearchHit] = []
         overflow: list[RankedSearchHit] = []

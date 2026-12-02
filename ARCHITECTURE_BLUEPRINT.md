@@ -111,9 +111,9 @@ flowchart LR
 
 ---
 
-## 3. PostgreSQL 17 Schema (`23/23` Tables, Alembic `0001`–`0024`)
+## 3. PostgreSQL 17 Schema (`23/23` Tables, Alembic `0001`–`0028`)
 
-All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0024_m5_scim_indexes_and_connector_rls.py`, head `0024_m5_scim_idx_conn_rls`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `23` forward revisions `0002`–`0024`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`.
+All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0028_m8_leakproof_title_fts.py`, head `0028_m8_leakproof_title_fts`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `27` forward revisions `0002`–`0028`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`. Revisions `0025`–`0028` add `chunk_ordinal`/`is_low_signal`, nullable float32 `embedding`, `LEAKPROOF` `ts_match_vq`/`ts_match_qv`/`to_tsvector`/`textcat` for RLS-safe GIN index pushdown, concurrent `idx_doc_chunks_natural_lookup (tenant_id, domain_id, doc_id, chunk_ordinal)` and `idx_doc_chunks_title_fts`, and validated `chk_doc_chunks_nonzero_vec`.
 
 ### 3.1 Complete 23-Table Inventory (`ENABLE` + `FORCE ROW LEVEL SECURITY`)
 

@@ -13,7 +13,7 @@ Non-engineering suites (Slack, Google Drive, SharePoint) are intentionally out o
 ## 2. Operational Boundaries & Known Limits
 1. **Air-Gapped Serving:** Production deployments pre-stage `google/embeddinggemma-2` (or approved local embedders) and base LLM weights offline; `SCOUT_USE_HASH_EMBEDDINGS_FOR_TESTS` fails closed in `production`, `prod`, `staging`, and `qa`.
 2. **Container Footprint vs. GPU Specialization:** Default `api` and `worker` runtime images target `< 2.0 GiB` using the CPU PyTorch backend (`ARG TORCH_BACKEND=cpu`). GPU QLoRA distillation and `vLLM` multi-LoRA serving require installing the `gpu-train` / `cu128` extras on CUDA 12.8 nodes.
-3. **Database Schema & Migrations:** `sql/001_init_schema.sql`, `sql/002_production_enterprise_schema.sql`, `src/context_scout/db/schema.py`, and Alembic `0001..0024` maintain 23-table PostgreSQL 17 `FORCE ROW LEVEL SECURITY` parity under `NOBYPASSRLS`.
+3. **Database Schema & Migrations:** `sql/001_init_schema.sql`, `sql/002_production_enterprise_schema.sql`, `src/context_scout/db/schema.py`, and Alembic `0001..0028` maintain 23-table PostgreSQL 17 `FORCE ROW LEVEL SECURITY` parity under `NOBYPASSRLS` (with `0025`–`0028` adding `LEAKPROOF` FTS pushdown, `chunk_ordinal`, nullable float32 `embedding`, and concurrent `idx_doc_chunks_natural_lookup` & `idx_doc_chunks_title_fts`).
 4. **Remote Zoekt Multi-Tenancy:** Shared remote Zoekt shards are namespaced strictly as `{tenant_id}::{repo_name}` across search queries, reconciliation, and artifact purge operations.
 
 ## 3. Post-GA Engineering Roadmap

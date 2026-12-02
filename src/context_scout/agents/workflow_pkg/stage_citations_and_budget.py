@@ -57,8 +57,16 @@ def _build_doc_citation_span(
 
     page_id_val = meta.get("page_id")
     page_id = str(page_id_val).strip() if page_id_val is not None else None
-    if not page_id and "confluence" in source_lower:
-        page_match = re.search(r"/pages/(\d+)", source_uri)
+    is_confluence_source = (
+        "confluence" in source_lower
+        or "/wiki/spaces/" in source_lower
+        or "pageid=" in source_lower
+        or chk.doc_id.startswith("confluence:")
+    )
+    if not page_id and is_confluence_source:
+        page_match = re.search(r"/pages/(\d+)", source_uri) or re.search(
+            r"pageId=(\d+)", source_uri, re.IGNORECASE
+        )
         if page_match:
             page_id = page_match.group(1)
         elif chk.doc_id.isdigit():
@@ -66,8 +74,13 @@ def _build_doc_citation_span(
 
     ticket_key_val = meta.get("issue_key") or meta.get("ticket_key")
     ticket_key = str(ticket_key_val).strip() if ticket_key_val is not None else None
-    if not ticket_key and "jira" in source_lower:
-        issue_match = re.search(r"/issues/([A-Z][A-Z0-9_]*-\d+)", source_uri)
+    is_jira_source = (
+        "jira" in source_lower or "/browse/" in source_lower or chk.doc_id.startswith("jira:")
+    )
+    if not ticket_key and is_jira_source:
+        issue_match = re.search(r"/issues/([A-Z][A-Z0-9_]*-\d+)", source_uri) or re.search(
+            r"/browse/([A-Z][A-Z0-9_]*-\d+)", source_uri
+        )
         if issue_match:
             ticket_key = issue_match.group(1)
         else:

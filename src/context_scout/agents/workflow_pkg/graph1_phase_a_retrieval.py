@@ -362,8 +362,7 @@ class Graph1RetrievalMixin:
         is_doc_domain = (
             manifest.output_contract == "DomainKnowledgeBrief"
             or (
-                manifest.authority_rules.primary_truth_source == "document"
-                and not has_visible_code
+                manifest.authority_rules.primary_truth_source == "document" and not has_visible_code
             )
             or (domain_plugin is not None and domain_plugin.is_research_domain(domain_id))
             or auto_research_route
@@ -554,9 +553,7 @@ class Graph1RetrievalMixin:
             and max_rerank_score is not None
             and max_rerank_score >= 0.60
         ):
-            calibrated_retrieval_score = round(
-                max(calibrated_retrieval_score, max_rerank_score), 4
-            )
+            calibrated_retrieval_score = round(max(calibrated_retrieval_score, max_rerank_score), 4)
         if normalized_rrf_score is None and candidate_pointers and not stage2_hits:
             effective_rrf_score = 0.72
             calibrated_retrieval_score = 0.72
