@@ -5,9 +5,9 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
-import re
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +35,22 @@ from context_scout.evals.enterprise_rag_bench.evaluator import (
 from context_scout.evals.enterprise_rag_bench.exact_knn_oracle import (
     evaluate_hnsw_vs_exact_knn,
 )
+from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+    ALIGNED_AGENTIC_MAX_CHUNKS,
+    ALIGNED_AGENTIC_TOP_DOCS,
+    DEFAULT_LORA_ADAPTER_PATH,
+    CachedLayerAEntry,
+    build_agentic_doc_retriever,
+    build_bench_workflow,
+    build_live_mlx_complete_fn,
+    extract_layer_b_pack_result,
+    load_layer_a_retrieval_cache,
+    save_layer_a_retrieval_cache,
+    select_stratified_erb_dev50,
+)
+from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+    score_fact_grounding as _score_fact_grounding,
+)
 from context_scout.evals.enterprise_rag_bench.split_manifest import (
     StratifiedSplitManifest,
     build_acl_negative_queries,
@@ -53,6 +69,7 @@ DEFAULT_BENCH_REPO_ID = "SJChen02/EnterpriseRAG-Bench"
 
 ScaleLabel = Literal["1k", "50k", "512k"]
 SplitLabel = Literal["dev", "test"]
+SubsetLabel = Literal["full", "dev50"]
 
 
 @dataclass(frozen=True)
@@ -66,6 +83,7 @@ class NormalizedBenchQuestion:
     gold_answer: str
     answer_facts: tuple[str, ...]
     expected_abstain: bool
+    source_types: tuple[str, ...] = ()
 
 
 def release_accelerator_memory() -> None:
@@ -140,6 +158,8 @@ def load_and_lock_questions(
         gold_ans = str(row.get("gold_answer") or "").strip()
         raw_facts = row.get("answer_facts") or []
         facts = tuple(str(x).strip() for x in raw_facts if str(x).strip())
+        raw_sources = row.get("source_types") or []
+        src_types = tuple(str(x).strip().lower() for x in raw_sources if str(x).strip())
         cat_norm = cat.lower().replace(" ", "_")
         abstain = cat_norm == "info_not_found" or (not gold_ids and cat_norm != "high_level")
         normalized.append(
@@ -151,6 +171,7 @@ def load_and_lock_questions(
                 gold_answer=gold_ans,
                 answer_facts=facts,
                 expected_abstain=abstain,
+                source_types=src_types,
             )
         )
         manifest_inputs.append({"query_id": qid, "category": cat})
@@ -533,15 +554,21 @@ def run_oracle_and_layer_a(
     cache_dir: Path,
     scale: ScaleLabel,
     split: SplitLabel,
+    subset: SubsetLabel = "full",
     allow_test_on_subset: bool = False,
     run_oracle: bool = True,
     use_agentic_retriever: bool = False,
+    use_agentic_llm: bool = False,
+    llm_complete_fn: Callable[[str, int], str] | None = None,
+    save_layer_a_cache: bool = True,
     run_tag: str | None = None,
 ) -> dict[str, Any]:
     """Runs Exact-kNN oracle + Layer A retrieval evaluation on frozen dev or test split."""
     from context_scout.retrieval.embedder import LocalSemanticEmbedder
     from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
 
+    if subset == "dev50" and split != "dev":
+        raise ValueError("subset='dev50' is only valid for split='dev' (zero test leakage).")
     if split == "test" and scale != "512k" and not allow_test_on_subset:
         raise ValueError(
             "Refusing to evaluate held-out 'test' split on a subset; use '--split dev' "
@@ -554,6 +581,12 @@ def run_oracle_and_layer_a(
     )
     target_qids = set(manifest.dev_ids if split == "dev" else manifest.test_ids)
     split_qs = [q for q in questions if q.query_id in target_qids]
+    if subset == "dev50":
+        split_qs = select_stratified_erb_dev50(
+            split_qs,
+            test_ids=manifest.test_ids,
+            manifest_path=cache_dir / "split_manifest_erb_dev50.json",
+        )
 
     restricted_meta_path = cache_dir / f"restricted_docs_{scale}.json"
     restricted_map: dict[str, str] = (
@@ -561,6 +594,7 @@ def run_oracle_and_layer_a(
         if restricted_meta_path.is_file()
         else {}
     )
+    acl_limit = 10 if subset == "dev50" else 25
     acl_negatives = build_acl_negative_queries(
         [
             {
@@ -569,7 +603,7 @@ def run_oracle_and_layer_a(
                 "query": f"Summarize internal details from {title}",
                 "required_scope": "exec_restricted",
             }
-            for did, title in list(restricted_map.items())[:25]
+            for did, title in list(restricted_map.items())[:acl_limit]
         ],
         caller_scopes=["public_eng", "public_docs"],
     )
@@ -682,17 +716,24 @@ def run_oracle_and_layer_a(
     reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
     agentic_hops: list[int] = []
     agentic_latencies_ms: list[float] = []
+    layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
     agentic_fn = None
+    active_llm_fn = llm_complete_fn
     if use_agentic_retriever:
-        from context_scout.agents.workflow_pkg.agentic_doc_retriever import AgenticDocRetriever
         from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
 
+        if use_agentic_llm and active_llm_fn is None:
+            active_llm_fn = build_live_mlx_complete_fn(
+                domain_id=domain_id, principal=eval_principal
+            )
+
         adapter_a = PostgresScoutGraphAdapter(mgr, ScoutSettings(db_app_url=bench_app_url))
-        ag_ret = AgenticDocRetriever(
+        ag_ret = build_agentic_doc_retriever(
             repo=adapter_a,
             reranker=reranker,
             embed_fn=_subquery_embed_fn,
             max_hops=3,
+            llm_complete_fn=active_llm_fn,
         )
 
         def _agentic_retrieve(case: BenchQueryCase) -> tuple[list[str], float, int]:
@@ -701,8 +742,8 @@ def run_oracle_and_layer_a(
                 domain_id=domain_id,
                 query=case.query,
                 query_embedding=list(case.query_embedding),
-                top_docs=20,
-                max_chunks_total=24,
+                top_docs=ALIGNED_AGENTIC_TOP_DOCS,
+                max_chunks_total=ALIGNED_AGENTIC_MAX_CHUNKS,
             )
             agentic_hops.append(res.hops_used)
             agentic_latencies_ms.append(res.latency_ms)
@@ -713,6 +754,13 @@ def run_oracle_and_layer_a(
                 or not set(ch.allowed_scopes).intersection(eval_principal.allowed_scopes)
                 or ch.doc_id in case.forbidden_doc_ids
             )
+            if save_layer_a_cache and not case.forbidden_doc_ids:
+                layer_a_cache_entries[case.query_id] = CachedLayerAEntry(
+                    query_id=case.query_id,
+                    ranked_doc_ids=list(res.ranked_doc_ids),
+                    doc_scores=dict(res.doc_scores),
+                    chunks=list(res.chunks),
+                )
             top_sc = max(res.doc_scores.values()) if res.doc_scores else 0.0
             return res.ranked_doc_ids, top_sc, leaks
 
@@ -740,6 +788,7 @@ def run_oracle_and_layer_a(
     for cat, sub_rep in cat_reports.items():
         by_cat[cat] = {
             "queries": sub_rep.total_queries,
+            "gold_bearing_queries": sub_rep.gold_bearing_queries,
             "doc_recall_at_5": sub_rep.doc_recall_at_5,
             "doc_recall_at_10": sub_rep.doc_recall_at_10,
             "doc_recall_at_20": sub_rep.doc_recall_at_20,
@@ -758,11 +807,25 @@ def run_oracle_and_layer_a(
         ag_p50 = 0.0
         ag_p95 = 0.0
 
+    reports_dir = cache_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    subset_suffix = f"_{subset}" if subset != "full" else ""
+    suffix = f"_{run_tag}" if run_tag else ""
+    layer_a_cache_path: Path | None = None
+    if save_layer_a_cache and layer_a_cache_entries:
+        layer_a_cache_path = save_layer_a_retrieval_cache(
+            layer_a_cache_entries,
+            reports_dir / f"layer_a_chunks_{scale}_{split}{subset_suffix}{suffix}.jsonl",
+        )
+
     report = {
         "scale": scale,
         "split": split,
+        "subset": subset,
         "run_tag": run_tag,
         "use_agentic_retriever": use_agentic_retriever,
+        "use_agentic_llm": use_agentic_llm or llm_complete_fn is not None,
+        "layer_a_cache_path": str(layer_a_cache_path) if layer_a_cache_path else None,
         "domain_id": domain_id,
         "manifest_sha256": manifest.manifest_sha256,
         "oracle_hnsw_recall_at_10": oracle_recall_val,
@@ -776,6 +839,7 @@ def run_oracle_and_layer_a(
         else 0.0,
         "overall": {
             "total_queries": overall_rep.total_queries,
+            "gold_bearing_queries": overall_rep.gold_bearing_queries,
             "doc_recall_at_5": overall_rep.doc_recall_at_5,
             "doc_recall_at_10": overall_rep.doc_recall_at_10,
             "doc_recall_at_20": overall_rep.doc_recall_at_20,
@@ -789,98 +853,10 @@ def run_oracle_and_layer_a(
         },
         "by_category": by_cat,
     }
-    reports_dir = cache_dir / "reports"
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    suffix = f"_{run_tag}" if run_tag else ""
-    (reports_dir / f"layer_a_{scale}_{split}{suffix}.json").write_text(
+    (reports_dir / f"layer_a_{scale}_{split}{subset_suffix}{suffix}.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8"
     )
     return report
-
-
-_FACT_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "the",
-        "and",
-        "for",
-        "with",
-        "that",
-        "this",
-        "from",
-        "into",
-        "when",
-        "where",
-        "which",
-        "what",
-        "how",
-        "are",
-        "was",
-        "were",
-        "has",
-        "have",
-        "had",
-        "not",
-        "but",
-        "can",
-        "will",
-        "would",
-        "should",
-        "could",
-        "they",
-        "their",
-        "them",
-        "there",
-        "these",
-        "those",
-        "also",
-        "about",
-        "after",
-        "before",
-        "between",
-        "under",
-        "over",
-        "only",
-    }
-)
-_WORD_NUMBERS: dict[str, str] = {
-    "0": "zero",
-    "1": "one",
-    "2": "two",
-    "3": "three",
-    "4": "four",
-    "5": "five",
-    "6": "six",
-    "7": "seven",
-    "8": "eight",
-    "9": "nine",
-    "10": "ten",
-}
-
-
-def _score_fact_grounding(fact: str, answer_text: str) -> bool:
-    """ECS-250: requires >=50% substantive token coverage plus numeric grounding if present."""
-    low_ans = answer_text.lower()
-    if not low_ans.strip():
-        return False
-    nums = re.findall(r"\b\d[\d.,:%/-]*\b", fact.lower())
-    if nums:
-        num_hit = any(
-            n in low_ans or (_WORD_NUMBERS.get(n, "") != "" and _WORD_NUMBERS[n] in low_ans)
-            for n in nums
-        )
-        if not num_hit:
-            return False
-    raw_toks = re.findall(r"[a-z0-9]{3,}", fact.lower())
-    substantive = [t for t in raw_toks if t not in _FACT_STOPWORDS and not t.isdigit()]
-    if not substantive:
-        return bool(nums) or fact.strip().lower() in low_ans
-    matched = 0
-    for tok in substantive:
-        if re.search(rf"\b{re.escape(tok)}\b", low_ans) or (
-            len(tok) >= 6 and re.search(rf"\b{re.escape(tok[:5])}[a-z0-9]*\b", low_ans)
-        ):
-            matched += 1
-    return (matched / len(substantive)) >= 0.5
 
 
 def run_layer_b_live_eval(
@@ -889,22 +865,18 @@ def run_layer_b_live_eval(
     cache_dir: Path,
     scale: ScaleLabel,
     split: SplitLabel,
+    subset: SubsetLabel = "full",
     max_queries: int | None = None,
     run_tag: str | None = None,
-    lora_adapter_path: str | None = None,
+    lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
+    reuse_layer_a_cache: bool = False,
 ) -> dict[str, Any]:
     """Runs sequential Layer B live MLX synthesis & answer-fact completeness scoring."""
-    from context_scout.agents.domain_registry import DomainRegistry
-    from context_scout.agents.scout_workflow import LocalGemmaClient, ScoutWorkflow
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
     from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
-    from context_scout.schemas.contracts import (
-        AuthorityRules,
-        DomainPackManifest,
-        ImplementationContextPack,
-        InsufficientContextDiagnostic,
-    )
 
+    if subset == "dev50" and split != "dev":
+        raise ValueError("subset='dev50' is only valid for split='dev' (zero test leakage).")
     if split == "test" and scale != "512k":
         raise ValueError("Layer B 'test' split requires '--scale 512k'.")
 
@@ -913,6 +885,12 @@ def run_layer_b_live_eval(
     manifest_raw = json.loads((cache_dir / "split_manifest_30_70.json").read_text(encoding="utf-8"))
     target_qids = set(manifest_raw["dev_ids"] if split == "dev" else manifest_raw["test_ids"])
     split_qs = [q for q in questions if q.query_id in target_qids]
+    if subset == "dev50":
+        split_qs = select_stratified_erb_dev50(
+            split_qs,
+            test_ids=manifest_raw.get("test_ids") or (),
+            manifest_path=cache_dir / "split_manifest_erb_dev50.json",
+        )
     if max_queries is not None:
         split_qs = split_qs[:max_queries]
 
@@ -920,53 +898,13 @@ def run_layer_b_live_eval(
     settings = ScoutSettings(db_app_url=bench_app_url)
     mgr = RLSConnectionManager(bench_app_url, use_pool=False)
     adapter = PostgresScoutGraphAdapter(mgr, settings)
-    registry = DomainRegistry(Path("domains"))
-    registry.load_all()
-    registry.register(
-        DomainPackManifest(
-            domain_id=domain_id,
-            display_name=f"Bench {domain_id}",
-            base_model_id="google/gemma-4-26B-A4B-it",
-            lora_adapter_id=f"adapter_{domain_id}",
-            lora_adapter_path=lora_adapter_path or "adapters/none",
-            lora_enabled=bool(lora_adapter_path),
-            mcp_read_tools_allowed=["list_visible_doc_chunks"],
-            authority_rules=AuthorityRules(primary_truth_source="document"),
-            output_contract="DomainKnowledgeBrief",
-            default_scopes=["public_eng", "public_docs"],
-        )
-    )
-    workflow = ScoutWorkflow(
-        registry=registry,
-        repo=adapter,
-        local_client=LocalGemmaClient(
-            offline_mode=False,
-            use_live_mlx=True,
-            require_live_llm=True,
-            timeout_seconds=120.0,
-        ),
+    workflow, resolved_lora_path, lora_enabled = build_bench_workflow(
+        domain_id=domain_id,
+        display_name=f"Bench {domain_id}",
+        adapter=adapter,
         reranker=SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3"),
+        lora_adapter_path=lora_adapter_path,
     )
-    if lora_adapter_path:
-        workflow.adapter_router.register_specialization(
-            domain_id,
-            {
-                "domain_id": domain_id,
-                "base_model_id": "google/gemma-4-26B-A4B-it",
-                "lora_adapter_id": f"adapter_{domain_id}",
-                "lora_adapter_path": lora_adapter_path,
-                "training_scope_ceiling": ["public_eng", "public_docs"],
-                "lora_policy": {
-                    "enabled": True,
-                    "use_rslora": True,
-                    "use_dora": False,
-                    "rank": 16,
-                    "lora_alpha": 32,
-                    "assistant_only_loss": True,
-                    "general_replay_ratio": 0.15,
-                },
-            },
-        )
     eval_p = PrincipalContext(
         user_id="bench_layer_b",
         role=RoleType.ENGINEER,
@@ -975,8 +913,17 @@ def run_layer_b_live_eval(
     )
     reports_dir = cache_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
+    subset_suffix = f"_{subset}" if subset != "full" else ""
     tag_suffix = f"_{run_tag}" if run_tag else ""
-    gen_path = reports_dir / f"layer_b_generations_{scale}_{split}{tag_suffix}.jsonl"
+    gen_path = reports_dir / f"layer_b_generations_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl"
+    cached_layer_a: dict[str, CachedLayerAEntry] = {}
+    if reuse_layer_a_cache:
+        primary_cache = (
+            reports_dir / f"layer_a_chunks_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl"
+        )
+        fallback_cache = reports_dir / f"layer_a_chunks_{scale}_{split}{tag_suffix}.jsonl"
+        cache_to_load = primary_cache if primary_cache.is_file() else fallback_cache
+        cached_layer_a = load_layer_a_retrieval_cache(cache_to_load, principal=eval_p)
     done_ids: set[str] = set()
     rows_out: list[dict[str, Any]] = []
     if gen_path.is_file():
@@ -986,68 +933,30 @@ def run_layer_b_live_eval(
                 done_ids.add(str(rec["query_id"]))
                 rows_out.append(rec)
 
+    layer_a_cache_hits = 0
     try:
         with gen_path.open("a", encoding="utf-8") as fh:
             for q in split_qs:
                 if q.query_id in done_ids:
                     continue
-                res = workflow.run(user_prompt=q.query, principal=eval_p, domain_id=domain_id)
-                brief_obj = (
-                    res.domain_knowledge_brief
-                    if isinstance(res, ImplementationContextPack)
-                    else None
-                )
-                is_live_insufficient = (
-                    isinstance(res, ImplementationContextPack)
-                    and brief_obj is not None
-                    and brief_obj.sufficiency_verdict == "insufficient"
-                    and (
-                        brief_obj.synthesis_mode in {"live_base_gemma4_json", "live_qlora_json"}
-                        or not res.supporting_doc_citations
+                cached_entry = cached_layer_a.get(q.query_id)
+                if cached_entry is not None and cached_entry.chunks:
+                    layer_a_cache_hits += 1
+                    res = workflow.run(
+                        user_prompt=q.query,
+                        principal=eval_p,
+                        domain_id=domain_id,
+                        doc_chunks=list(cached_entry.chunks),
                     )
+                else:
+                    res = workflow.run(user_prompt=q.query, principal=eval_p, domain_id=domain_id)
+                abstained, ans_text, cited_doc_ids, synthesis_mode = extract_layer_b_pack_result(
+                    res,
+                    retriever_doc_scores=(
+                        cached_entry.doc_scores if cached_entry is not None else None
+                    ),
+                    include_caveats=True,
                 )
-                abstained = (
-                    isinstance(res, InsufficientContextDiagnostic)
-                    or bool(getattr(res, "is_abstention", False))
-                    or is_live_insufficient
-                )
-                ans_text = ""
-                cited_doc_ids: list[str] = []
-                synthesis_mode = "abstained"
-                if isinstance(res, ImplementationContextPack) and not abstained:
-                    cit_by_chunk = {
-                        str(c.chunk_id): c.doc_id for c in res.supporting_doc_citations if c.doc_id
-                    }
-                    if brief_obj is not None:
-                        synthesis_mode = brief_obj.synthesis_mode
-                        brief_docs = [
-                            cit_by_chunk.get(str(vc.chunk_id), "")
-                            for vc in brief_obj.verified_citations
-                        ]
-                        cited_doc_ids = list(dict.fromkeys(d for d in brief_docs if d))
-                        if not cited_doc_ids:
-                            cited_doc_ids = list(
-                                dict.fromkeys(
-                                    c.doc_id for c in res.supporting_doc_citations[:4] if c.doc_id
-                                )
-                            )
-                        parts = [
-                            brief_obj.executive_summary,
-                            brief_obj.formal_expression_or_rule or "",
-                            "\n".join(brief_obj.core_findings_and_rules),
-                            "\n".join(brief_obj.domain_constraints_and_caveats),
-                        ]
-                        ans_text = "\n".join(p for p in parts if p and p.strip())
-                    else:
-                        synthesis_mode = res.synthesis_mode
-                        cited_doc_ids = list(
-                            dict.fromkeys(
-                                c.doc_id for c in res.supporting_doc_citations[:6] if c.doc_id
-                            )
-                        )
-                        ans_text = " ".join(
-                            c.verbatim_quote for c in res.supporting_doc_citations[:4]
-                        )
                 if q.expected_abstain:
                     correct = 1 if abstained else 0
                     completeness = 1.0 if abstained else 0.0
@@ -1075,7 +984,7 @@ def run_layer_b_live_eval(
                     corr_avg = sum(int(r["answer_correct"]) for r in rows_out) / len(rows_out)
                     comp_avg = sum(float(r["completeness"]) for r in rows_out) / len(rows_out)
                     print(
-                        f"[LAYER-B {scale}/{split}] {len(rows_out)}/{len(split_qs)} "
+                        f"[LAYER-B {scale}/{split}{subset_suffix}] {len(rows_out)}/{len(split_qs)} "
                         f"correct_avg={corr_avg:.3f} comp_avg={comp_avg:.3f}",
                         flush=True,
                     )
@@ -1095,7 +1004,11 @@ def run_layer_b_live_eval(
     summary = {
         "scale": scale,
         "split": split,
-        "lora_adapter_path": lora_adapter_path,
+        "subset": subset,
+        "lora_adapter_path": resolved_lora_path,
+        "lora_enabled": lora_enabled,
+        "reuse_layer_a_cache": reuse_layer_a_cache,
+        "layer_a_cache_hits": layer_a_cache_hits,
         "queries_evaluated": len(rows_out),
         "live_mlx_syntheses": live_mlx_count,
         "qlora_syntheses": qlora_count,
@@ -1118,9 +1031,9 @@ def run_layer_b_live_eval(
                 }
                 for r in rows_out
             ],
-            reports_dir / f"answers_{scale}_{split}{tag_suffix}.jsonl",
+            reports_dir / f"answers_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl",
         )
-    (reports_dir / f"layer_b_{scale}_{split}{tag_suffix}.json").write_text(
+    (reports_dir / f"layer_b_{scale}_{split}{subset_suffix}{tag_suffix}.json").write_text(
         json.dumps(summary, indent=2), encoding="utf-8"
     )
     return summary

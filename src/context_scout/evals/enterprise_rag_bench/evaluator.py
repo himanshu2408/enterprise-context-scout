@@ -31,16 +31,17 @@ class LayerARetrievalReport:
     """Deterministic retrieval & ACL-isolation metrics across a held-out benchmark split."""
 
     total_queries: int
-    doc_recall_at_5: float
-    doc_recall_at_10: float
-    doc_recall_at_20: float
-    completeness_at_10: float
-    mrr: float
-    ndcg_at_10: float
-    invalid_extra_docs_avg: float
+    doc_recall_at_5: float | None
+    doc_recall_at_10: float | None
+    doc_recall_at_20: float | None
+    completeness_at_10: float | None
+    mrr: float | None
+    ndcg_at_10: float | None
+    invalid_extra_docs_avg: float | None
     abstention_precision: float
     abstention_recall: float
     cross_tenant_or_acl_leaks: int
+    gold_bearing_queries: int = 0
 
 
 def compute_cohens_kappa(labels_a: Sequence[int], labels_b: Sequence[int]) -> float:
@@ -93,21 +94,22 @@ class _CaseEvalOutcome:
 
 
 def _aggregate_outcomes(outcomes: Sequence[_CaseEvalOutcome]) -> LayerARetrievalReport:
-    pos_r5 = [o.r5 for o in outcomes if o.has_gold]
-    pos_r10 = [o.r10 for o in outcomes if o.has_gold]
-    pos_r20 = [o.r20 for o in outcomes if o.has_gold]
-    pos_comp10 = [o.comp10 for o in outcomes if o.has_gold]
-    pos_mrr = [o.mrr for o in outcomes if o.has_gold]
-    pos_ndcg10 = [o.ndcg10 for o in outcomes if o.has_gold]
-    extra_docs_counts = [o.extra_docs for o in outcomes if o.has_gold]
+    gold_outcomes = [o for o in outcomes if o.has_gold]
+    pos_r5 = [o.r5 for o in gold_outcomes]
+    pos_r10 = [o.r10 for o in gold_outcomes]
+    pos_r20 = [o.r20 for o in gold_outcomes]
+    pos_comp10 = [o.comp10 for o in gold_outcomes]
+    pos_mrr = [o.mrr for o in gold_outcomes]
+    pos_ndcg10 = [o.ndcg10 for o in gold_outcomes]
+    extra_docs_counts = [float(o.extra_docs) for o in gold_outcomes]
 
     abstain_tp = sum(o.abstain_tp for o in outcomes)
     abstain_fp = sum(o.abstain_fp for o in outcomes)
     abstain_fn = sum(o.abstain_fn for o in outcomes)
     acl_leaks = sum(o.acl_leaks for o in outcomes)
 
-    def _avg(vals: Sequence[float]) -> float:
-        return round(sum(vals) / len(vals), 6) if vals else 0.0
+    def _avg(vals: Sequence[float]) -> float | None:
+        return round(sum(vals) / len(vals), 6) if vals else None
 
     abs_prec = round(abstain_tp / max(1, abstain_tp + abstain_fp), 6)
     abs_rec = round(abstain_tp / max(1, abstain_tp + abstain_fn), 6)
@@ -119,10 +121,11 @@ def _aggregate_outcomes(outcomes: Sequence[_CaseEvalOutcome]) -> LayerARetrieval
         completeness_at_10=_avg(pos_comp10),
         mrr=_avg(pos_mrr),
         ndcg_at_10=_avg(pos_ndcg10),
-        invalid_extra_docs_avg=round(sum(extra_docs_counts) / max(1, len(extra_docs_counts)), 6),
+        invalid_extra_docs_avg=_avg(extra_docs_counts),
         abstention_precision=abs_prec,
         abstention_recall=abs_rec,
         cross_tenant_or_acl_leaks=acl_leaks,
+        gold_bearing_queries=len(gold_outcomes),
     )
 
 

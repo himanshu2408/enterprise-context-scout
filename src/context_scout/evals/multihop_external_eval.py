@@ -7,9 +7,10 @@ import json
 import random
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 
@@ -28,6 +29,19 @@ from context_scout.evals.enterprise_rag_bench.evaluator import (
     BenchQueryCase,
     evaluate_layer_a_with_breakdown,
 )
+from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+    ALIGNED_AGENTIC_MAX_CHUNKS,
+    ALIGNED_AGENTIC_TOP_DOCS,
+    DEFAULT_LORA_ADAPTER_PATH,
+    CachedLayerAEntry,
+    build_agentic_doc_retriever,
+    build_bench_workflow,
+    build_live_mlx_complete_fn,
+    extract_layer_b_pack_result,
+    load_layer_a_retrieval_cache,
+    save_layer_a_retrieval_cache,
+    select_disjoint_multihop_dev40,
+)
 from context_scout.evals.enterprise_rag_bench.hf_runner import (
     BENCH_TENANT_ID,
     release_accelerator_memory,
@@ -38,17 +52,11 @@ from context_scout.evals.enterprise_rag_bench.official_bench_exporter import (
     evaluate_answers_official_rubric,
     export_onyx_answers_jsonl,
 )
-from context_scout.schemas.contracts import (
-    AuthorityRules,
-    DomainPackManifest,
-    ImplementationContextPack,
-    InsufficientContextDiagnostic,
-    PrincipalContext,
-    RoleType,
-)
+from context_scout.schemas.contracts import PrincipalContext, RoleType
 
 MULTIHOP_DOMAIN_ID = "bench_multihop_ext"
 MULTIHOP_REPO_ID = "yixuantt/MultiHopRAG"
+MultiHopSubsetLabel = Literal["full", "dev40"]
 
 
 def _doc_id_from_article(url: str | None, title: str | None) -> str:
@@ -249,19 +257,11 @@ def ingest_multihop_rag_corpus(
     return {"domain_id": MULTIHOP_DOMAIN_ID, "docs_ingested": len(articles), "chunks": n_inserted}
 
 
-def load_or_lock_multihop_subset(
-    cache_dir: Path,
-    *,
-    per_category: int = 40,
-    seed: int = 42,
-) -> list[OfficialEvalQuestion]:
-    """Locks deterministic N=160 stratified MultiHopRAG evaluation subset."""
+def load_all_multihop_questions(cache_dir: Path) -> list[OfficialEvalQuestion]:
+    """Loads all normalized MultiHopRAG questions from MultiHopRAG.json."""
     _, q_path = download_multihop_rag(cache_dir)
     raw_qs: list[dict[str, Any]] = json.loads(q_path.read_text(encoding="utf-8"))
-    manifest_path = cache_dir / f"split_manifest_multihop_n{per_category * 4}.json"
-
-    by_id: dict[str, OfficialEvalQuestion] = {}
-    by_cat: dict[str, list[str]] = defaultdict(list)
+    out: list[OfficialEvalQuestion] = []
     for idx, row in enumerate(raw_qs):
         qid = f"mh_{idx:04d}"
         qtype = str(row.get("question_type") or "unknown").strip()
@@ -276,16 +276,34 @@ def load_or_lock_multihop_subset(
             )
         )
         is_null = qtype == "null_query" or ans.lower() == "insufficient information"
-        by_id[qid] = OfficialEvalQuestion(
-            question_id=qid,
-            question=qtext,
-            question_type=qtype,
-            gold_answer=ans,
-            answer_facts=(ans,) if ans and not is_null else (),
-            expected_doc_ids=() if is_null else exp_docs,
-            expected_abstain=is_null,
+        out.append(
+            OfficialEvalQuestion(
+                question_id=qid,
+                question=qtext,
+                question_type=qtype,
+                gold_answer=ans,
+                answer_facts=(ans,) if ans and not is_null else (),
+                expected_doc_ids=() if is_null else exp_docs,
+                expected_abstain=is_null,
+            )
         )
-        by_cat[qtype].append(qid)
+    return out
+
+
+def load_or_lock_multihop_subset(
+    cache_dir: Path,
+    *,
+    per_category: int = 40,
+    seed: int = 42,
+) -> list[OfficialEvalQuestion]:
+    """Locks deterministic N=160 stratified MultiHopRAG evaluation subset."""
+    all_questions = load_all_multihop_questions(cache_dir)
+    manifest_path = cache_dir / f"split_manifest_multihop_n{per_category * 4}.json"
+
+    by_id: dict[str, OfficialEvalQuestion] = {q.question_id: q for q in all_questions}
+    by_cat: dict[str, list[str]] = defaultdict(list)
+    for q in all_questions:
+        by_cat[q.question_type].append(q.question_id)
 
     if manifest_path.is_file():
         selected_ids: list[str] = json.loads(manifest_path.read_text(encoding="utf-8"))[
@@ -307,6 +325,25 @@ def load_or_lock_multihop_subset(
     return [by_id[qid] for qid in selected_ids if qid in by_id]
 
 
+def load_or_lock_multihop_dev40(
+    cache_dir: Path,
+    *,
+    per_category: int = 10,
+    seed: int = 42,
+) -> list[OfficialEvalQuestion]:
+    """Locks deterministic 40-question MultiHopRAG dev slice strictly disjoint from holdout-160."""
+    holdout_qs = load_or_lock_multihop_subset(cache_dir, per_category=40, seed=seed)
+    holdout_ids = {q.question_id for q in holdout_qs}
+    all_questions = load_all_multihop_questions(cache_dir)
+    return select_disjoint_multihop_dev40(
+        all_questions,
+        holdout_ids,
+        per_category=per_category,
+        seed=seed,
+        manifest_path=cache_dir / "split_manifest_multihop_dev40.json",
+    )
+
+
 def run_multihop_external_eval(
     *,
     bench_admin_url: str,
@@ -314,13 +351,16 @@ def run_multihop_external_eval(
     cache_dir: Path,
     tag: str,
     per_category: int = 40,
+    subset: MultiHopSubsetLabel = "full",
     judge_model_id: str = DEFAULT_CROSS_FAMILY_JUDGE_MODEL,
     use_agentic_retriever: bool = False,
-    lora_adapter_path: str | None = None,
+    use_agentic_llm: bool = False,
+    llm_complete_fn: Callable[[str, int], str] | None = None,
+    reuse_layer_a_cache: bool = False,
+    run_layer_b: bool = True,
+    lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
 ) -> dict[str, Any]:
     """Runs Layer A + Layer B + cross-family official rubric on unseen MultiHopRAG."""
-    from context_scout.agents.domain_registry import DomainRegistry
-    from context_scout.agents.scout_workflow import LocalGemmaClient, ScoutWorkflow
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
     from context_scout.retrieval.embedder import LocalSemanticEmbedder
     from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
@@ -330,7 +370,11 @@ def run_multihop_external_eval(
         bench_app_url=bench_app_url,
         cache_dir=cache_dir,
     )
-    questions = load_or_lock_multihop_subset(cache_dir, per_category=per_category)
+    questions = (
+        load_or_lock_multihop_dev40(cache_dir)
+        if subset == "dev40"
+        else load_or_lock_multihop_subset(cache_dir, per_category=per_category)
+    )
 
     q_cache_path = cache_dir / "query_vecs_multihop.json"
     qvecs: dict[str, list[float]] = (
@@ -371,11 +415,20 @@ def run_multihop_external_eval(
     reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
     settings = ScoutSettings(db_app_url=bench_app_url)
     adapter = PostgresScoutGraphAdapter(mgr, settings)
+    layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
+    active_llm_fn = llm_complete_fn
     agentic_fn = None
     if use_agentic_retriever:
-        from context_scout.agents.workflow_pkg.agentic_doc_retriever import AgenticDocRetriever
-
-        ag_ret = AgenticDocRetriever(repo=adapter, reranker=reranker, max_hops=3)
+        if use_agentic_llm and active_llm_fn is None:
+            active_llm_fn = build_live_mlx_complete_fn(
+                domain_id=MULTIHOP_DOMAIN_ID, principal=eval_p
+            )
+        ag_ret = build_agentic_doc_retriever(
+            repo=adapter,
+            reranker=reranker,
+            max_hops=3,
+            llm_complete_fn=active_llm_fn,
+        )
 
         def _ag_fn(case: BenchQueryCase) -> tuple[list[str], float, int]:
             r = ag_ret.retrieve(
@@ -383,8 +436,8 @@ def run_multihop_external_eval(
                 domain_id=MULTIHOP_DOMAIN_ID,
                 query=case.query,
                 query_embedding=list(case.query_embedding),
-                top_docs=20,
-                max_chunks_total=24,
+                top_docs=ALIGNED_AGENTIC_TOP_DOCS,
+                max_chunks_total=ALIGNED_AGENTIC_MAX_CHUNKS,
             )
             leaks = sum(
                 1
@@ -392,6 +445,12 @@ def run_multihop_external_eval(
                 if ch.tenant_id != eval_p.tenant_id
                 or not set(ch.allowed_scopes).intersection(eval_p.allowed_scopes)
                 or ch.doc_id in case.forbidden_doc_ids
+            )
+            layer_a_cache_entries[case.query_id] = CachedLayerAEntry(
+                query_id=case.query_id,
+                ranked_doc_ids=list(r.ranked_doc_ids),
+                doc_scores=dict(r.doc_scores),
+                chunks=list(r.chunks),
             )
             return r.ranked_doc_ids, (max(r.doc_scores.values()) if r.doc_scores else 0.0), leaks
 
@@ -408,61 +467,37 @@ def run_multihop_external_eval(
     )
     reports_dir = cache_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
+    layer_a_cache_path = reports_dir / f"multihop_{tag}_layer_a_chunks.jsonl"
+    if layer_a_cache_entries:
+        save_layer_a_retrieval_cache(layer_a_cache_entries, layer_a_cache_path)
+
     layer_a_payload = {
         "tag": tag,
+        "subset": subset,
+        "use_agentic_retriever": use_agentic_retriever,
+        "use_agentic_llm": use_agentic_llm or llm_complete_fn is not None,
+        "layer_a_cache_path": str(layer_a_cache_path) if layer_a_cache_entries else None,
         "overall": layer_a_overall.__dict__,
         "by_category": {k: v.__dict__ for k, v in layer_a_by_cat.items()},
     }
     (reports_dir / f"multihop_{tag}_layer_a.json").write_text(
         json.dumps(layer_a_payload, indent=2), encoding="utf-8"
     )
+    if not run_layer_b:
+        release_accelerator_memory()
+        return {"layer_a": layer_a_payload, "subset": subset}
 
-    registry = DomainRegistry(Path("domains"))
-    registry.load_all()
-    registry.register(
-        DomainPackManifest(
-            domain_id=MULTIHOP_DOMAIN_ID,
-            display_name="MultiHopRAG External Benchmark",
-            base_model_id="google/gemma-4-26B-A4B-it",
-            lora_adapter_id=f"adapter_{MULTIHOP_DOMAIN_ID}",
-            lora_adapter_path=lora_adapter_path or "adapters/none",
-            lora_enabled=bool(lora_adapter_path),
-            mcp_read_tools_allowed=["list_visible_doc_chunks"],
-            authority_rules=AuthorityRules(primary_truth_source="document"),
-            output_contract="DomainKnowledgeBrief",
-            default_scopes=["public_eng", "public_docs"],
-        )
-    )
-    workflow = ScoutWorkflow(
-        registry=registry,
-        repo=adapter,
-        local_client=LocalGemmaClient(
-            offline_mode=False,
-            use_live_mlx=True,
-            require_live_llm=True,
-            timeout_seconds=120.0,
-        ),
+    workflow, resolved_lora_path, lora_enabled = build_bench_workflow(
+        domain_id=MULTIHOP_DOMAIN_ID,
+        display_name="MultiHopRAG External Benchmark",
+        adapter=adapter,
         reranker=reranker,
+        lora_adapter_path=lora_adapter_path,
     )
-    if lora_adapter_path:
-        workflow.adapter_router.register_specialization(
-            MULTIHOP_DOMAIN_ID,
-            {
-                "domain_id": MULTIHOP_DOMAIN_ID,
-                "base_model_id": "google/gemma-4-26B-A4B-it",
-                "lora_adapter_id": f"adapter_{MULTIHOP_DOMAIN_ID}",
-                "lora_adapter_path": lora_adapter_path,
-                "training_scope_ceiling": ["public_eng", "public_docs"],
-                "lora_policy": {
-                    "enabled": True,
-                    "use_rslora": True,
-                    "use_dora": False,
-                    "rank": 16,
-                    "lora_alpha": 32,
-                    "assistant_only_loss": True,
-                    "general_replay_ratio": 0.15,
-                },
-            },
+    cached_layer_a: dict[str, CachedLayerAEntry] = {}
+    if reuse_layer_a_cache:
+        cached_layer_a = layer_a_cache_entries or load_layer_a_retrieval_cache(
+            layer_a_cache_path, principal=eval_p
         )
 
     raw_checkpoint_path = reports_dir / f"multihop_{tag}_raw_rows.jsonl"
@@ -474,89 +509,39 @@ def run_multihop_external_eval(
                 done_rows[str(rec["question_id"])] = rec
 
     ans_rows: list[dict[str, Any]] = []
+    layer_a_cache_hits = 0
     try:
         with raw_checkpoint_path.open("a", encoding="utf-8") as ckpt_fh:
             for q in questions:
                 if q.question_id in done_rows:
                     ans_rows.append(done_rows[q.question_id])
                     continue
-                res = workflow.run(
-                    user_prompt=q.question, principal=eval_p, domain_id=MULTIHOP_DOMAIN_ID
-                )
-                brief_obj = (
-                    res.domain_knowledge_brief
-                    if isinstance(res, ImplementationContextPack)
-                    else None
-                )
-                is_live_insufficient = (
-                    isinstance(res, ImplementationContextPack)
-                    and brief_obj is not None
-                    and brief_obj.sufficiency_verdict == "insufficient"
-                    and (
-                        brief_obj.synthesis_mode in {"live_base_gemma4_json", "live_qlora_json"}
-                        or not res.supporting_doc_citations
+                cached_entry = cached_layer_a.get(q.question_id)
+                if cached_entry is not None and cached_entry.chunks:
+                    layer_a_cache_hits += 1
+                    res = workflow.run(
+                        user_prompt=q.question,
+                        principal=eval_p,
+                        domain_id=MULTIHOP_DOMAIN_ID,
+                        doc_chunks=list(cached_entry.chunks),
                     )
+                else:
+                    res = workflow.run(
+                        user_prompt=q.question, principal=eval_p, domain_id=MULTIHOP_DOMAIN_ID
+                    )
+                abstained, ans_text, doc_ids, synthesis_mode = extract_layer_b_pack_result(
+                    res,
+                    retriever_doc_scores=(
+                        cached_entry.doc_scores if cached_entry is not None else None
+                    ),
+                    include_caveats=False,
                 )
-                abstained = (
-                    isinstance(res, InsufficientContextDiagnostic)
-                    or bool(getattr(res, "is_abstention", False))
-                    or is_live_insufficient
-                )
-                ans_text = ""
-                doc_ids: list[str] = []
-                if isinstance(res, ImplementationContextPack) and not abstained:
-                    cit_by_chunk = {
-                        str(c.chunk_id): c.doc_id for c in res.supporting_doc_citations if c.doc_id
-                    }
-                    if brief_obj is not None:
-                        doc_ids = list(
-                            dict.fromkeys(
-                                d
-                                for d in (
-                                    cit_by_chunk.get(str(vc.chunk_id), "")
-                                    for vc in brief_obj.verified_citations
-                                )
-                                if d
-                            )
-                        )
-                        if not doc_ids:
-                            doc_ids = list(
-                                dict.fromkeys(
-                                    c.doc_id for c in res.supporting_doc_citations[:4] if c.doc_id
-                                )
-                            )
-                        ans_text = "\n".join(
-                            p
-                            for p in [
-                                brief_obj.executive_summary,
-                                brief_obj.formal_expression_or_rule or "",
-                                *brief_obj.core_findings_and_rules,
-                            ]
-                            if p
-                        )
-                    else:
-                        doc_ids = list(
-                            dict.fromkeys(
-                                c.doc_id for c in res.supporting_doc_citations[:4] if c.doc_id
-                            )
-                        )
-                        ans_text = " ".join(
-                            c.verbatim_quote for c in res.supporting_doc_citations[:4]
-                        )
                 row_payload = {
                     "question_id": q.question_id,
                     "answer": ans_text,
                     "document_ids": doc_ids,
                     "abstained": abstained,
-                    "synthesis_mode": (
-                        brief_obj.synthesis_mode
-                        if brief_obj is not None
-                        else (
-                            "abstained"
-                            if abstained
-                            else getattr(res, "synthesis_mode", "extractive")
-                        )
-                    ),
+                    "synthesis_mode": synthesis_mode,
                 }
                 ans_rows.append(row_payload)
                 done_rows[q.question_id] = row_payload
@@ -576,8 +561,12 @@ def run_multihop_external_eval(
     )
     qlora_count = sum(1 for r in ans_rows if str(r.get("synthesis_mode", "")) == "live_qlora_json")
     return {
+        "subset": subset,
         "layer_a": layer_a_payload,
         "official_eval": official_rep["overall"],
-        "lora_adapter_path": lora_adapter_path,
+        "lora_adapter_path": resolved_lora_path,
+        "lora_enabled": lora_enabled,
+        "reuse_layer_a_cache": reuse_layer_a_cache,
+        "layer_a_cache_hits": layer_a_cache_hits,
         "qlora_syntheses": qlora_count,
     }
