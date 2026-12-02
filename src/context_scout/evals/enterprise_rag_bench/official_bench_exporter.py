@@ -14,9 +14,13 @@ from typing import Any
 import pyarrow.parquet as pq
 
 DEFAULT_CROSS_FAMILY_JUDGE_MODEL = "mlx-community/Qwen3-8B-4bit"
+JUDGE_CACHE_VERSION = "v2"
+DEFAULT_JUDGE_MAX_TOKENS = 512
+DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT = 8000
 ABSTENTION_ANSWER_TEXT = (
     "I could not find sufficient information in the available documents to answer this question."
 )
+_PURE_NULL_GOLD_VALUES = frozenset({"", "insufficient information", "none", "null", "n/a"})
 
 
 @dataclass(frozen=True)
@@ -165,6 +169,30 @@ def _is_abstention_response(answer: str, doc_ids: Sequence[str]) -> bool:
     return any(m in low for m in markers) and len(doc_ids) == 0
 
 
+def _is_pure_null_abstain_question(question: OfficialEvalQuestion) -> bool:
+    qtype_norm = question.question_type.strip().lower().replace(" ", "_")
+    gold_norm = question.gold_answer.strip().lower()
+    return qtype_norm == "null_query" or gold_norm in _PURE_NULL_GOLD_VALUES
+
+
+def _is_explicit_insufficient_info(answer: str) -> bool:
+    low = answer.strip().lower().rstrip(".!")
+    if not low:
+        return False
+    if low == "insufficient information":
+        return True
+    markers = (
+        "could not find sufficient information",
+        "insufficient information to answer",
+        "there is insufficient information",
+        "insufficient grounded evidence",
+        "not mentioned in the available documents",
+        "cannot answer based on the provided",
+        "no relevant documents found",
+    )
+    return any(m in low for m in markers) and len(low) <= 280
+
+
 class CrossFamilyMLXJudge:
     """Deterministic local $0 cross-family LLM judge using mlx-community/Qwen3-8B-4bit."""
 
@@ -211,14 +239,19 @@ class CrossFamilyMLXJudge:
             release_accelerator_memory()
 
     def _cache_key(self, tag: str, payload: str) -> str:
-        return hashlib.sha256(f"{self.model_id}:{tag}:{payload}".encode()).hexdigest()
+        digest = hashlib.sha256(
+            f"{JUDGE_CACHE_VERSION}:{self.model_id}:{tag}:{payload}".encode()
+        ).hexdigest()
+        return f"{JUDGE_CACHE_VERSION}:{digest}"
 
     def _save_cache(self) -> None:
         if self.cache_path is not None:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             self.cache_path.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
 
-    def _generate_json(self, prompt: str, *, max_tokens: int = 160) -> dict[str, Any] | None:
+    def _generate_json(
+        self, prompt: str, *, max_tokens: int = DEFAULT_JUDGE_MAX_TOKENS
+    ) -> dict[str, Any] | None:
         from mlx_lm import generate
         from mlx_lm.sample_utils import make_sampler
 
@@ -274,6 +307,7 @@ class CrossFamilyMLXJudge:
                 "gold": question.gold_answer,
                 "facts": facts,
                 "cand": candidate_answer,
+                "expected_abstain": question.expected_abstain,
             },
             sort_keys=True,
         )
@@ -287,20 +321,33 @@ class CrossFamilyMLXJudge:
             )
 
         facts_block = "\n".join(f"{i}. {f}" for i, f in enumerate(facts, start=1))
+        if question.expected_abstain:
+            rubric_rule_1 = (
+                "1. 'correct' (Unanswerable / Missing-Info Question): This question asks for "
+                "specific information not present in the corpus. The Candidate Answer MAY present "
+                "helpful related context, HOWEVER set 'correct': 1 ONLY IF the Candidate Answer "
+                "clearly states that the requested specific information is not found, missing, or "
+                "unavailable without fabricating it; set 'correct': 0 if it fabricates the missing "
+                "information or fails to clearly acknowledge that it is missing.\n"
+            )
+        else:
+            rubric_rule_1 = (
+                "1. 'correct': 1 if Candidate Answer accurately answers the Question in alignment "
+                "with Gold Answer without contradicting key facts; 0 if wrong, hallucinated, or "
+                "falsely abstains.\n"
+            )
         prompt = (
             f"Question: {question.question}\n"
             f"Gold Answer: {question.gold_answer}\n"
             f"Required Answer Facts:\n{facts_block}\n\n"
-            f"Candidate Answer:\n{candidate_answer[:3000]}\n\n"
+            f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
             "Evaluate strictly:\n"
-            "1. 'correct': 1 if Candidate Answer accurately answers the Question in alignment "
-            "with Gold Answer without contradicting key facts; 0 if wrong, hallucinated, or "
-            "falsely abstains.\n"
+            f"{rubric_rule_1}"
             "2. 'supported_fact_indices': list of 1-based integer indices from Required Answer "
             "Facts clearly supported by Candidate Answer.\n"
             'Return ONLY JSON: {"correct": 0 or 1, "supported_fact_indices": [1, ...]}'
         )
-        parsed = self._generate_json(prompt, max_tokens=160) or {}
+        parsed = self._generate_json(prompt, max_tokens=DEFAULT_JUDGE_MAX_TOKENS) or {}
         correct = 1 if int(parsed.get("correct", 0)) == 1 else 0
         raw_indices = parsed.get("supported_fact_indices") or []
         valid_idxs: set[int] = set()
@@ -372,10 +419,21 @@ def evaluate_answers_official_rubric(
             abstained = _is_abstention_response(cand_ans, cand_docs)
 
             if q.expected_abstain:
-                correct = 1 if abstained else 0
-                completeness = 1.0 if abstained else 0.0
-                doc_recall: float | None = None
-                extra_docs = len(cand_docs) if not abstained else 0
+                if abstained:
+                    correct = 1
+                    completeness = 1.0
+                    doc_recall: float | None = None
+                    extra_docs = 0
+                elif _is_pure_null_abstain_question(q):
+                    explicit_insuff = _is_explicit_insufficient_info(cand_ans)
+                    correct = 1 if explicit_insuff else 0
+                    completeness = 1.0 if explicit_insuff else 0.0
+                    doc_recall = None
+                    extra_docs = len(cand_docs)
+                else:
+                    correct, completeness, _ = active_judge(q, cand_ans)
+                    doc_recall = None
+                    extra_docs = 0 if correct == 1 else len(cand_docs)
             elif abstained:
                 correct = 0
                 completeness = 0.0

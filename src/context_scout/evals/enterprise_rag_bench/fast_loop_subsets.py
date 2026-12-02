@@ -1,0 +1,727 @@
+"""Deterministic zero-leakage fast-loop subsets, Layer A->B chunk cache & export helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import math
+import re
+from collections import defaultdict
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any, TypeVar
+from uuid import UUID
+
+from context_scout.db.repositories import DocChunkRecord
+from context_scout.schemas.contracts import PrincipalContext
+
+T = TypeVar("T")
+
+DEFAULT_LORA_ADAPTER_PATH = "adapters/none"
+ALIGNED_AGENTIC_TOP_DOCS = 14
+ALIGNED_AGENTIC_MAX_CHUNKS = 28
+MULTIHOP_CATEGORIES: tuple[str, ...] = (
+    "inference_query",
+    "comparison_query",
+    "temporal_query",
+    "null_query",
+)
+DEFAULT_EXPORT_DOC_RELEVANCE_FLOOR = 0.35
+DEFAULT_EXPORT_DOC_RELATIVE_FLOOR = 0.55
+DEFAULT_EXPORT_DOC_MAX_WITH_SCORES = 4
+DEFAULT_EXPORT_DOC_MAX_FALLBACK = 3
+
+_FACT_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "when",
+        "where",
+        "which",
+        "what",
+        "how",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "not",
+        "but",
+        "can",
+        "will",
+        "would",
+        "should",
+        "could",
+        "they",
+        "their",
+        "them",
+        "there",
+        "these",
+        "those",
+        "also",
+        "about",
+        "after",
+        "before",
+        "between",
+        "under",
+        "over",
+        "only",
+    }
+)
+_WORD_NUMBERS: dict[str, str] = {
+    "0": "zero",
+    "1": "one",
+    "2": "two",
+    "3": "three",
+    "4": "four",
+    "5": "five",
+    "6": "six",
+    "7": "seven",
+    "8": "eight",
+    "9": "nine",
+    "10": "ten",
+}
+
+
+def normalize_lora_adapter_path(lora_adapter_path: str | None) -> tuple[str, bool]:
+    """Returns (normalized_path, lora_enabled); defaults to disabled 'adapters/none'."""
+    cleaned = (lora_adapter_path or "").strip()
+    if not cleaned or cleaned.lower() in {"none", "adapters/none", "null", "off"}:
+        return DEFAULT_LORA_ADAPTER_PATH, False
+    return cleaned, True
+
+
+def score_fact_grounding(fact: str, answer_text: str) -> bool:
+    """ECS-250: requires >=50% substantive token coverage plus numeric grounding if present."""
+    low_ans = answer_text.lower()
+    if not low_ans.strip():
+        return False
+    nums = re.findall(r"\b\d[\d.,:%/-]*\b", fact.lower())
+    if nums:
+        num_hit = any(
+            n in low_ans or (_WORD_NUMBERS.get(n, "") != "" and _WORD_NUMBERS[n] in low_ans)
+            for n in nums
+        )
+        if not num_hit:
+            return False
+    raw_toks = re.findall(r"[a-z0-9]{3,}", fact.lower())
+    substantive = [t for t in raw_toks if t not in _FACT_STOPWORDS and not t.isdigit()]
+    if not substantive:
+        return bool(nums) or fact.strip().lower() in low_ans
+    matched = 0
+    for tok in substantive:
+        if re.search(rf"\b{re.escape(tok)}\b", low_ans) or (
+            len(tok) >= 6 and re.search(rf"\b{re.escape(tok[:5])}[a-z0-9]*\b", low_ans)
+        ):
+            matched += 1
+    return (matched / len(substantive)) >= 0.5
+
+
+def _extract_field(item: Any, *names: str) -> Any:
+    if isinstance(item, Mapping):
+        for name in names:
+            if name in item and item[name] is not None:
+                return item[name]
+        return None
+    for name in names:
+        if hasattr(item, name):
+            val = getattr(item, name)
+            if val is not None:
+                return val
+    return None
+
+
+def _extract_qid(item: Any) -> str:
+    return str(_extract_field(item, "query_id", "question_id") or "").strip()
+
+
+def _extract_category(item: Any) -> str:
+    return str(_extract_field(item, "category", "question_type") or "uncategorized").strip()
+
+
+def _extract_primary_source_type(item: Any) -> str:
+    raw = _extract_field(item, "primary_source_type", "source_types")
+    if isinstance(raw, str):
+        return raw.strip().lower() or "none"
+    if isinstance(raw, Sequence) and raw:
+        return str(raw[0]).strip().lower() or "none"
+    return "none"
+
+
+def _compute_proportional_quotas(
+    category_sizes: Mapping[str, int],
+    target_size: int,
+) -> dict[str, int]:
+    total = sum(category_sizes.values())
+    if total <= 0 or target_size <= 0:
+        return {cat: 0 for cat in category_sizes}
+    if total <= target_size:
+        return dict(category_sizes)
+
+    cats = sorted(category_sizes)
+    exact = {cat: target_size * (category_sizes[cat] / total) for cat in cats}
+    quotas = {cat: math.floor(exact[cat]) for cat in cats}
+    if len(cats) <= target_size:
+        for cat in cats:
+            if category_sizes[cat] > 0 and quotas[cat] == 0:
+                quotas[cat] = 1
+
+    allocated = sum(quotas.values())
+    if allocated < target_size:
+        remainders = sorted(
+            [cat for cat in cats if quotas[cat] < category_sizes[cat]],
+            key=lambda c: (-(exact[c] - quotas[c]), -category_sizes[c], c),
+        )
+        for cat in remainders[: target_size - allocated]:
+            quotas[cat] += 1
+    elif allocated > target_size:
+        reducible = sorted(
+            [cat for cat in cats if quotas[cat] > 1],
+            key=lambda c: (exact[c] - quotas[c], category_sizes[c], c),
+        )
+        for cat in reducible[: allocated - target_size]:
+            quotas[cat] -= 1
+    return quotas
+
+
+def select_stratified_erb_dev50(
+    dev_questions: Sequence[T],
+    *,
+    test_ids: Collection[str] | None = None,
+    target_size: int = 50,
+    manifest_path: Path | None = None,
+) -> list[T]:
+    """Selects deterministic score-blind 2-way (question_type, primary_source_type) dev-50 slice."""
+    by_qid: dict[str, T] = {}
+    ordered_dev: list[T] = []
+    for item in dev_questions:
+        qid = _extract_qid(item)
+        if not qid or qid in by_qid:
+            continue
+        by_qid[qid] = item
+        ordered_dev.append(item)
+
+    test_id_set = {str(x).strip() for x in (test_ids or ()) if str(x).strip()}
+    if test_id_set:
+        overlap = set(by_qid).intersection(test_id_set)
+        if overlap:
+            raise ValueError(
+                f"Data leakage detected: dev_questions overlaps test_ids ({sorted(overlap)[:5]})"
+            )
+
+    by_cat: dict[str, list[T]] = defaultdict(list)
+    for item in ordered_dev:
+        by_cat[_extract_category(item)].append(item)
+
+    quotas = _compute_proportional_quotas(
+        {cat: len(items) for cat, items in by_cat.items()}, target_size=target_size
+    )
+    selected: list[T] = []
+    category_counts: dict[str, int] = {}
+
+    for cat in sorted(by_cat):
+        quota = quotas.get(cat, 0)
+        if quota <= 0:
+            continue
+        by_src: dict[str, list[T]] = defaultdict(list)
+        for item in by_cat[cat]:
+            by_src[_extract_primary_source_type(item)].append(item)
+        for src in by_src:
+            by_src[src].sort(key=_extract_qid)
+        src_order = sorted(by_src, key=lambda s: (-len(by_src[s]), s))
+
+        picked: list[T] = []
+        round_idx = 0
+        while len(picked) < quota:
+            progressed = False
+            for src in src_order:
+                bucket = by_src[src]
+                if round_idx < len(bucket):
+                    picked.append(bucket[round_idx])
+                    progressed = True
+                    if len(picked) >= quota:
+                        break
+            if not progressed:
+                break
+            round_idx += 1
+        selected.extend(picked)
+        category_counts[cat] = len(picked)
+
+    selected.sort(key=_extract_qid)
+    selected_ids = [_extract_qid(item) for item in selected]
+    if test_id_set and not set(selected_ids).isdisjoint(test_id_set):
+        raise ValueError("Data leakage detected: dev50 overlaps held-out test_ids.")
+
+    if manifest_path is not None:
+        digest = hashlib.sha256(",".join(selected_ids).encode("utf-8")).hexdigest()
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "target_size": target_size,
+                    "selected_count": len(selected_ids),
+                    "category_counts": category_counts,
+                    "manifest_sha256": digest,
+                    "selected_ids": selected_ids,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    return selected
+
+
+def select_disjoint_multihop_dev40(
+    all_mh_questions: Sequence[T],
+    holdout_160_ids: Collection[str],
+    *,
+    per_category: int = 10,
+    seed: int = 42,
+    manifest_path: Path | None = None,
+) -> list[T]:
+    """Selects deterministic SHA-256 40-question MultiHopRAG dev slice disjoint from holdout-160."""
+    holdout_set = {str(x).strip() for x in holdout_160_ids if str(x).strip()}
+    by_qid: dict[str, T] = {}
+    by_cat: dict[str, list[str]] = defaultdict(list)
+    for item in all_mh_questions:
+        qid = _extract_qid(item)
+        if not qid or qid in by_qid:
+            continue
+        by_qid[qid] = item
+        if qid not in holdout_set:
+            by_cat[_extract_category(item)].append(qid)
+
+    if manifest_path is not None and manifest_path.is_file():
+        existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        existing_ids = [str(x).strip() for x in (existing.get("selected_ids") or []) if str(x)]
+        if not set(existing_ids).isdisjoint(holdout_set):
+            raise ValueError(
+                f"Existing MultiHop dev40 manifest at {manifest_path} overlaps holdout_160_ids!"
+            )
+        if existing_ids and all(qid in by_qid for qid in existing_ids):
+            return [by_qid[qid] for qid in existing_ids]
+
+    selected_ids: list[str] = []
+    category_counts: dict[str, int] = {}
+    for cat in MULTIHOP_CATEGORIES:
+        pool = by_cat.get(cat, [])
+
+        def _sort_key(qid: str, cat_name: str = cat) -> str:
+            return hashlib.sha256(f"{seed}:mh_dev40:{cat_name}:{qid}".encode()).hexdigest()
+
+        ordered = sorted(pool, key=_sort_key)
+        chosen = ordered[:per_category]
+        selected_ids.extend(chosen)
+        category_counts[cat] = len(chosen)
+
+    if not set(selected_ids).isdisjoint(holdout_set):
+        raise ValueError("Data leakage detected: multihop dev40 overlaps holdout_160_ids.")
+
+    if manifest_path is not None:
+        digest = hashlib.sha256(",".join(selected_ids).encode("utf-8")).hexdigest()
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "seed": seed,
+                    "per_category": per_category,
+                    "holdout_excluded_count": len(holdout_set),
+                    "category_counts": category_counts,
+                    "manifest_sha256": digest,
+                    "selected_ids": selected_ids,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    return [by_qid[qid] for qid in selected_ids]
+
+
+def select_export_document_ids(
+    *,
+    abstained: bool,
+    verified_citation_doc_ids: Sequence[str],
+    supporting_doc_ids: Sequence[str],
+    retriever_doc_scores: Mapping[str, float] | None = None,
+    relevance_floor: float = DEFAULT_EXPORT_DOC_RELEVANCE_FLOOR,
+    relative_floor_ratio: float = DEFAULT_EXPORT_DOC_RELATIVE_FLOOR,
+    max_docs_with_scores: int = DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
+    max_docs_without_scores: int = DEFAULT_EXPORT_DOC_MAX_FALLBACK,
+) -> list[str]:
+    """Selects non-abstained export document_ids from verified citations + confident evidence."""
+    if abstained:
+        return []
+
+    verified = list(dict.fromkeys(str(d).strip() for d in verified_citation_doc_ids if str(d)))
+    supporting = list(dict.fromkeys(str(d).strip() for d in supporting_doc_ids if str(d)))
+    out: list[str] = list(verified)
+    seen = set(out)
+
+    if retriever_doc_scores:
+        valid_scores = {
+            str(did).strip(): float(sc)
+            for did, sc in retriever_doc_scores.items()
+            if str(did).strip()
+        }
+        if valid_scores:
+            top_score = max(valid_scores.values())
+            threshold = max(relevance_floor, relative_floor_ratio * top_score)
+            cap = max(max_docs_with_scores, len(verified))
+            # Prefer docs actually fed into the synthesis pack, ordered by calibrated score.
+            candidate_pool = supporting or list(valid_scores)
+            ranked_candidates = sorted(
+                candidate_pool,
+                key=lambda did: valid_scores.get(did, -1.0),
+                reverse=True,
+            )
+            for did in ranked_candidates:
+                if len(out) >= cap:
+                    break
+                if did in seen:
+                    continue
+                if valid_scores.get(did, 0.0) >= threshold:
+                    out.append(did)
+                    seen.add(did)
+            if out:
+                return out
+
+    cap_fallback = max(max_docs_without_scores, len(verified))
+    for did in supporting:
+        if len(out) >= cap_fallback:
+            break
+        if did not in seen:
+            out.append(did)
+            seen.add(did)
+    return out
+
+
+def build_agentic_doc_retriever(
+    *,
+    repo: Any,
+    reranker: Any | None = None,
+    embed_fn: Callable[[str], list[float]] | None = None,
+    max_hops: int = 3,
+    llm_complete_fn: Callable[[str, int], str] | None = None,
+) -> Any:
+    """Instantiates AgenticDocRetriever, forwarding llm_complete_fn when supported."""
+    from context_scout.agents.workflow_pkg.agentic_doc_retriever import AgenticDocRetriever
+
+    kwargs: dict[str, Any] = {
+        "repo": repo,
+        "reranker": reranker,
+        "embed_fn": embed_fn,
+        "max_hops": max_hops,
+    }
+    sig = inspect.signature(AgenticDocRetriever.__init__)
+    accepts_llm = "llm_complete_fn" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_llm and llm_complete_fn is not None:
+        kwargs["llm_complete_fn"] = llm_complete_fn
+    return AgenticDocRetriever(**kwargs)
+
+
+@dataclass(frozen=True)
+class CachedLayerAEntry:
+    """Persisted Layer A retrieval outputs reused by streamlined Gear-2 Layer B."""
+
+    query_id: str
+    ranked_doc_ids: list[str]
+    doc_scores: dict[str, float]
+    chunks: list[DocChunkRecord]
+
+
+def serialize_doc_chunk(chunk: DocChunkRecord) -> dict[str, Any]:
+    """Serializes DocChunkRecord for Layer A->B fast-loop cache (omits raw float vectors)."""
+    return {
+        "chunk_id": str(chunk.chunk_id),
+        "tenant_id": str(chunk.tenant_id),
+        "domain_id": chunk.domain_id,
+        "doc_id": chunk.doc_id,
+        "doc_title": chunk.doc_title,
+        "source_uri": chunk.source_uri,
+        "market_scope": str(chunk.market_scope) if chunk.market_scope is not None else None,
+        "published_date": chunk.published_date.isoformat() if chunk.published_date else None,
+        "authority_weight": float(chunk.authority_weight),
+        "section_heading": chunk.section_heading,
+        "contextual_header": chunk.contextual_header,
+        "verbatim_content": chunk.verbatim_content,
+        "metadata_json": dict(chunk.metadata_json),
+        "allowed_scopes": list(chunk.allowed_scopes),
+        "source_type": chunk.source_type,
+        "version_str": chunk.version_str,
+        "is_stale": bool(chunk.is_stale),
+        "stale_reason": chunk.stale_reason,
+        "embedding_space_id": chunk.embedding_space_id,
+        "chunk_ordinal": int(chunk.chunk_ordinal),
+        "is_low_signal": bool(chunk.is_low_signal),
+    }
+
+
+def deserialize_doc_chunk(raw: Mapping[str, Any]) -> DocChunkRecord:
+    """Reconstructs a DocChunkRecord from serialized JSONL cache data."""
+    pub_raw = raw.get("published_date")
+    pub_date = date.fromisoformat(str(pub_raw)) if pub_raw else None
+    raw_meta = raw.get("metadata_json")
+    meta_dict: dict[str, object] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    return DocChunkRecord(
+        chunk_id=UUID(str(raw["chunk_id"])),
+        tenant_id=UUID(str(raw["tenant_id"])),
+        domain_id=str(raw["domain_id"]),
+        doc_id=str(raw["doc_id"]),
+        doc_title=str(raw["doc_title"]),
+        source_uri=str(raw["source_uri"]),
+        market_scope=str(raw["market_scope"]) if raw.get("market_scope") is not None else None,
+        published_date=pub_date,
+        authority_weight=float(raw.get("authority_weight", 1.0)),
+        section_heading=str(raw.get("section_heading", "")),
+        contextual_header=str(raw.get("contextual_header", "")),
+        verbatim_content=str(raw.get("verbatim_content", "")),
+        metadata_json=meta_dict,
+        allowed_scopes=[str(s) for s in (raw.get("allowed_scopes") or [])],
+        embedding=[],
+        source_type=str(raw.get("source_type", "enterprise_doc")),
+        version_str=str(raw.get("version_str", "1")),
+        is_stale=bool(raw.get("is_stale", False)),
+        stale_reason=str(raw["stale_reason"]) if raw.get("stale_reason") is not None else None,
+        embedding_space_id=str(raw.get("embedding_space_id", "embeddinggemma-2-768")),
+        chunk_ordinal=int(raw.get("chunk_ordinal", 0)),
+        is_low_signal=bool(raw.get("is_low_signal", False)),
+    )
+
+
+def save_layer_a_retrieval_cache(
+    entries: Mapping[str, CachedLayerAEntry],
+    cache_path: Path,
+) -> Path:
+    """Writes per-query Layer A retrieved chunks and doc_scores to JSONL for Gear-2 reuse."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with cache_path.open("w", encoding="utf-8") as fh:
+        for qid in sorted(entries):
+            entry = entries[qid]
+            payload = {
+                "query_id": entry.query_id,
+                "ranked_doc_ids": list(entry.ranked_doc_ids),
+                "doc_scores": {str(k): float(v) for k, v in entry.doc_scores.items()},
+                "chunks": [serialize_doc_chunk(c) for c in entry.chunks],
+            }
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return cache_path
+
+
+def load_layer_a_retrieval_cache(
+    cache_path: Path,
+    *,
+    principal: PrincipalContext,
+) -> dict[str, CachedLayerAEntry]:
+    """Loads Layer A chunk cache while enforcing principal tenant & scope visibility."""
+    if not cache_path.is_file():
+        return {}
+    allowed_set = set(principal.allowed_scopes)
+    out: dict[str, CachedLayerAEntry] = {}
+    for line in cache_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        qid = str(rec.get("query_id") or "").strip()
+        if not qid:
+            continue
+        raw_chunks = rec.get("chunks") or []
+        visible_chunks: list[DocChunkRecord] = []
+        for raw_c in raw_chunks:
+            ch = deserialize_doc_chunk(raw_c)
+            if ch.tenant_id != principal.tenant_id:
+                continue
+            if not set(ch.allowed_scopes).intersection(allowed_set):
+                continue
+            visible_chunks.append(ch)
+        visible_doc_ids = {c.doc_id for c in visible_chunks}
+        raw_scores = rec.get("doc_scores") or {}
+        doc_scores = {
+            str(k): float(v)
+            for k, v in raw_scores.items()
+            if not visible_doc_ids or str(k) in visible_doc_ids
+        }
+        ranked = [
+            str(d)
+            for d in (rec.get("ranked_doc_ids") or [])
+            if not visible_doc_ids or str(d) in visible_doc_ids
+        ]
+        out[qid] = CachedLayerAEntry(
+            query_id=qid,
+            ranked_doc_ids=ranked,
+            doc_scores=doc_scores,
+            chunks=visible_chunks,
+        )
+    return out
+
+
+def build_live_mlx_complete_fn(
+    *,
+    domain_id: str,
+    principal: PrincipalContext,
+) -> Callable[[str, int], str]:
+    """Creates a live local MLX completion callback for AgenticDocRetriever."""
+    from context_scout.agents.scout_workflow import LocalGemmaClient
+
+    client = LocalGemmaClient(
+        offline_mode=False,
+        use_live_mlx=True,
+        require_live_llm=True,
+        timeout_seconds=120.0,
+    )
+
+    def _complete(prompt: str, max_tokens: int = 256) -> str:
+        return str(
+            client._call_in_process_mlx(
+                prompt,
+                domain_id=domain_id,
+                max_tokens=max_tokens,
+                principal=principal,
+            )
+        )
+
+    return _complete
+
+
+def build_bench_workflow(
+    *,
+    domain_id: str,
+    display_name: str,
+    adapter: Any,
+    reranker: Any,
+    lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
+) -> tuple[Any, str, bool]:
+    """Builds a benchmark ScoutWorkflow with LoRA disabled unless explicitly configured."""
+    from context_scout.agents.domain_registry import DomainRegistry
+    from context_scout.agents.scout_workflow import LocalGemmaClient, ScoutWorkflow
+    from context_scout.schemas.contracts import AuthorityRules, DomainPackManifest
+
+    resolved_lora_path, lora_enabled = normalize_lora_adapter_path(lora_adapter_path)
+    registry = DomainRegistry(Path("domains"))
+    registry.load_all()
+    registry.register(
+        DomainPackManifest(
+            domain_id=domain_id,
+            display_name=display_name,
+            base_model_id="google/gemma-4-26B-A4B-it",
+            lora_adapter_id=f"adapter_{domain_id}",
+            lora_adapter_path=resolved_lora_path,
+            lora_enabled=lora_enabled,
+            mcp_read_tools_allowed=["list_visible_doc_chunks"],
+            authority_rules=AuthorityRules(primary_truth_source="document"),
+            output_contract="DomainKnowledgeBrief",
+            default_scopes=["public_eng", "public_docs"],
+        )
+    )
+    workflow = ScoutWorkflow(
+        registry=registry,
+        repo=adapter,
+        local_client=LocalGemmaClient(
+            offline_mode=False,
+            use_live_mlx=True,
+            require_live_llm=True,
+            timeout_seconds=120.0,
+        ),
+        reranker=reranker,
+    )
+    if lora_enabled:
+        workflow.adapter_router.register_specialization(
+            domain_id,
+            {
+                "domain_id": domain_id,
+                "base_model_id": "google/gemma-4-26B-A4B-it",
+                "lora_adapter_id": f"adapter_{domain_id}",
+                "lora_adapter_path": resolved_lora_path,
+                "training_scope_ceiling": ["public_eng", "public_docs"],
+                "lora_policy": {
+                    "enabled": True,
+                    "use_rslora": True,
+                    "use_dora": False,
+                    "rank": 16,
+                    "lora_alpha": 32,
+                    "assistant_only_loss": True,
+                    "general_replay_ratio": 0.15,
+                },
+            },
+        )
+    return workflow, resolved_lora_path, lora_enabled
+
+
+def extract_layer_b_pack_result(
+    res: Any,
+    *,
+    retriever_doc_scores: Mapping[str, float] | None = None,
+    include_caveats: bool = True,
+) -> tuple[bool, str, list[str], str]:
+    """Extracts (abstained, answer_text, document_ids, synthesis_mode) from workflow output."""
+    from context_scout.schemas.contracts import (
+        ImplementationContextPack,
+        InsufficientContextDiagnostic,
+    )
+
+    brief_obj = res.domain_knowledge_brief if isinstance(res, ImplementationContextPack) else None
+    is_live_insufficient = (
+        isinstance(res, ImplementationContextPack)
+        and brief_obj is not None
+        and brief_obj.sufficiency_verdict == "insufficient"
+        and (
+            brief_obj.synthesis_mode in {"live_base_gemma4_json", "live_qlora_json"}
+            or not res.supporting_doc_citations
+        )
+    )
+    abstained = (
+        isinstance(res, InsufficientContextDiagnostic)
+        or bool(getattr(res, "is_abstention", False))
+        or is_live_insufficient
+    )
+    if abstained or not isinstance(res, ImplementationContextPack):
+        return True, "", [], "abstained"
+
+    cit_by_chunk = {str(c.chunk_id): c.doc_id for c in res.supporting_doc_citations if c.doc_id}
+    supporting_doc_ids = list(
+        dict.fromkeys(c.doc_id for c in res.supporting_doc_citations if c.doc_id)
+    )
+    known_doc_ids = set(supporting_doc_ids) | set(cit_by_chunk.values())
+    synthesis_mode: str
+    if brief_obj is not None:
+        synthesis_mode = str(brief_obj.synthesis_mode)
+        verified_docs = [
+            cit_by_chunk.get(str(vc.chunk_id), "")
+            or (vc.doc_id if vc.doc_id in known_doc_ids else "")
+            for vc in brief_obj.verified_citations
+        ]
+        doc_ids = select_export_document_ids(
+            abstained=False,
+            verified_citation_doc_ids=verified_docs,
+            supporting_doc_ids=supporting_doc_ids,
+            retriever_doc_scores=retriever_doc_scores,
+        )
+        parts = [
+            brief_obj.executive_summary,
+            brief_obj.formal_expression_or_rule or "",
+            "\n".join(brief_obj.core_findings_and_rules),
+        ]
+        if include_caveats:
+            parts.append("\n".join(brief_obj.domain_constraints_and_caveats))
+        ans_text = "\n".join(p for p in parts if p and p.strip())
+    else:
+        synthesis_mode = res.synthesis_mode
+        doc_ids = select_export_document_ids(
+            abstained=False,
+            verified_citation_doc_ids=[],
+            supporting_doc_ids=supporting_doc_ids,
+            retriever_doc_scores=retriever_doc_scores,
+        )
+        ans_text = " ".join(c.verbatim_quote for c in res.supporting_doc_citations[:4])
+    return False, ans_text, doc_ids, synthesis_mode
