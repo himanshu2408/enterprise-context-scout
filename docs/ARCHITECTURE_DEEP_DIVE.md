@@ -127,3 +127,11 @@ flowchart LR
   - `error`: Emits structured guardrail, auth, or runtime errors.
 - **`GET /api/v1/health` (`src/context_scout/api/routes/health.py`):** Probes live PostgreSQL 17 connectivity, `AdapterPool` integrity, `lora_enabled` slot count, host CPU/memory hardware profile, and active runtime mode.
 - **Dark React Workbench (`web-ui/`):** Strict TypeScript (`"strict": true`, zero `any`) dark-mode UI (`#0B0E14` / `#111620`) driven entirely by `/api/v1/workspace-config` and `/api/v1/scout/stream`—no mock stream fallbacks in production components.
+
+---
+
+## 6. Tier-1 Agentic Multi-Hop Recall, Official Evaluation & Disjoint `rsLoRA`+DPO (`PR #89` / `PR #3`)
+
+- **`AgenticDocRetriever` (`src/context_scout/agents/workflow_pkg/agentic_doc_retriever.py`):** Bounded iterative retrieval (`max_hops=3`) executing single-round-trip HNSW + `<=6` `websearch_to_tsquery` `UNION ALL` candidate pooling (`fetch_agentic_candidate_pool`), deterministic cross-document reference extraction (`[A-Z]{2,10}-\d+`, `#PR`, URLs, thread/parent links), `FORCE RLS` sibling-window hydration (`fetch_doc_chunk_windows` on `idx_doc_chunks_natural_lookup`), `BAAI/bge-reranker-v2-m3` length-sorted cross-encoding, and 3-way `(CE, Vec, Lex)` score fusion.
+- **Official Onyx Parity & Cross-Family Local Judge (`official_bench_exporter.py`, `multihop_external_eval.py`):** Exports Onyx `answers.jsonl` and scores `Overall = mean(correct * completeness)` using an independent cross-family local judge (`mlx-community/Qwen3-8B-4bit`, never Gemma judging Gemma) on both `EnterpriseRAG-Bench` `512k` (`dev` `N=150`, `test` `N=350`) and unseen `yixuantt/MultiHopRAG` (`N=160`).
+- **Disjoint `rsLoRA` + Precomputed-Ref DPO (`public_corpus_streamer.py`, `mlx_dpo_and_rslora.py`):** Streams `34` real public RFCs/architecture docs under `TENANT_TRAIN_ID` (`0` SHA-256 overlap across `512,571` held-out docs and `3,056` questions), fixes `ECS-264` (`alpha/sqrt(r)=8.0`), precomputes frozen-base DPO reference log-probs in a single `~15 GB` model load (`28.32 GB` peak), and verifies `0/10` canary leaks, lifting `512k test` `Qwen3-8B` official `overall_score` from `0.2839` -> `0.4754` (`PR #89`) -> **`0.5365`** (`PR #3`, `+89.0%` rel).

@@ -21,7 +21,7 @@
   "use_rslora": true,
   "use_dora": false,
   "trust_remote_code": false,
-  "scaling": 2.0,
+  "scaling": 8.0,
   "num_experts": 128,
   "is_moe": true,
   "bias": "none",
@@ -29,7 +29,7 @@
   "num_layers": 4,
   "lora_parameters": {
     "rank": 16,
-    "scale": 2.0,
+    "scale": 8.0,
     "dropout": 0.0,
     "keys": [
       "self_attn.q_proj",

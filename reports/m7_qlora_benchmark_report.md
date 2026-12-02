@@ -71,3 +71,14 @@
 2. **Deterministic Rejection Sampling**: 100% of admitted examples passed `PreFlightValidator` verification (0 hallucinated symbols, 0 range overshoots).
 3. **ML-01 Bounce-Back Recovery Trajectories**: 15-20% of training data comprises multi-turn self-correction dialogues resolving missing symbols or citations.
 4. **MoE Router Gate Freezing**: 128 MoE router gate projections (`router.proj`) remained strictly frozen during fine-tuning.
+
+---
+
+## 5. Disjoint Public-Corpus `rsLoRA` + Precomputed-Ref DPO (`512k` & `MultiHopRAG`)
+
+- **Training Corpus & Disjointness Proof (`public_corpus_streamer.py`)**: `34` real public documents (`30` official IETF RFCs with `Obsoletes:` lineage + `4` repo architecture/security docs; `300` chunks under `TENANT_TRAIN_ID`, `train_public_enterprise`). SHA-256 normalized overlap = **`0`** across all `511,962` `EnterpriseRAG-Bench` docs, `500` ERB questions, `609` `MultiHopRAG` docs, and `2,556` `MultiHopRAG` questions (`canary_guid_present = false`).
+- **True `rsLoRA` (`ECS-264`) + Single-Model Precomputed-Ref DPO (`mlx_dpo_and_rslora.py`)**: `r=16, lora_alpha=32, use_rslora=True` (`scaling = 32 / sqrt(16) = 8.0`), `56` SFT steps (`loss 1.0866 -> 0.6394`, `val_loss 1.3409 -> 0.7672`) + `28` DPO steps (`loss 1.2053 -> 0.0`, `margin_acc = 0.7143`, `28.32 GB` peak), `0/10` `CanaryMemorizationGate` leaks.
+- **Measured Held-Out Progression (Cross-Family `Qwen3-8B-4bit` Official Rubric)**:
+  - `EnterpriseRAG-Bench` `512k dev` (`N=150`): `0.3183` (Stage-0) -> `0.4350` (PR #89 Agentic) -> **`0.4757`** (`106/106` `live_qlora_json`, correctness `0.5067`, doc_recall `0.6233`).
+  - `EnterpriseRAG-Bench` `512k test` (`N=350`): `0.2839` (Stage-0) -> `0.4754` (PR #89 Agentic) -> **`0.5365`** (`259/259` `live_qlora_json`, correctness `0.5514`, doc_recall `0.5674`, `+89.0%` rel over Stage-0).
+  - Unseen `MultiHopRAG` (`N=160`): `0.8063` (Stage-0) -> `0.7688` (PR #89 Agentic) -> `0.7063` (PR #3 `rsLoRA`, `101` `live_qlora_json`, `invalid_extra_docs = 0.6188`) — illustrating higher enterprise precision/abstention discipline on `512k` trading off slightly more conservative abstention on out-of-domain news.

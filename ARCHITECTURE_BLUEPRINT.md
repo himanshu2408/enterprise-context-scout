@@ -204,7 +204,7 @@ Cross-encoder reranking applies recency/version-supersession penalties (ensuring
 
 ### 5.3 3-Graph `google-adk` Orchestrator & Deterministic Pre-Flight Gate
 1. **Graph 0 (`SessionCompactor`):** Compacts multi-turn session history persisted in `scout_sessions` under `FORCE RLS` and invalidates stale slices when `git_commit_sha` drifts.
-2. **Graph 1 (Federated Retrieval & Synthesis):** Probes authorized `domains/<id>/domain.yaml` packs, executes 5-pillar retrieval, routes via `AdapterRouter` (`OWASP ASI06`), and synthesizes structured pointers/briefs with `sufficiency_verdict` and per-facet grounding.
+2. **Graph 1 (Federated Retrieval & Synthesis):** Probes authorized `domains/<id>/domain.yaml` packs, executes 5-pillar retrieval (including bounded `max_hops=3` `AgenticDocRetriever` with `FORCE RLS` sibling-window hydration via `fetch_doc_chunk_windows`, non-starving `UNION ALL` FTS+HNSW candidate pooling via `fetch_agentic_candidate_pool`, exact lexical search via `search_doc_chunks_lexical_exact`, and 3-way `(CE, Vec, Lex)` fusion), routes via `AdapterRouter` (`OWASP ASI06`), and synthesizes structured pointers/briefs with `sufficiency_verdict`, chronological conflict headers, 1-shot JSON-repair retry, and per-facet grounding.
 3. **Graph 2 (`PreFlightValidator` & `ClaimVerifier`):** Deterministically checks AST symbol resolution, prompt identifier partitioning, Normalized RRF threshold (`>= 0.55` / `0.65` or cross-encoder `>= 0.60`), NFKC verbatim citation overlap (`>= 0.98`, fail-closed on missing `chunk_id`), freshness, and facet coverage. Failed drafts trigger `1` local `$0` bounce-back retry; unresolved drafts terminate cleanly with `InsufficientContextDiagnostic(paid_tokens_spent=0)`.
 
 ---
@@ -215,7 +215,7 @@ Cross-encoder reranking applies recency/version-supersession penalties (ensuring
 2. **Declarative Domain Packs (`domains/`):** Four shipped domain-neutral packs (`code_architecture_scout`, `data_engineering_scout`, `enterprise_docs_scout`, `polyglot_unseen_v2`) plus `custom_json_contract` archetype compiled by `SpecializationCompiler` from `domain.yaml`, `specialization.yaml`, `glossary.yaml`, and `schema.json`.
 3. **ACL-Safe `rsLoRA` Invariants (`OWASP ASI06` & `vllm#12174`):**
    - `use_rslora=True`, `use_dora=False`, `rank in {8, 16, 32}`, `assistant_only_loss=True`, frozen MoE router gates & Mamba SSM states.
-   - Ceiling-bounded `TeacherDistiller` v2 against live PG17 `FORCE RLS`, 3-way SHA-256 disjoint `train`/`valid`/`eval` splits (with holdout module-group isolation), `15%` general replay buffer, and `CanaryMemorizationGate` (`0/10` canary extraction).
+   - Ceiling-bounded `TeacherDistiller` v2 and `public_corpus_streamer.py` (`TENANT_TRAIN_ID`) against live PG17 `FORCE RLS`, 3-way SHA-256 disjoint `train`/`valid`/`eval` splits + `corpus_disjointness_proof.json` (`0` overlap with `EnterpriseRAG-Bench` & `MultiHopRAG`), `15%` general replay buffer, `rsLoRA` (`alpha/sqrt(r)=8.0`) + single-model precomputed-reference DPO (`mlx_dpo_and_rslora.py`), and `CanaryMemorizationGate` (`0/10` canary extraction).
    - `AdapterRouter` routes to a LoRA cartridge **only** when `set(training_scope_ceiling).issubset(set(principal.allowed_scopes))` within the matching `tenant_id`; otherwise routes strictly to the frozen base model (`lora_request=None`).
    - Per-pod `AdapterSyncSidecar` verifies SHA-256 digests and Cosign bundles from `gs://` or `s3://` and manages atomic vLLM multi-LoRA load/unload/rollback.
 

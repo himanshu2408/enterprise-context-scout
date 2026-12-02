@@ -926,7 +926,7 @@ class PostgresScoutGraphAdapter:
 
         repo = PostgresRLSRepository()
         with scoped_db_session(self.connection_manager, principal) as conn:
-            conn.execute("SET LOCAL statement_timeout = '15000';")
+            conn.execute("SET LOCAL statement_timeout = '60000';")
             return repo.search_doc_chunks_lexical_exact(
                 conn=conn,
                 domain_id=domain_id,
@@ -991,7 +991,7 @@ class PostgresScoutGraphAdapter:
 
         repo = PostgresRLSRepository()
         with scoped_db_session(self.connection_manager, principal) as conn:
-            conn.execute("SET LOCAL statement_timeout = '30000';")
+            conn.execute("SET LOCAL statement_timeout = '60000';")
             conn.execute("SET LOCAL hnsw.ef_search = '200';")
             conn.execute("SET LOCAL hnsw.max_scan_tuples = '80000';")
             return repo.fetch_agentic_candidate_pool(

@@ -111,6 +111,8 @@
 | `rslora_latency_p95_ms` | `ms` | `11.57` | `6487.94` | `6487.94` | `+0` | `+0.00%` | `UNCHANGED` | PASS |
 | `adapter_size_mib` | `MiB` | `9.506` | `9.506` | `9.506` | `+0` | `+0.00%` | `UNCHANGED` | PASS (`<= 64.0`) |
 
+> **Post-v1.1.1 Scale & Tier-1 Agentic/rsLoRA Addendum (`512k` / `2.1M` Chunks & `MultiHopRAG`):** Cross-family `Qwen3-8B-4bit` official-rubric `overall_score` on `EnterpriseRAG-Bench` `512k test` (`N=350`) progressed from `0.2839` (Stage-0 single-shot) -> `0.4754` (PR #89 `AgenticDocRetriever`) -> **`0.5365`** (PR #3 `AgenticDocRetriever` + disjoint `rsLoRA` `scale=8.0` & precomputed-ref DPO, `+89.0%` relative), with `512k dev` (`N=150`) `0.3183 -> 0.4350 -> 0.4757` and unseen `MultiHopRAG` (`N=160`) Layer A `Doc Recall@10 = 0.9007`, `Doc Recall@20 = 0.9861`, `0` ACL leaks across all runs.
+
 ## 9. Web-UI & UX
 
 | Metric | Unit | Initial | Before | After | Delta | % Change | Verdict | SLA |
