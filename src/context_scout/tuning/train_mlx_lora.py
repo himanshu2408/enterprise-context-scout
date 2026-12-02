@@ -21,6 +21,7 @@ import contextlib
 import fcntl
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -483,10 +484,16 @@ class QLoRAHyperparameters(BaseModel):
     num_epochs: int = Field(default=3, ge=1)
     max_seq_length: int = Field(default=4096, ge=256)
     seed: int = Field(default=42)
+    use_rslora: bool = Field(
+        default=False,
+        description="Use rank-stabilized LoRA scaling (alpha / sqrt(r)) when True.",
+    )
 
     @property
     def scaling(self) -> float:
-        """Enforces alpha / r scaling (32 / 16 = 2.0)."""
+        """Returns alpha / sqrt(r) when use_rslora=True, else alpha / r (32 / 16 = 2.0)."""
+        if self.use_rslora:
+            return self.lora_alpha / math.sqrt(self.r)
         return self.lora_alpha / self.r
 
 

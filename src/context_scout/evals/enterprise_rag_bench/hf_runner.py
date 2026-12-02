@@ -947,6 +947,26 @@ def run_layer_b_live_eval(
         ),
         reranker=SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3"),
     )
+    if lora_adapter_path:
+        workflow.adapter_router.register_specialization(
+            domain_id,
+            {
+                "domain_id": domain_id,
+                "base_model_id": "google/gemma-4-26B-A4B-it",
+                "lora_adapter_id": f"adapter_{domain_id}",
+                "lora_adapter_path": lora_adapter_path,
+                "training_scope_ceiling": ["public_eng", "public_docs"],
+                "lora_policy": {
+                    "enabled": True,
+                    "use_rslora": True,
+                    "use_dora": False,
+                    "rank": 16,
+                    "lora_alpha": 32,
+                    "assistant_only_loss": True,
+                    "general_replay_ratio": 0.15,
+                },
+            },
+        )
     eval_p = PrincipalContext(
         user_id="bench_layer_b",
         role=RoleType.ENGINEER,
@@ -1071,11 +1091,14 @@ def run_layer_b_live_eval(
         for r in rows_out
         if str(r.get("synthesis_mode", "")) in {"live_base_gemma4_json", "live_qlora_json"}
     )
+    qlora_count = sum(1 for r in rows_out if str(r.get("synthesis_mode", "")) == "live_qlora_json")
     summary = {
         "scale": scale,
         "split": split,
+        "lora_adapter_path": lora_adapter_path,
         "queries_evaluated": len(rows_out),
         "live_mlx_syntheses": live_mlx_count,
+        "qlora_syntheses": qlora_count,
         "overall_score": overall_score,
         "answer_correctness": round(sum(int(r["answer_correct"]) for r in rows_out) / n, 6),
         "answer_completeness": round(sum(float(r["completeness"]) for r in rows_out) / n, 6),

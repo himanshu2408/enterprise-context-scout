@@ -444,6 +444,26 @@ def run_multihop_external_eval(
         ),
         reranker=reranker,
     )
+    if lora_adapter_path:
+        workflow.adapter_router.register_specialization(
+            MULTIHOP_DOMAIN_ID,
+            {
+                "domain_id": MULTIHOP_DOMAIN_ID,
+                "base_model_id": "google/gemma-4-26B-A4B-it",
+                "lora_adapter_id": f"adapter_{MULTIHOP_DOMAIN_ID}",
+                "lora_adapter_path": lora_adapter_path,
+                "training_scope_ceiling": ["public_eng", "public_docs"],
+                "lora_policy": {
+                    "enabled": True,
+                    "use_rslora": True,
+                    "use_dora": False,
+                    "rank": 16,
+                    "lora_alpha": 32,
+                    "assistant_only_loss": True,
+                    "general_replay_ratio": 0.15,
+                },
+            },
+        )
 
     raw_checkpoint_path = reports_dir / f"multihop_{tag}_raw_rows.jsonl"
     done_rows: dict[str, dict[str, Any]] = {}
@@ -528,6 +548,15 @@ def run_multihop_external_eval(
                     "answer": ans_text,
                     "document_ids": doc_ids,
                     "abstained": abstained,
+                    "synthesis_mode": (
+                        brief_obj.synthesis_mode
+                        if brief_obj is not None
+                        else (
+                            "abstained"
+                            if abstained
+                            else getattr(res, "synthesis_mode", "extractive")
+                        )
+                    ),
                 }
                 ans_rows.append(row_payload)
                 done_rows[q.question_id] = row_payload
@@ -545,4 +574,10 @@ def run_multihop_external_eval(
         cache_path=cache_dir / "judge_cache_qwen3_8b.json",
         output_json=reports_dir / f"multihop_{tag}_official_eval.json",
     )
-    return {"layer_a": layer_a_payload, "official_eval": official_rep["overall"]}
+    qlora_count = sum(1 for r in ans_rows if str(r.get("synthesis_mode", "")) == "live_qlora_json")
+    return {
+        "layer_a": layer_a_payload,
+        "official_eval": official_rep["overall"],
+        "lora_adapter_path": lora_adapter_path,
+        "qlora_syntheses": qlora_count,
+    }

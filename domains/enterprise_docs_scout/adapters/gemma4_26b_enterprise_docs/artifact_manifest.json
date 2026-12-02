@@ -1,0 +1,22 @@
+{
+  "domain_id": "enterprise_docs_scout",
+  "adapter_id": "gemma4_26b_enterprise_docs",
+  "base_model_id": "google/gemma-4-26B-A4B-it",
+  "runtime_model_id": "mlx-community/gemma-4-26b-a4b-it-4bit",
+  "use_rslora": true,
+  "use_dora": false,
+  "rank": 16,
+  "lora_alpha": 32,
+  "scaling": 8.0,
+  "training_scope_ceiling": [
+    "public",
+    "public_docs",
+    "corpus:enterprise_docs",
+    "domain:enterprise_docs_scout"
+  ],
+  "canary_leak_count": 0,
+  "canaries_tested": 10,
+  "corpus_disjointness_verified": true,
+  "safetensors_sha256": "f8d6dd3269e9117204ec76727034e527ced1adc306ab10985d5a5a40c88b3583",
+  "trained_at": "2026-12-02T12:52:05.545640+00:00"
+}

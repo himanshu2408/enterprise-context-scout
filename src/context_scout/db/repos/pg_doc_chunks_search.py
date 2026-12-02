@@ -703,6 +703,7 @@ class _PgDocChunksSearchMixin:
             include_stale,
             *d_meta_params,
         )
+        conn.execute("SET LOCAL statement_timeout = '60000';")
         rows = conn.execute(query, params).fetchall()
         scored_hits: list[tuple[float, float, float, str, CalibratedRankedSearchHit]] = []
         for r in rows:
