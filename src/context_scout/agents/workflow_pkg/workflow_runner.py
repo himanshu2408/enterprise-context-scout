@@ -798,18 +798,31 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             )
             visible_chunks_s1 = len(filtered_doc_chunks) - stale_excluded_s1
         elif callable(count_fn):
-            visible_chunks_s1, stale_excluded_s1 = count_fn(principal, domain_id)
+            try:
+                visible_chunks_s1, stale_excluded_s1 = count_fn(
+                    principal, domain_id, max_scan_rows=5000
+                )
+            except TypeError:
+                visible_chunks_s1, stale_excluded_s1 = count_fn(principal, domain_id)
             if visible_chunks_s1 > 0:
                 s1_raw_chunks, _ = doc_bound_repo.search_visible_doc_chunks_calibrated(
                     principal=principal,
                     domain_id=domain_id,
                     query_text=retrieval_query,
-                    limit=12,
+                    limit=36,
                 )
             else:
                 s1_raw_chunks = []
         else:
-            s1_raw_chunks = doc_bound_repo.list_visible_doc_chunks(principal, domain_id)
+            if retrieval_query.strip():
+                s1_raw_chunks, _ = doc_bound_repo.search_visible_doc_chunks_calibrated(
+                    principal=principal,
+                    domain_id=domain_id,
+                    query_text=retrieval_query,
+                    limit=36,
+                )
+            else:
+                s1_raw_chunks = []
             stale_excluded_s1 = sum(1 for c in s1_raw_chunks if bool(getattr(c, "is_stale", False)))
             visible_chunks_s1 = len(s1_raw_chunks) - stale_excluded_s1
         s1_ms = max(1, int((time.perf_counter() - s1_t0) * 1000))

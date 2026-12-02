@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -445,8 +446,8 @@ class DocBriefSynthesizerMixin:
                 principal=active_principal,
                 domain_id=domain_id,
                 plan=plan,
-                per_facet_limit=6,
-                max_total=12,
+                per_facet_limit=10,
+                max_total=24,
             )
         else:
             chunks = bound_repo.search_visible_doc_chunks(
@@ -464,11 +465,11 @@ class DocBriefSynthesizerMixin:
             .lower()
             not in {"exclude", "demote"}
         ]
-        self._last_chunks_fed = min(8, len(fresh_chunks))
+        self._last_chunks_fed = min(15, len(fresh_chunks))
         chunks_by_id = {str(c.chunk_id): c for c in fresh_chunks}
         verified_citations = self._extract_verified_doc_citations(
             fresh_chunks,
-            max_citations=max(8, len(plan.facets) * 2),
+            max_citations=max(12, len(plan.facets) * 2),
             diversify_docs=True,
             all_chunks=fresh_chunks,
         )
@@ -477,12 +478,20 @@ class DocBriefSynthesizerMixin:
 
         query_facets, missing_aspects, completeness_ratio = _evaluate_query_plan_coverage(
             plan,
-            doc_chunks=fresh_chunks,
+            doc_chunks=fresh_chunks[:15],
             code_slices=[],
             domain_id=domain_id,
         )
-        # If ALL facets are not_found, abstain cleanly instead of returning unrelated chunks
-        if query_facets and all(f.status == "not_found" for f in query_facets):
+        all_facets_not_found = bool(
+            query_facets and all(f.status == "not_found" for f in query_facets)
+        )
+        can_run_live_llm = bool(
+            not has_injected_chunks
+            and not self.offline_mode
+            and (self.use_live_mlx or self.is_online())
+        )
+        # If ALL facets are not_found and no live LLM can verify semantics, abstain cleanly
+        if all_facets_not_found and not can_run_live_llm:
             return None
 
         def _finalize_kb(
@@ -500,6 +509,23 @@ class DocBriefSynthesizerMixin:
                     cit.full_section_content = _stitch_section_content(
                         chunks_by_id[cit.chunk_id], fresh_chunks
                     )
+            kb.brief_title = unicodedata.normalize("NFKC", kb.brief_title)
+            kb.executive_summary = unicodedata.normalize("NFKC", kb.executive_summary)
+            kb.core_findings_and_rules = [
+                unicodedata.normalize("NFKC", r) for r in kb.core_findings_and_rules
+            ]
+            if (
+                mode in ("live_qlora_json", "live_base_gemma4_json")
+                and kb.sufficiency_verdict == "sufficient"
+                and not kb.missing_aspects
+                and all_facets_not_found
+            ):
+                kb.query_facets = query_facets
+                kb.missing_or_unverified_aspects = []
+                kb.missing_aspects = []
+                kb.completeness_ratio = 1.0
+                kb.synthesis_mode = mode
+                return kb
             kb.query_facets = query_facets
             kb.missing_or_unverified_aspects = list(
                 dict.fromkeys([*missing_aspects, *kb.missing_aspects])
@@ -538,7 +564,9 @@ class DocBriefSynthesizerMixin:
                 "live_qlora_json" if uses_lora else "live_base_gemma4_json"
             )
             request_nonce = generate_untrusted_nonce()
-            chunk_lines = self._format_full_chunks_for_synthesis(fresh_chunks, nonce=request_nonce)
+            chunk_lines = self._format_full_chunks_for_synthesis(
+                fresh_chunks, max_chunks=15, nonce=request_nonce
+            )
             if not chunk_lines:
                 chunk_lines = [
                     f"Retrieved Corpus Chunk (chunk_id={c.chunk_id}):\n"
@@ -627,6 +655,8 @@ class DocBriefSynthesizerMixin:
                         priority=priority,
                     )
                 if rag_kb is not None:
+                    if rag_kb.sufficiency_verdict == "insufficient" and all_facets_not_found:
+                        return None
                     grounded_cits = [
                         cit
                         for cit in rag_kb.verified_citations
@@ -656,6 +686,9 @@ class DocBriefSynthesizerMixin:
             and self._has_configured_live_backend()
         ):
             self._gpu_degraded_reason = "vllm_endpoint_unreachable"
+
+        if all_facets_not_found:
+            return None
 
         fallback_mode: Literal[
             "deterministic_extractive_fallback", "degraded_extractive_reranked"

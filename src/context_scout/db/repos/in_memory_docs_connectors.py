@@ -521,6 +521,11 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
             self.insert_doc_chunk(principal, record)
         return len(records)
 
+    def upsert_doc_chunks_copy_batch(
+        self, principal: PrincipalContext, records: list[DocChunkRecord]
+    ) -> int:
+        return self.insert_doc_chunks_batch(principal, records)
+
     def list_visible_doc_chunks(
         self,
         principal: PrincipalContext,
@@ -536,6 +541,26 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
             and d.domain_id == domain_id
             and (include_stale or not d.is_stale)
             and (target_mkt is None or _serialize_market_scope(d.market_scope) == target_mkt)
+            and _connector_ingest_or_scopes_intersect(d.allowed_scopes, principal.allowed_scopes)
+        ]
+
+    def get_doc_chunks_by_ids(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        chunk_ids: Sequence[UUID],
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        if not chunk_ids:
+            return []
+        wanted = set(chunk_ids)
+        return [
+            d
+            for d in self._docs.values()
+            if d.chunk_id in wanted
+            and d.tenant_id == principal.tenant_id
+            and d.domain_id == domain_id
+            and (include_stale or not d.is_stale)
             and _connector_ingest_or_scopes_intersect(d.allowed_scopes, principal.allowed_scopes)
         ]
 

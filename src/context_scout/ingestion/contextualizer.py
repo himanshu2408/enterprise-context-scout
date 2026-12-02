@@ -56,8 +56,8 @@ def build_situated_context_prompt(
         f"{framed_chunk}\n\n"
         "Generate a concise, 50-token situated context header inside brackets.\n"
         "Format exactly as:\n"
-        "[Context: {doc_id} ({year}) | Market: {market} | Timeframe: {timeframe} | "
-        "Strategy: {strategy} | Friction: {friction_assumptions}]\n"
+        "[Context: {doc_id} | Source: {source_type} | Scope: {scope} | "
+        "Title: {doc_title} | Section: {section_heading}]\n"
         "Do not include any explanation or additional words."
     )
     return ModelGovernancePolicy.default().format_chat_prompt(
@@ -102,44 +102,57 @@ class DeterministicContextualizer:
     """Rule-based contextualizer for offline testing and fast deterministic CI runs."""
 
     def generate_header(self, doc_abstract: str, chunk: DocumentChunk) -> str:
-        """Generates standard 50-token situated header from chunk metadata and heuristics."""
+        """Generates standard 50-token situated header from chunk metadata (domain-neutral)."""
+        _ = doc_abstract
         doc_id = chunk.doc_id
         meta = chunk.metadata_json
-
-        # Heuristic extraction of year, timeframe, strategy, and friction
-        year = str(meta.get("year", "2024"))
-        timeframe = str(meta.get("sample_period", meta.get("sample_period_years", "2018-2023")))
-        strategy = str(meta.get("strategy_type", "General Technical Specification"))
-
-        assumed_bps = meta.get("assumed_friction_bps")
-        if assumed_bps is not None:
-            friction = f"{assumed_bps} bps floor"
-        else:
-            market_val = (
-                chunk.market_scope.value
-                if hasattr(chunk.market_scope, "value")
-                else str(chunk.market_scope)
-            )
-            domain_plugin = (
-                PluginRegistry.get_domain_plugin(getattr(chunk, "domain_id", "") or "")
-                or PluginRegistry.get_primary_domain_plugin()
-            )
-            if domain_plugin is not None:
-                friction = domain_plugin.infer_friction_label(market_val)
-            else:
-                friction = "5 bps floor"
-
-        market_str = (
+        market_val = (
             chunk.market_scope.value
             if hasattr(chunk.market_scope, "value")
             else str(chunk.market_scope)
         )
-
-        header = (
-            f"[Context: {doc_id} ({year}) | Market: {market_str} | "
-            f"Timeframe: {timeframe} | Strategy: {strategy} | Friction: {friction}]"
+        domain_plugin = PluginRegistry.get_domain_plugin(getattr(chunk, "domain_id", "") or "")
+        has_explicit_quant_meta = any(
+            k in meta
+            for k in (
+                "sample_period",
+                "sample_period_years",
+                "strategy_type",
+                "assumed_friction_bps",
+            )
         )
-        return clean_situated_header(header)
+        if has_explicit_quant_meta or domain_plugin is not None:
+            year = str(meta.get("year", "")).strip()
+            timeframe = str(meta.get("sample_period", meta.get("sample_period_years", ""))).strip()
+            strategy = str(meta.get("strategy_type", "")).strip()
+            assumed_bps = meta.get("assumed_friction_bps")
+            friction = (
+                f"{assumed_bps} bps floor"
+                if assumed_bps is not None
+                else (
+                    domain_plugin.infer_friction_label(market_val)
+                    if domain_plugin is not None
+                    else ""
+                )
+            )
+            parts = [f"{doc_id} ({year})" if year else doc_id, f"Scope: {market_val}"]
+            if timeframe:
+                parts.append(f"Timeframe: {timeframe}")
+            if strategy:
+                parts.append(f"Topic: {strategy}")
+            if friction:
+                parts.append(f"Friction: {friction}")
+            return clean_situated_header("[Context: " + " | ".join(parts) + "]")
+
+        source_type = str(meta.get("source_type") or "enterprise_doc").strip()
+        title = str(chunk.doc_title or "").strip()
+        section = str(chunk.section_heading or "").strip()
+        parts = [doc_id, f"Source: {source_type}", f"Scope: {market_val}"]
+        if title:
+            parts.append(f"Title: {title}")
+        if section and section != title:
+            parts.append(f"Section: {section}")
+        return clean_situated_header("[Context: " + " | ".join(parts) + "]")
 
     def batch_generate_headers(
         self, doc_abstract: str, chunks: list[DocumentChunk], batch_size: int = 8

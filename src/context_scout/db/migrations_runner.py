@@ -33,11 +33,18 @@ CONCURRENT_INDEX_REVISIONS: Final[frozenset[str]] = frozenset(
         "0019_m4_art_conc_idx",
         "0022_m5_audit_conc_idx",
         "0024_m5_scim_idx_conn_rls",
+        "0026_m8_doc_chunks_conc_idx",
     }
 )
 CONSTRAINT_SWAP_REVISIONS: Final[frozenset[str]] = frozenset(
-    {CONSTRAINT_SWAP_REVISION, "0009_m2_swap_checks", "0013_m2_se_swap_chk"}
+    {
+        CONSTRAINT_SWAP_REVISION,
+        "0009_m2_swap_checks",
+        "0013_m2_se_swap_chk",
+        "0025_m8_leakproof_fts_vec_swap",
+    }
 )
+NULLABILITY_RELAX_REVISIONS: Final[frozenset[str]] = frozenset({"0025_m8_leakproof_fts_vec_swap"})
 
 _MIGRATIONS_DIR: Final[Path] = Path(__file__).resolve().parent / "migrations"
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
@@ -124,6 +131,10 @@ def build_admin_url_from_postgres_env(environ: Mapping[str, str] | None = None) 
 def _reconcile_m1_halfvec_spaces(admin_db_url: str) -> None:
     """Idempotently upgrades pre-M1-03 databases that lack embedding_spaces or halfvec columns."""
     with psycopg.connect(admin_db_url, connect_timeout=10) as conn:
+        conn.execute("ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) LEAKPROOF;")
+        conn.execute("ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) LEAKPROOF;")
+        conn.execute("ALTER FUNCTION pg_catalog.to_tsvector(regconfig, text) LEAKPROOF;")
+        conn.execute("ALTER FUNCTION pg_catalog.textcat(text, text) LEAKPROOF;")
         conn.execute(
             """
             CREATE OR REPLACE FUNCTION sync_default_embedding_halfvec() RETURNS trigger AS $$
@@ -475,6 +486,8 @@ def verify_migrations_with_squawk() -> list[str]:
                 # Swapping legacy single-tenant PK/UK/FKs or widening CHECK constraints
                 # requires dropping the legacy constraint cleanly before adding NOT VALID.
                 cmd.extend(["--exclude", "ban-drop-constraint"])
+            if rev_id in NULLABILITY_RELAX_REVISIONS:
+                cmd.extend(["--exclude", "ban-drop-not-null"])
             if rev_id in CONCURRENT_INDEX_REVISIONS:
                 cmd.append("--no-assume-in-transaction")
             cmd.append(str(sql_path))

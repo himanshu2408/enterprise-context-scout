@@ -253,7 +253,10 @@ def _fetch_url_with_retry(url: str, timeout: float = 15.0, max_attempts: int = 3
                 payload: bytes = resp.read()
                 return payload
         except urllib.error.HTTPError as err:
-            if err.code not in (429, 500, 502, 503, 504):
+            transient_codes = (
+                (403, 429, 500, 502, 503, 504) if "arxiv.org" in url else (429, 500, 502, 503, 504)
+            )
+            if err.code not in transient_codes:
                 raise
         except (urllib.error.URLError, TimeoutError):
             pass

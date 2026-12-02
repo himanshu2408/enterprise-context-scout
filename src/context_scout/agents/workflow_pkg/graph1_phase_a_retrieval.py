@@ -114,8 +114,10 @@ class Graph1RetrievalMixin:
             self.local_client.simulate_gpu_overload
         )
         s2_t0 = float(run_ctx.get("s2_t0") or time.perf_counter())
+        max_rerank_score: float | None = None
 
         def _rerank_doc_pool(pool: list[DocChunkRecord]) -> list[DocChunkRecord]:
+            nonlocal max_rerank_score
             if len(pool) <= 1:
                 return pool
             doc_hit_scores: dict[str, float] = {}
@@ -139,6 +141,11 @@ class Graph1RetrievalMixin:
                     )
                 )
             reranked = self.reranker.rerank(effective_query, cands, glossary=glossary)
+            if reranked and getattr(self.reranker, "provider_name", "local") != "local":
+                top_rr = float(reranked[0].rerank_score)
+                max_rerank_score = (
+                    top_rr if max_rerank_score is None else max(max_rerank_score, top_rr)
+                )
             by_id = {str(c.chunk_id): c for c in pool}
             ordered = [by_id[r.candidate_id] for r in reranked if r.candidate_id in by_id]
             seen_ordered = {str(c.chunk_id) for c in ordered}
@@ -338,7 +345,11 @@ class Graph1RetrievalMixin:
         if (
             not has_visible_docs
             and research_domain_id != domain_id
-            and doc_bound_repo.list_visible_doc_chunks(principal, research_domain_id)
+            and (
+                doc_bound_repo.has_visible_doc_chunks(principal, research_domain_id)
+                if hasattr(doc_bound_repo, "has_visible_doc_chunks")
+                else bool(doc_bound_repo.list_visible_doc_chunks(principal, research_domain_id))
+            )
         ):
             has_visible_docs = True
         intent_decision = QueryIntentClassifier.classify(
@@ -350,6 +361,9 @@ class Graph1RetrievalMixin:
 
         is_doc_domain = (
             manifest.output_contract == "DomainKnowledgeBrief"
+            or (
+                manifest.authority_rules.primary_truth_source == "document" and not has_visible_code
+            )
             or (domain_plugin is not None and domain_plugin.is_research_domain(domain_id))
             or auto_research_route
         )
@@ -534,6 +548,12 @@ class Graph1RetrievalMixin:
                 calibrated_retrieval_score = round(
                     max(calibrated_retrieval_score, top_rerank[0].calibrated_score), 4
                 )
+        if (
+            normalized_rrf_score is None
+            and max_rerank_score is not None
+            and max_rerank_score >= 0.60
+        ):
+            calibrated_retrieval_score = round(max(calibrated_retrieval_score, max_rerank_score), 4)
         if normalized_rrf_score is None and candidate_pointers and not stage2_hits:
             effective_rrf_score = 0.72
             calibrated_retrieval_score = 0.72
@@ -793,8 +813,8 @@ class Graph1RetrievalMixin:
 
         conflict_doc_chunks: list[DocChunkRecord] = list(reranked_s1_docs)
         if not conflict_doc_chunks and (auto_research_route or used_research_domain):
-            conflict_doc_chunks = doc_bound_repo.list_visible_doc_chunks(
-                principal, research_domain_id
+            conflict_doc_chunks = doc_bound_repo.search_visible_doc_chunks(
+                principal, research_domain_id, effective_query, limit=20
             )
         conflicts = _detect_pack_conflicts(hydrated_slices, conflict_doc_chunks)
 
@@ -889,6 +909,7 @@ class Graph1RetrievalMixin:
             "s3_trace": s3_trace,
             "intent_decision": intent_decision,
             "calibrated_retrieval_score": calibrated_retrieval_score,
+            "cross_encoder_score": max_rerank_score,
             "effective_rrf_score": effective_rrf_score,
             "unresolved_pointers": unresolved_pointers,
             "_synth_code_pointers": _synth_code_pointers,

@@ -67,7 +67,7 @@ class PreFlightGatesMixin:
         elif isinstance(doc_chunks, dict):
             corpus_chunks_for_gate = {str(k): str(v) for k, v in doc_chunks.items()}
         else:
-            corpus_chunks_for_gate = list(bound_repo.list_visible_doc_chunks(principal, domain_id))
+            corpus_chunks_for_gate = []
 
         known_ids: set[str] = set()
         if isinstance(corpus_chunks_for_gate, list):
@@ -172,10 +172,7 @@ class PreFlightGatesMixin:
                     )
                 )
 
-        visible_chunks = bound_repo.list_visible_doc_chunks(
-            principal, domain_id, include_stale=True
-        )
-        chunk_scopes_map = {str(c.chunk_id): set(c.allowed_scopes) for c in visible_chunks}
+        chunk_scopes_map: dict[str, set[str]] = {}
         if isinstance(doc_chunks, list):
             for c in doc_chunks:
                 if isinstance(c, DocChunkRecord) and hasattr(c, "allowed_scopes"):
@@ -186,7 +183,7 @@ class PreFlightGatesMixin:
             for c in citations
             if c.chunk_id and str(c.chunk_id) not in chunk_scopes_map
         ]
-        if citation_ids and bound_repo._repo is not None:
+        if citation_ids:
             candidate_domains = [domain_id] if domain_id else []
             for scope in principal.allowed_scopes:
                 if scope.startswith("domain:"):
@@ -198,6 +195,7 @@ class PreFlightGatesMixin:
                     principal=principal,
                     domain_id=lookup_domain,
                     chunk_ids=citation_ids,
+                    include_stale=True,
                 )
                 for sc in specific_chunks:
                     chunk_scopes_map[str(sc.chunk_id)] = set(sc.allowed_scopes)
@@ -364,14 +362,25 @@ class PreFlightGatesMixin:
         if not citations:
             return True, [], []
 
-        visible_chunks = bound_repo.list_visible_doc_chunks(
-            principal, domain_id, include_stale=True
-        )
-        chunks_by_id = {str(c.chunk_id): c for c in visible_chunks}
+        chunks_by_id: dict[str, DocChunkRecord] = {}
         if isinstance(doc_chunks, list):
             for c in doc_chunks:
                 if isinstance(c, DocChunkRecord):
                     chunks_by_id[str(c.chunk_id)] = c
+
+        missing_freshness_ids = [
+            str(cit.chunk_id)
+            for cit in citations
+            if cit.chunk_id and str(cit.chunk_id) not in chunks_by_id
+        ]
+        if missing_freshness_ids:
+            for fc in bound_repo.get_doc_chunks_by_ids(
+                principal=principal,
+                domain_id=domain_id,
+                chunk_ids=missing_freshness_ids,
+                include_stale=True,
+            ):
+                chunks_by_id[str(fc.chunk_id)] = fc
 
         neg_resolutions = set(r.lower() for r in self.domain_config.jira_negative_resolutions)
 

@@ -1,6 +1,6 @@
 -- =============================================================================
 -- Enterprise Context Scout: Canonical PostgreSQL 17 Core Schema (Part 1 of 2)
--- Unified with Alembic head (0024_m5_scim_idx_conn_rls): PG17 + halfvec + Forced RLS
+-- Unified with Alembic head (0027_m8_validate_vec_chk): PG17 + halfvec + Forced RLS
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -211,10 +211,12 @@ CREATE TABLE IF NOT EXISTS doc_chunks (
     version_str TEXT NOT NULL DEFAULT '1',
     is_stale BOOLEAN NOT NULL DEFAULT FALSE,
     stale_reason TEXT,
+    chunk_ordinal BIGINT NOT NULL DEFAULT 0,
+    is_low_signal BOOLEAN NOT NULL DEFAULT FALSE,
     fts_doc TSVECTOR GENERATED ALWAYS AS (
         to_tsvector('english', contextual_header || ' ' || section_heading || ' ' || verbatim_content)
     ) STORED,
-    embedding vector(768) NOT NULL,
+    embedding vector(768),
     embedding_space_id TEXT DEFAULT 'embeddinggemma-2-768',
     embedding_halfvec halfvec,
     shadow_embedding_space_id TEXT,
@@ -223,18 +225,22 @@ CREATE TABLE IF NOT EXISTS doc_chunks (
         REFERENCES domain_packs(tenant_id, domain_id) ON DELETE CASCADE,
     CONSTRAINT chk_doc_chunks_tenant_nn CHECK (tenant_id IS NOT NULL),
     CONSTRAINT chk_doc_chunks_nonzero_vec CHECK (
-        vector_norm(embedding) > 0.0
-        AND (embedding_halfvec IS NULL OR l2_norm(embedding_halfvec) > 0.0)
+        (embedding IS NULL OR vector_norm(embedding) > 0.0)
+        AND embedding_halfvec IS NOT NULL
+        AND l2_norm(embedding_halfvec) > 0.0
         AND (shadow_embedding_halfvec IS NULL OR l2_norm(shadow_embedding_halfvec) > 0.0)
     )
 );
 
+CREATE INDEX IF NOT EXISTS idx_doc_chunks_natural_lookup
+    ON doc_chunks (tenant_id, domain_id, doc_id, chunk_ordinal);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_fts ON doc_chunks USING GIN (fts_doc);
-CREATE INDEX IF NOT EXISTS idx_doc_chunks_trgm ON doc_chunks USING GIN (verbatim_content gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_doc_chunks_title_fts ON doc_chunks USING GIN (
+    to_tsvector('english', COALESCE(doc_title, '') || ' ' || COALESCE(section_heading, ''))
+);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_scopes ON doc_chunks USING GIN (allowed_scopes);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_market ON doc_chunks (domain_id, market_scope);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_tenant_domain ON doc_chunks (tenant_id, domain_id);
-CREATE INDEX IF NOT EXISTS idx_doc_chunks_vec ON doc_chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_halfvec_768 ON doc_chunks USING hnsw ((embedding_halfvec::halfvec(768)) halfvec_cosine_ops) WHERE (vector_dims(embedding_halfvec) = 768);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_halfvec_1024 ON doc_chunks USING hnsw ((embedding_halfvec::halfvec(1024)) halfvec_cosine_ops) WHERE (vector_dims(embedding_halfvec) = 1024);
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_shadow_halfvec_768 ON doc_chunks USING hnsw ((shadow_embedding_halfvec::halfvec(768)) halfvec_cosine_ops) WHERE (vector_dims(shadow_embedding_halfvec) = 768);

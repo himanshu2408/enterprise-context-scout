@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -136,19 +137,25 @@ def _resolve_federated_doc_chunks(
                     type(exc).__name__,
                     exc,
                 )
-        if hasattr(repo, "list_visible_doc_chunks"):
-            try:
+        if (
+            query_text.strip()
+            and not hasattr(repo, "search_visible_doc_chunks_calibrated")
+            and not hasattr(repo, "search_visible_doc_chunks")
+            and hasattr(repo, "list_visible_doc_chunks")
+        ):
+            q_terms = {tok for tok in re.findall(r"[A-Za-z0-9_]{3,}", query_text.lower())}
+            if q_terms:
                 visible = repo.list_visible_doc_chunks(principal, target_dom)
-                filtered_visible = filter_doc_chunks_by_source(list(visible), source_filter)
-                for chk in filtered_visible[:12]:
+                filtered_vis = filter_doc_chunks_by_source(list(visible), source_filter)
+                scored_vis: list[tuple[int, float, Any]] = []
+                for chk in filtered_vis:
+                    hay = (f"{chk.doc_title} {chk.section_heading} {chk.verbatim_content}").lower()
+                    hits_cnt = sum(1 for t in q_terms if t in hay)
+                    if hits_cnt > 0:
+                        scored_vis.append((hits_cnt, float(chk.authority_weight), chk))
+                scored_vis.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                for _, _, chk in scored_vis[:8]:
                     chunks_map[str(chk.chunk_id)] = chk.verbatim_content
-            except Exception as exc:
-                logger.warning(
-                    "Failed loading visible doc chunks for domain '%s' (%s): %s",
-                    target_dom,
-                    type(exc).__name__,
-                    exc,
-                )
     return chunks_map
 
 

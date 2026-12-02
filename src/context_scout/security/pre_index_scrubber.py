@@ -18,6 +18,8 @@ import logging
 import re
 import shutil
 import subprocess
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -174,6 +176,10 @@ _PHONE_RE: Final[re.Pattern[str]] = re.compile(
 _DOTTED_QUAD_RE: Final[re.Pattern[str]] = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
 
 
+class ScrubberExecutionError(RuntimeError):
+    """Raised when gitleaks CLI fails or times out under fail-closed scrubbing."""
+
+
 class PreIndexScrubber:
     """Deterministic pre-index secret & PII sanitizer for code and doc connectors."""
 
@@ -197,6 +203,134 @@ class PreIndexScrubber:
         self._gitleaks_binary = (
             gitleaks_binary if gitleaks_binary is not None else shutil.which("gitleaks")
         )
+
+    def scrub_batch(
+        self,
+        texts: Sequence[str],
+        *,
+        source_prefix: str = "batch",
+        max_batch_bytes: int = 2_000_000,
+    ) -> list[ScrubResult]:
+        """Scrubs a sequence of texts using batched gitleaks CLI calls (1 process per batch)."""
+        if not texts:
+            return []
+        text_list = list(texts)
+        gitleaks_findings_per_item: list[list[ScrubFinding]] = [[] for _ in text_list]
+        used_cli = False
+
+        if self._scrub_secrets and self._use_gitleaks_cli and self._gitleaks_binary:
+            used_cli = True
+            sep = f"\n__ECS_BATCH_SEP_{uuid.uuid4().hex}__\n"
+            cur_indices: list[int] = []
+            cur_parts: list[str] = []
+            cur_bytes = 0
+
+            def _flush_gitleaks_chunk() -> None:
+                nonlocal cur_indices, cur_parts, cur_bytes
+                if not cur_indices:
+                    return
+                joined = sep.join(cur_parts)
+                scrubbed_joined, _, _ = self._run_gitleaks_pipe(
+                    joined,
+                    source_name=f"{source_prefix}:{cur_indices[0]}-{cur_indices[-1]}",
+                    fail_closed=True,
+                )
+                split_parts = scrubbed_joined.split(sep)
+                if len(split_parts) == len(cur_indices):
+                    for idx_pos, new_part in zip(cur_indices, split_parts, strict=True):
+                        if new_part != text_list[idx_pos]:
+                            gitleaks_findings_per_item[idx_pos].append(
+                                ScrubFinding(
+                                    category="secret",
+                                    rule_id="gitleaks:batch",
+                                    start=0,
+                                    end=0,
+                                    fingerprint=_fingerprint(new_part),
+                                )
+                            )
+                            text_list[idx_pos] = new_part
+                else:
+                    for idx_pos in cur_indices:
+                        sub_txt, sub_f, _ = self._run_gitleaks_pipe(
+                            text_list[idx_pos],
+                            source_name=f"{source_prefix}:{idx_pos}",
+                            fail_closed=True,
+                        )
+                        text_list[idx_pos] = sub_txt
+                        gitleaks_findings_per_item[idx_pos].extend(sub_f)
+                cur_indices = []
+                cur_parts = []
+                cur_bytes = 0
+
+            for idx, txt in enumerate(text_list):
+                if not txt:
+                    continue
+                txt_bytes = len(txt.encode("utf-8", errors="ignore"))
+                if cur_indices and (cur_bytes + txt_bytes > max_batch_bytes):
+                    _flush_gitleaks_chunk()
+                cur_indices.append(idx)
+                cur_parts.append(txt)
+                cur_bytes += txt_bytes + len(sep)
+            _flush_gitleaks_chunk()
+
+        results: list[ScrubResult] = []
+        for idx, current in enumerate(text_list):
+            if not current:
+                results.append(
+                    ScrubResult(
+                        scrubbed_text="",
+                        findings=(),
+                        secret_count=0,
+                        pii_count=0,
+                        used_gitleaks_cli=used_cli,
+                        findings_by_rule={},
+                    )
+                )
+                continue
+            findings = list(gitleaks_findings_per_item[idx])
+            if self._scrub_secrets:
+                current, sec_findings = self._apply_secret_rules(current)
+                findings.extend(sec_findings)
+            if self._scrub_pii:
+                current, pii_findings = self._apply_pii_rules(current)
+                findings.extend(pii_findings)
+            if self._scrub_secrets:
+                redacted, guard_labels = SecretRedactor.redact(
+                    current,
+                    skip_tags=frozenset({"EMAIL"}),
+                )
+                if guard_labels:
+                    current = redacted
+                    for label in guard_labels:
+                        findings.append(
+                            ScrubFinding(
+                                category="secret",
+                                rule_id=f"guardrail:{label}",
+                                start=0,
+                                end=0,
+                                fingerprint=_fingerprint(label),
+                            )
+                        )
+            counts: dict[str, int] = {}
+            secret_count = 0
+            pii_count = 0
+            for item in findings:
+                counts[item.rule_id] = counts.get(item.rule_id, 0) + 1
+                if item.category == "secret":
+                    secret_count += 1
+                else:
+                    pii_count += 1
+            results.append(
+                ScrubResult(
+                    scrubbed_text=current,
+                    findings=tuple(findings),
+                    secret_count=secret_count,
+                    pii_count=pii_count,
+                    used_gitleaks_cli=used_cli,
+                    findings_by_rule=counts,
+                )
+            )
+        return results
 
     def scrub_text(self, text: str, *, source_name: str = "") -> ScrubResult:
         """Scrub secrets and PII from ``text`` before persistence or embedding."""
@@ -268,7 +402,7 @@ class PreIndexScrubber:
         )
 
     def _run_gitleaks_pipe(
-        self, text: str, *, source_name: str
+        self, text: str, *, source_name: str, fail_closed: bool = False
     ) -> tuple[str, list[ScrubFinding], bool]:
         if not self._gitleaks_binary:
             return text, [], False
@@ -291,6 +425,12 @@ class PreIndexScrubber:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
+            if fail_closed:
+                msg = (
+                    f"gitleaks pipe invocation failed for {source_name or 'buffer'} "
+                    f"({type(exc).__name__})"
+                )
+                raise ScrubberExecutionError(msg) from exc
             logger.warning(
                 "gitleaks pipe invocation failed for %s (%s); continuing with built-in rules",
                 source_name or "buffer",
@@ -300,6 +440,10 @@ class PreIndexScrubber:
 
         # gitleaks exits 0 (clean) or 1 (leaks found).
         if proc.returncode not in (0, 1):
+            if fail_closed:
+                raise ScrubberExecutionError(
+                    f"gitleaks pipe exited {proc.returncode} for {source_name or 'buffer'}"
+                )
             logger.warning(
                 "gitleaks pipe exited %s for %s; continuing with built-in rules",
                 proc.returncode,

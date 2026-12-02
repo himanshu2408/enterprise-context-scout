@@ -478,7 +478,8 @@ def _insert_tier_into_pg(
                 if emb is not None:
                     vec_str = "[" + ",".join(f"{v:.6f}" for v in emb) + "]"
                     conn.execute(
-                        "UPDATE doc_chunks SET embedding = %s::vector WHERE chunk_id = %s;",
+                        "UPDATE doc_chunks SET embedding = NULL, embedding_halfvec = %s::halfvec "
+                        "WHERE chunk_id = %s;",
                         (vec_str, cid),
                     )
         for i in range(0, len(bulk_chunks), 500):
@@ -797,6 +798,28 @@ def _run_5d85e3e_wiki_baseline(
             encoding="utf-8",
         )
         script = """
+import json
+import sys
+import time
+from contextlib import contextmanager as _cm
+from datetime import date
+from pathlib import Path
+from uuid import UUID
+
+import context_scout.schemas.contracts as _contracts
+from context_scout.agents.domain_registry import DomainRegistry
+from context_scout.agents.scout_workflow import FederatedScoutCoordinator, LocalGemmaClient
+from context_scout.config import ScoutSettings
+from context_scout.db.repositories import DocChunkRecord, PostgresRLSRepository
+from context_scout.db.session import RLSConnectionManager
+from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
+from context_scout.schemas.contracts import (
+    AuthorityRules,
+    DomainPackManifest,
+    PrincipalContext,
+    RoleType,
+)
+
 DocumentScope = getattr(_contracts, "DocumentScope", None) or next(
     v for k, v in vars(_contracts).items() if k.endswith("Regime")
 )

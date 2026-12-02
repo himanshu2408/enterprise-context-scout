@@ -28,6 +28,7 @@ from context_scout.config import ModelGovernancePolicy, ScoutSettings
 logger = logging.getLogger(__name__)
 
 DEFAULT_RERANKER_MODEL: Final[str] = "BAAI/bge-reranker-v2-m3"
+DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID: Final[str] = "deterministic-lexical-reranker-v1"
 DEFAULT_QWEN3_RERANKER_INSTRUCTION: Final[str] = (
     "Given a technical engineering or enterprise documentation search query, "
     "retrieve the most relevant and authoritative code or document passages."
@@ -160,6 +161,15 @@ def resolve_reranker_model_spec(model_id: str) -> RerankerModelSpec:
         supports_instruction=False,
         default_instruction=None,
     )
+
+
+def _logit_to_prob(raw_logit: float) -> float:
+    """Validates finite raw logit and maps strictly monotonically via sigmoid onto [0.0, 1.0]."""
+    val = float(raw_logit)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite reranker logit received: {raw_logit!r}")
+    clamped = max(-40.0, min(40.0, val))
+    return round(1.0 / (1.0 + math.exp(-clamped)), 6)
 
 
 def _normalize_score(raw_score: float) -> float:
@@ -822,17 +832,28 @@ class SentenceTransformersRerankerProvider:
         return "sentence-transformers"
 
     def _get_model(self) -> Any:
-        cache_key = (self._model_id, self._spec.max_length)
+        eff_max_len = min(self._spec.max_length, 1024)
+        cache_key = (self._model_id, eff_max_len)
         with _CROSS_ENCODER_LOCK:
             cached = _CROSS_ENCODER_CACHE.get(cache_key)
             if cached is not None:
                 return cached
+            import torch
             from sentence_transformers import CrossEncoder
 
+            device = (
+                "mps"
+                if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+                else ("cuda" if torch.cuda.is_available() else "cpu")
+            )
+            model_kwargs = {"dtype": torch.float16} if device in {"mps", "cuda"} else None
             model = CrossEncoder(
                 self._model_id,
-                max_length=self._spec.max_length,
+                device=device,
+                max_length=eff_max_len,
                 trust_remote_code=False,
+                activation_fn=torch.nn.Identity(),
+                model_kwargs=model_kwargs,
             )
             _CROSS_ENCODER_CACHE[cache_key] = model
             return model
@@ -848,13 +869,24 @@ class SentenceTransformersRerankerProvider:
         )
         model = self._get_model()
         pairs = [(formatted, doc) for doc in docs]
-        raw_preds = model.predict(pairs)
+        try:
+            raw_preds = model.predict(pairs, batch_size=32, show_progress_bar=False)
+        except RuntimeError as exc:
+            err_l = str(exc).lower()
+            if "out of memory" in err_l or "mps" in err_l:
+                import torch
+
+                if hasattr(torch, "mps") and torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
+                raw_preds = model.predict(pairs, batch_size=8, show_progress_bar=False)
+            else:
+                raise
         scores = [float(val) for val in list(raw_preds)]
         if len(scores) != len(docs):
             raise ValueError(
                 f"CrossEncoder score mismatch: expected {len(docs)}, got {len(scores)}"
             )
-        return [_normalize_score(s) for s in scores]
+        return [_logit_to_prob(s) for s in scores]
 
     def rerank(
         self,
@@ -881,9 +913,19 @@ class SentenceTransformersRerankerProvider:
 class LocalDeterministicCrossReranker:
     """Zero-network deterministic cross-attention feature reranker with glossary awareness."""
 
-    def __init__(self, *, model_id: str = DEFAULT_RERANKER_MODEL) -> None:
-        self._spec = resolve_reranker_model_spec(model_id)
-        self._model_id = model_id.strip()
+    def __init__(self, *, model_id: str = DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID) -> None:
+        cleaned = model_id.strip() or DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID
+        if cleaned == DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID:
+            self._spec = RerankerModelSpec(
+                pattern=DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID,
+                family="local_deterministic",
+                max_length=32768,
+                supports_instruction=False,
+                default_instruction=None,
+            )
+        else:
+            self._spec = resolve_reranker_model_spec(cleaned)
+        self._model_id = cleaned
 
     @property
     def model_id(self) -> str:
@@ -891,7 +933,7 @@ class LocalDeterministicCrossReranker:
 
     @property
     def provider_name(self) -> str:
-        return "local-cross-feature"
+        return "local_deterministic"
 
     def _score_pair_raw(self, query: str, doc_text: str) -> float:
         q_tokens = _tokenize_terms(query)
@@ -924,10 +966,11 @@ class LocalDeterministicCrossReranker:
             else recall
         )
 
-        # Penalize explicit deprecation / superseded / archival disclaimers inside candidate body.
+        # Penalize explicit deprecation / superseded / archival status disclaimers.
         deprecation_penalty = 0.0
         query_lower = query.lower()
-        for marker in (
+        header_lower = "\n".join(doc_lower.splitlines()[:3])
+        explicit_markers = (
             "deprecated",
             "superseded",
             "legacy policy",
@@ -936,11 +979,20 @@ class LocalDeterministicCrossReranker:
             "historical notes",
             "do not use",
             "obsolete",
-            "archived",
-        ):
-            if marker in doc_lower and marker not in query_lower:
-                deprecation_penalty = 0.22
-                break
+        )
+        status_archive_markers = (
+            "status: archived",
+            "[archived]",
+            "(archived)",
+        )
+        has_explicit_marker = any(
+            marker in doc_lower and marker not in query_lower for marker in explicit_markers
+        )
+        has_status_archive = any(
+            m in header_lower and m not in query_lower for m in status_archive_markers
+        )
+        if has_explicit_marker or has_status_archive:
+            deprecation_penalty = 0.22
 
         raw = 0.45 * recall + 0.20 * f1 + 0.20 * bigram_overlap + 0.15 * ident_bonus
         return round(max(0.0, min(1.0, raw - deprecation_penalty)), 6)
@@ -1008,7 +1060,8 @@ def get_reranker_provider(
     if resolved_mode == "sentence-transformers":
         return SentenceTransformersRerankerProvider(model_id=resolved_model)
 
-    return LocalDeterministicCrossReranker(model_id=resolved_model)
+    local_id = DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID if model_id is None else resolved_model
+    return LocalDeterministicCrossReranker(model_id=local_id)
 
 
 __all__ = [

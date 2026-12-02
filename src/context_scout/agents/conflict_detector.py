@@ -376,8 +376,21 @@ class ConflictDetector:
             c
             for c in chunks
             if not c.is_stale
-            and (c.source_type == "confluence" or c.doc_id.startswith("confluence:"))
-        ]
+            and c.source_type
+            in {
+                "confluence",
+                "slack",
+                "gmail",
+                "google_drive",
+                "linear",
+                "jira",
+                "github",
+                "enterprise_doc",
+                "internal_adr",
+                "rfc",
+                "markdown",
+            }
+        ][:20]
         if len(active_chunks) < 2:
             return []
 

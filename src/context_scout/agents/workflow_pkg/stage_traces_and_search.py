@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any
 
 from context_scout.agents.conflict_detector import ConflictDetector
@@ -244,15 +245,19 @@ def _build_domain_brief_from_citations(
         pub_date = getattr(chk, "published_date", None) if chk is not None else None
         label = format_doc_citation_label(cit, metadata=meta, published_date=pub_date)
         formatted_labels.append(label)
-        findings.append(f"{label} {cit.verbatim_quote}")
+        clean_quote = unicodedata.normalize("NFKC", cit.verbatim_quote)
+        findings.append(f"{label} {clean_quote}")
 
-    primary_title = citations[0].doc_title or citations[0].doc_id or "Verified Documentation"
+    primary_title = unicodedata.normalize(
+        "NFKC", citations[0].doc_title or citations[0].doc_id or "Verified Documentation"
+    )
     return DomainKnowledgeBrief(
         brief_title=primary_title,
         domain_id=domain_id,
-        executive_summary=(
+        executive_summary=unicodedata.normalize(
+            "NFKC",
             f"Grounded synthesis for '{user_prompt.strip()}' across "
-            f"{len(citations)} verified citation(s): {'; '.join(formatted_labels)}"
+            f"{len(citations)} verified citation(s): {'; '.join(formatted_labels)}",
         ),
         formal_expression_or_rule=None,
         core_findings_and_rules=findings,

@@ -441,9 +441,6 @@ class DocumentCitationGate:
         verified_count = 0
 
         for cit in citations:
-            is_confluence = "confluence" in cit.source_uri.lower() or cit.page_id is not None
-            is_jira = "jira" in cit.source_uri.lower() or cit.ticket_key is not None
-
             # Find matching chunk candidates
             candidates: list[tuple[str, str, str, dict[str, Any], bool]] = []
             exact_match = chunk_by_id.get(str(cit.chunk_id))
@@ -482,6 +479,24 @@ class DocumentCitationGate:
 
             # Provenance Check against candidate metadata
             matched_chunk_id, matched_doc_id, _chunk_text, chunk_meta, is_stale = candidates[0]
+            uri_low = cit.source_uri.lower()
+            is_http = uri_low.startswith(("http://", "https://"))
+            is_git_host = "github.com/" in uri_low or "gitlab.com/" in uri_low
+            is_confluence = bool(
+                cit.page_id is not None
+                or "page_id" in chunk_meta
+                or matched_doc_id.startswith("confluence:")
+                or "/wiki/spaces/" in uri_low
+                or "pageid=" in uri_low
+                or (is_http and not is_git_host and "/confluence" in uri_low)
+            )
+            is_jira = bool(
+                cit.ticket_key is not None
+                or "issue_key" in chunk_meta
+                or "ticket_key" in chunk_meta
+                or matched_doc_id.startswith("jira:")
+                or "/browse/" in uri_low
+            )
             prov_valid = True
             prov_code: CitationFailureCode | None = None
             prov_reason: str | None = None

@@ -10,8 +10,8 @@
 
 | Metric | 5d85e3e Baseline (10K) | Post-Fix HEAD (10K) | 95% Wilson CI (HEAD) |
 |---|---|---|---|
-| p50 Latency (ms) | 315.96 ms | 541.16 ms | — |
-| p95 Latency (ms) | 342.28 ms | 764.14 ms | — |
+| p50 Latency (ms) | 360.11 ms | 445.96 ms | — |
+| p95 Latency (ms) | 386.9 ms | 645.89 ms | — |
 | Top-5 Noise & Stale Rejection | 0 of 12 | 12 of 12 | [0.7575, 1.0] |
 | Multi-Version v3 Freshness | Not enforced (stale v1/v2 indexed) | 27 of 27 | [0.8754, 1.0] |
 | 2026 vs 2023 Conflict Disambiguation | 0 of 10 | 10 of 10 | [0.7225, 1.0] |
@@ -24,9 +24,9 @@
 
 | Pages | p50 Latency (ms) | p95 Latency (ms) | Noise Rejection | Conflicts | Tables | RBAC | Refusals |
 |---|---|---|---|---|---|---|---|
-| 1,000 | 128.61 | 168.63 | 12/12 | 10/10 | 10/10 | 12/12 | 0/51 (0.0%) |
-| 5,000 | 301.06 | 453.72 | 12/12 | 10/10 | 10/10 | 12/12 | 0/51 (0.0%) |
-| 10,000 | 541.16 | 764.14 | 12/12 | 10/10 | 10/10 | 12/12 | 0/51 (0.0%) |
+| 1,000 | 91.49 | 126.61 | 12/12 | 10/10 | 10/10 | 12/12 | 0/51 (0.0%) |
+| 5,000 | 250.29 | 380.06 | 12/12 | 10/10 | 10/10 | 12/12 | 0/51 (0.0%) |
+| 10,000 | 445.96 | 645.89 | 12/12 | 10/10 | 10/10 | 12/12 | 0/51 (0.0%) |
 
 ## Methodology & Limitations
 
