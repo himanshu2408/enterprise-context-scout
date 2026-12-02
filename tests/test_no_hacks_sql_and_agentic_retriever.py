@@ -1,0 +1,679 @@
+"""Regression & negative-control suite for ranked PG17 FTS, timeouts & AgenticDocRetriever."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import date
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+
+from context_scout.agents.workflow_pkg.agentic_doc_retriever import (
+    AgenticDocRetriever,
+    extract_cross_doc_references,
+)
+from context_scout.config import ScoutSettings
+from context_scout.db.repositories import (
+    DocChunkRecord,
+    InMemoryRLSRepository,
+    PostgresRLSRepository,
+)
+from context_scout.db.session import RLSConnectionManager
+from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
+from context_scout.schemas.contracts import PrincipalContext, RoleType
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _unit_vec(dim: int, hot_idx: int) -> list[float]:
+    vec = [0.005] * dim
+    vec[hot_idx % dim] = 1.0
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [round(v / norm, 6) for v in vec]
+
+
+def test_source_hygiene_no_hacks_no_hardcoded_60s_timeouts_and_loc_caps() -> None:
+    """Negative control: banned wordlists, regex hacks, 60000ms timeouts, and >1200 LOC absent."""
+    owned_rel_paths = (
+        "src/context_scout/db/repos/pg_doc_agentic_tools.py",
+        "src/context_scout/db/repos/pg_doc_chunks_search.py",
+        "src/context_scout/mcp_servers/common.py",
+        "src/context_scout/agents/workflow_pkg/agentic_doc_retriever.py",
+        "src/context_scout/agents/workflow_pkg/agentic_doc_tools.py",
+    )
+    banned_tokens = (
+        "_LOW_IDF_WORDS",
+        "_MULTI_DOC_RE",
+        "_RECENCY_MARKERS",
+        "year - 2018",
+        "year-2018",
+        "'60000'",
+        '"60000"',
+        "'15000'",
+    )
+    for rel in owned_rel_paths:
+        path = REPO_ROOT / rel
+        src = path.read_text(encoding="utf-8")
+        loc = len(src.splitlines())
+        assert loc <= 1200, f"{rel} exceeds 1200 LOC ({loc})"
+        for tok in banned_tokens:
+            assert tok not in src, f"Banned hack/timeout token {tok!r} found in {rel}"
+
+    pg_tools_src = (REPO_ROOT / "src/context_scout/db/repos/pg_doc_agentic_tools.py").read_text(
+        encoding="utf-8"
+    )
+    assert "LIMIT 250" not in pg_tools_src
+    assert "LIMIT 45" not in pg_tools_src
+    assert "ts_rank_cd(" in pg_tools_src
+
+
+def test_cross_doc_reference_extractor_rejects_covid19_gpt4_f35_false_positives() -> None:
+    """Negative control: non-ticket hyphenated tokens never trigger fake issue-key Hop 2."""
+    tenant_id = uuid4()
+    chunk = DocChunkRecord(
+        chunk_id=uuid4(),
+        tenant_id=tenant_id,
+        domain_id="d_refs",
+        doc_id="news-1",
+        doc_title="AI & Aviation Briefing",
+        source_uri="https://example.org/news-1",
+        market_scope=None,
+        published_date=date(2025, 5, 1),
+        authority_weight=1.0,
+        section_heading="Summary",
+        contextual_header="[news | AI & Aviation Briefing]",
+        verbatim_content=(
+            "During COVID-19 recovery, GPT-4 analyzed F-35 telemetry signed with SHA-256 "
+            "and AES-256 under ISO-27001, while Jira ENG-421 and PR-19422 tracked #8841."
+        ),
+        metadata_json={},
+        allowed_scopes=["public_docs"],
+        embedding=_unit_vec(768, 1),
+        source_type="news",
+        chunk_ordinal=0,
+    )
+    refs = extract_cross_doc_references([chunk])
+    assert "ENG-421" in refs.issue_keys
+    assert "PR-19422" in refs.issue_keys
+    assert "#8841" in refs.pr_refs
+    for false_pos in ("COVID-19", "GPT-4", "F-35", "SHA-256", "AES-256", "ISO-27001"):
+        assert false_pos not in refs.issue_keys
+
+
+def test_statement_timeout_routes_strictly_from_scout_settings() -> None:
+    """Verifies PostgresScoutGraphAdapter applies ScoutSettings.query_statement_timeout_ms."""
+    executed_sql: list[tuple[str, object]] = []
+
+    class _RecordingCursor:
+        def __enter__(self) -> _RecordingCursor:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _RecordingConn:
+        def execute(self, sql: str, params: object = None) -> _RecordingConn:
+            executed_sql.append((sql, params))
+            return self
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return []
+
+        def fetchone(self) -> tuple[object, ...]:
+            return (10,)
+
+        def cursor(self) -> _RecordingCursor:
+            return _RecordingCursor()
+
+    class _FakeTxCtx:
+        def __enter__(self) -> _RecordingConn:
+            return _RecordingConn()
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _FakeConnMgr:
+        def scoped_transaction(self, *_args: object, **_kwargs: object) -> _FakeTxCtx:
+            return _FakeTxCtx()
+
+    settings = ScoutSettings(query_statement_timeout_ms=3450)
+    adapter = PostgresScoutGraphAdapter(_FakeConnMgr(), settings=settings)  # type: ignore[arg-type]
+    principal = PrincipalContext(
+        user_id="timeout_tester",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=uuid4(),
+    )
+    vec = _unit_vec(768, 3)
+
+    adapter.fetch_doc_chunk_windows(principal, "dom", [("doc-1", 0)])
+    adapter.search_doc_chunks_lexical_exact(principal, "dom", ["quorum"])
+    adapter.fetch_agentic_candidate_pool(principal, "dom", vec, ["quorum"])
+    adapter.search_doc_chunks_hybrid_rrf(principal, "dom", "quorum", vec)
+
+    timeout_calls = [
+        params for sql, params in executed_sql if "set_config('statement_timeout'" in sql
+    ]
+    assert len(timeout_calls) == 4
+    assert all(p == ("3450ms",) for p in timeout_calls)
+
+
+def test_round_robin_hydration_prevents_chat_starvation_across_14_docs() -> None:
+    """Two 12-chunk Slack threads at #1-#2 must NEVER starve docs #3..#14."""
+    repo = InMemoryRLSRepository()
+    tenant_id = uuid4()
+    principal = PrincipalContext(
+        user_id="rr_tester",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tenant_id,
+    )
+    q_vec = _unit_vec(768, 0)
+
+    # Docs 0 and 1: 12-chunk Slack threads with highest relevance
+    for d_idx in range(2):
+        for ord_i in range(12):
+            repo.insert_doc_chunk(
+                principal,
+                DocChunkRecord(
+                    chunk_id=uuid4(),
+                    tenant_id=tenant_id,
+                    domain_id="d_rr",
+                    doc_id=f"slack-heavy-{d_idx}",
+                    doc_title=f"Incident Thread {d_idx}",
+                    source_uri=f"slack://inc/{d_idx}",
+                    market_scope=None,
+                    published_date=date(2025, 6, 1 + d_idx),
+                    authority_weight=1.0,
+                    section_heading=f"msg {ord_i}",
+                    contextual_header=f"[slack | Incident Thread {d_idx}]",
+                    verbatim_content=(
+                        f"Critical TrafficEscrow quorum alert {ord_i}"
+                        if ord_i == 5
+                        else f"Follow-up chat message {ord_i} in thread {d_idx}"
+                    ),
+                    metadata_json={},
+                    allowed_scopes=["public_eng"],
+                    embedding=q_vec if ord_i == 5 else _unit_vec(768, 100 + ord_i),
+                    source_type="slack",
+                    chunk_ordinal=ord_i,
+                ),
+            )
+
+    # Docs 2..13: 12 distinct single/two-chunk Confluence & Jira documents
+    for d_idx in range(2, 14):
+        for ord_i in range(2):
+            repo.insert_doc_chunk(
+                principal,
+                DocChunkRecord(
+                    chunk_id=uuid4(),
+                    tenant_id=tenant_id,
+                    domain_id="d_rr",
+                    doc_id=f"doc-spec-{d_idx:02d}",
+                    doc_title=f"Service Spec {d_idx:02d}",
+                    source_uri=f"confluence://spec/{d_idx:02d}",
+                    market_scope=None,
+                    published_date=date(2025, 6, 10),
+                    authority_weight=1.0,
+                    section_heading=f"sec {ord_i}",
+                    contextual_header=f"[confluence | Service Spec {d_idx:02d}]",
+                    verbatim_content=(
+                        f"TrafficEscrow quorum rule for service {d_idx}"
+                        if ord_i == 0
+                        else f"Appendix details for service {d_idx}"
+                    ),
+                    metadata_json={},
+                    allowed_scopes=["public_eng"],
+                    embedding=q_vec if ord_i == 0 else _unit_vec(768, 200 + d_idx),
+                    source_type="confluence",
+                    chunk_ordinal=ord_i,
+                ),
+            )
+
+    retriever = AgenticDocRetriever(repo=repo, reranker=None, embed_fn=lambda _: q_vec)
+    res = retriever.retrieve(
+        principal=principal,
+        domain_id="d_rr",
+        query="TrafficEscrow quorum alert",
+        query_embedding=q_vec,
+    )
+
+    assert len(res.ranked_doc_ids) == 14
+    assert len(res.chunks) <= 28
+    docs_in_chunks = {c.doc_id for c in res.chunks}
+    # Every single one of the 14 top_docs gets representation (0 starvation)
+    assert docs_in_chunks == set(res.ranked_doc_ids)
+    assert len(docs_in_chunks) == 14
+
+    # Verify per-doc cap (<= 3 chunks) and monotonic chunk_ordinal order within each doc
+    by_doc: dict[str, list[int]] = {}
+    for ch in res.chunks:
+        by_doc.setdefault(ch.doc_id, []).append(ch.chunk_ordinal)
+    for did, ords in by_doc.items():
+        assert 1 <= len(ords) <= 3, f"{did} got {len(ords)} chunks"
+        assert ords == sorted(ords), f"{did} ordinals out of order: {ords}"
+
+    assert set(res.doc_scores.keys()) == set(res.ranked_doc_ids)
+    assert all(0.0 <= sc <= 1.0 for sc in res.doc_scores.values())
+
+
+def test_llm_bounded_loop_stops_at_hop1_when_sufficient_and_expands_to_hop3_on_gaps() -> None:
+    """Verifies Hop-1 early stopping on sufficiency and 3-hop unseen-doc expansion on gaps."""
+    repo = InMemoryRLSRepository()
+    tenant_id = uuid4()
+    principal = PrincipalContext(
+        user_id="loop_tester",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tenant_id,
+    )
+    vec_a = _unit_vec(768, 10)
+    vec_b = _unit_vec(768, 20)
+    vec_c = _unit_vec(768, 30)
+
+    repo.insert_doc_chunk(
+        principal,
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=tenant_id,
+            domain_id="d_loop",
+            doc_id="doc-hop1-anchor",
+            doc_title="Gateway Postmortem Index",
+            source_uri="confluence://pm/index",
+            market_scope=None,
+            published_date=date(2025, 4, 1),
+            authority_weight=1.0,
+            section_heading="Overview",
+            contextual_header="[confluence | Gateway Postmortem Index]",
+            verbatim_content="Gateway outage root cause is tracked in BridgeServiceAlpha.",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=vec_a,
+            source_type="confluence",
+            chunk_ordinal=0,
+        ),
+    )
+    repo.insert_doc_chunk(
+        principal,
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=tenant_id,
+            domain_id="d_loop",
+            doc_id="doc-hop2-bridge",
+            doc_title="BridgeServiceAlpha Incident Report",
+            source_uri="jira://INC-771",
+            market_scope=None,
+            published_date=date(2025, 4, 2),
+            authority_weight=1.0,
+            section_heading="Details",
+            contextual_header="[jira | BridgeServiceAlpha Incident Report]",
+            verbatim_content="BridgeServiceAlpha failed when DownstreamVaultZeta rotated keys.",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=vec_b,
+            source_type="jira",
+            chunk_ordinal=0,
+        ),
+    )
+    repo.insert_doc_chunk(
+        principal,
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=tenant_id,
+            domain_id="d_loop",
+            doc_id="doc-hop3-leaf",
+            doc_title="DownstreamVaultZeta Remediation",
+            source_uri="github://pr/5502",
+            market_scope=None,
+            published_date=date(2025, 4, 3),
+            authority_weight=1.0,
+            section_heading="Fix",
+            contextual_header="[github | DownstreamVaultZeta Remediation]",
+            verbatim_content="DownstreamVaultZeta added dual-key grace period of 24 hours.",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=vec_c,
+            source_type="github",
+            chunk_ordinal=0,
+        ),
+    )
+
+    def _embed(txt: str) -> list[float]:
+        low = txt.lower()
+        if "downstreamvaultzeta" in low:
+            return vec_c
+        if "bridgeservicealpha" in low:
+            return vec_b
+        return vec_a
+
+    # Case 1: Sufficient at Hop 1 -> must stop immediately with hops_used == 1
+    hop1_stop_calls: list[int] = []
+
+    def _llm_sufficient(prompt: str, max_tokens: int) -> str:
+        hop1_stop_calls.append(max_tokens)
+        if "search query planner" in prompt:
+            return json.dumps(
+                {
+                    "semantic_probe": "gateway postmortem index overview",
+                    "lexical_probes": ["Gateway outage"],
+                    "title_query": None,
+                    "source_types": [],
+                    "published_after": None,
+                    "published_before": None,
+                    "multi_doc_enumeration": False,
+                }
+            )
+        return json.dumps({"sufficient": True, "multi_doc_set_query": False, "follow_ups": []})
+
+    ret_stop = AgenticDocRetriever(
+        repo=repo,
+        reranker=None,
+        embed_fn=_embed,
+        llm_complete_fn=_llm_sufficient,
+        max_hops=3,
+    )
+    res_stop = ret_stop.retrieve(
+        principal=principal,
+        domain_id="d_loop",
+        query="Which service is named in the Gateway Postmortem Index?",
+    )
+    assert res_stop.hops_used == 1
+    assert len(hop1_stop_calls) == 2
+
+    # Case 2: 3-hop chain chasing BridgeServiceAlpha -> DownstreamVaultZeta
+    def _llm_three_hops(prompt: str, max_tokens: int) -> str:
+        _ = max_tokens
+        if "search query planner" in prompt:
+            return json.dumps(
+                {
+                    "semantic_probe": "gateway outage root cause",
+                    "lexical_probes": ["Gateway Postmortem"],
+                    "title_query": None,
+                    "source_types": [],
+                    "published_after": None,
+                    "published_before": None,
+                    "multi_doc_enumeration": True,
+                }
+            )
+        if "completed hop 1" in prompt:
+            return json.dumps(
+                {
+                    "sufficient": False,
+                    "multi_doc_set_query": True,
+                    "missing_info": "Need BridgeServiceAlpha failure cause",
+                    "follow_ups": [
+                        {
+                            "tool": "hybrid",
+                            "query": "BridgeServiceAlpha incident failure",
+                            "source_types": ["jira"],
+                        }
+                    ],
+                }
+            )
+        return json.dumps(
+            {
+                "sufficient": False,
+                "multi_doc_set_query": True,
+                "missing_info": "Need DownstreamVaultZeta fix",
+                "follow_ups": [
+                    {
+                        "tool": "lexical",
+                        "query": "DownstreamVaultZeta grace period",
+                        "source_types": ["github"],
+                    }
+                ],
+            }
+        )
+
+    class _SelectiveRepo(InMemoryRLSRepository):
+        """Returns only top-cosine hits so Hop 1 only sees vec_a until Hop 2/3 query vec_b/vec_c."""
+
+        def fetch_agentic_candidate_pool(
+            self,
+            principal: PrincipalContext,
+            domain_id: str,
+            query_embedding: list[float],
+            websearch_probes: list[str] | tuple[str, ...],
+            *,
+            vec_limit: int = 220,
+            per_probe_limit: int = 45,
+            include_stale: bool = False,
+        ) -> list[tuple[DocChunkRecord, float, int]]:
+            rows = super().fetch_agentic_candidate_pool(
+                principal,
+                domain_id,
+                query_embedding,
+                websearch_probes,
+                vec_limit=vec_limit,
+                per_probe_limit=per_probe_limit,
+                include_stale=include_stale,
+            )
+            return [(r, c, f) for r, c, f in rows if c >= 0.85]
+
+    sel_repo = _SelectiveRepo()
+    for ch in repo.list_visible_doc_chunks(principal, "d_loop"):
+        sel_repo.insert_doc_chunk(principal, ch)
+
+    ret_3hop = AgenticDocRetriever(
+        repo=sel_repo,
+        reranker=None,
+        embed_fn=_embed,
+        llm_complete_fn=_llm_three_hops,
+        max_hops=3,
+    )
+    res_3hop = ret_3hop.retrieve(
+        principal=principal,
+        domain_id="d_loop",
+        query="Trace the Gateway outage to the final DownstreamVault remediation.",
+        top_docs=5,
+    )
+    assert res_3hop.hops_used == 3
+    assert {"doc-hop1-anchor", "doc-hop2-bridge", "doc-hop3-leaf"}.issubset(
+        set(res_3hop.ranked_doc_ids)
+    )
+    assert len(res_3hop.cross_refs_followed) == 2
+
+
+def test_pg17_ranked_fts_beats_heap_order_and_enforces_structured_filters_under_rls() -> None:
+    """Proves PG17 FTS ranks high-density hits above 60 earlier heap rows under FORCE RLS."""
+    settings = ScoutSettings()
+    try:
+        with psycopg.connect(settings.db_admin_url, connect_timeout=2) as chk:
+            chk.execute("SELECT 1;")
+    except Exception:
+        pytest.skip("Local PG17 not reachable")
+
+    tenant_a = uuid4()
+    tenant_b = uuid4()
+    domain_id = f"test_ranked_fts_{uuid4().hex[:10]}"
+
+    ingest_a = PrincipalContext(
+        user_id="ing_a",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng", "secret_exec", "system:connector_ingest"],
+        tenant_id=tenant_a,
+    )
+    ingest_b = PrincipalContext(
+        user_id="ing_b",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng", "system:connector_ingest"],
+        tenant_id=tenant_b,
+    )
+    reader_a = PrincipalContext(
+        user_id="read_a",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tenant_a,
+    )
+    mgr = RLSConnectionManager(settings.db_app_url, use_pool=False)
+    repo = PostgresRLSRepository()
+    q_vec = _unit_vec(768, 7)
+
+    # 60 low-density filler rows inserted FIRST so unranked LIMIT 10/45 heap scans would pick them
+    filler_chunks = [
+        DocChunkRecord(
+            chunk_id=UUID(int=1000 + i),
+            tenant_id=tenant_a,
+            domain_id=domain_id,
+            doc_id=f"filler-{i:03d}",
+            doc_title=f"General Notes {i:03d}",
+            source_uri=f"slack://notes/{i:03d}",
+            market_scope=None,
+            published_date=date(2024, 3, 1),
+            authority_weight=1.0,
+            section_heading="Body",
+            contextual_header=f"[slack | General Notes {i:03d}]",
+            verbatim_content=(
+                f"Background padding text {i} mentioning zephyrquorum once among many unrelated "
+                "operational sentences about office snacks and parking permits."
+            ),
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=_unit_vec(768, 100 + (i % 40)),
+            source_type="slack",
+            chunk_ordinal=0,
+        )
+        for i in range(60)
+    ]
+
+    # High-density authoritative target inserted AFTER all 60 filler rows
+    gold_target = DocChunkRecord(
+        chunk_id=uuid4(),
+        tenant_id=tenant_a,
+        domain_id=domain_id,
+        doc_id="confluence-zephyr-spec",
+        doc_title="ZephyrQuorum Consensus Specification",
+        source_uri="confluence://arch/zephyr",
+        market_scope=None,
+        published_date=date(2025, 8, 15),
+        authority_weight=1.3,
+        section_heading="ZephyrQuorum Protocol",
+        contextual_header="[confluence | ZephyrQuorum Consensus Specification]",
+        verbatim_content=(
+            "ZephyrQuorum consensus protocol requires zephyrquorum lease validation, "
+            "zephyrquorum fencing tokens, and zephyrquorum leader election."
+        ),
+        metadata_json={},
+        allowed_scopes=["public_eng"],
+        embedding=_unit_vec(768, 300),
+        source_type="confluence",
+        chunk_ordinal=0,
+    )
+
+    secret_scope_chunk = DocChunkRecord(
+        chunk_id=uuid4(),
+        tenant_id=tenant_a,
+        domain_id=domain_id,
+        doc_id="secret-zephyr",
+        doc_title="ZephyrQuorum Executive Secret",
+        source_uri="confluence://exec/zephyr",
+        market_scope=None,
+        published_date=date(2025, 8, 20),
+        authority_weight=2.0,
+        section_heading="ZephyrQuorum Secret",
+        contextual_header="[confluence | ZephyrQuorum Executive Secret]",
+        verbatim_content="zephyrquorum zephyrquorum zephyrquorum confidential acquisition.",
+        metadata_json={},
+        allowed_scopes=["secret_exec"],
+        embedding=q_vec,
+        source_type="confluence",
+        chunk_ordinal=0,
+    )
+
+    other_tenant_chunk = DocChunkRecord(
+        chunk_id=uuid4(),
+        tenant_id=tenant_b,
+        domain_id=domain_id,
+        doc_id="tenant-b-zephyr",
+        doc_title="ZephyrQuorum Tenant B",
+        source_uri="confluence://b/zephyr",
+        market_scope=None,
+        published_date=date(2025, 8, 20),
+        authority_weight=2.0,
+        section_heading="ZephyrQuorum",
+        contextual_header="[confluence | ZephyrQuorum Tenant B]",
+        verbatim_content="zephyrquorum zephyrquorum zephyrquorum tenant B private.",
+        metadata_json={},
+        allowed_scopes=["public_eng"],
+        embedding=q_vec,
+        source_type="confluence",
+        chunk_ordinal=0,
+    )
+
+    try:
+        with psycopg.connect(settings.db_admin_url) as adm:
+            for tid in (tenant_a, tenant_b):
+                adm.execute(
+                    """
+                    INSERT INTO domain_packs (
+                        tenant_id, domain_id, display_name, lora_adapter_id,
+                        primary_truth_source, freshness_half_life_days, config_json
+                    )
+                    VALUES (%s, %s, %s, %s, 'document', 365, '{}'::jsonb)
+                    ON CONFLICT (tenant_id, domain_id) DO NOTHING;
+                    """,
+                    (tid, domain_id, f"Test {domain_id}", f"adapter_{domain_id}"),
+                )
+            adm.commit()
+
+        with mgr.scoped_transaction(ingest_a) as conn:
+            repo.upsert_doc_chunks_copy_batch(
+                conn, [*filler_chunks, gold_target, secret_scope_chunk]
+            )
+        with mgr.scoped_transaction(ingest_b) as conn:
+            repo.upsert_doc_chunks_copy_batch(conn, [other_tenant_chunk])
+
+        with mgr.scoped_transaction(reader_a) as conn:
+            # 1. per_probe_limit=10 MUST still capture gold_target at FTS rank #1 (not filler 0..9!)
+            pool = repo.fetch_agentic_candidate_pool(
+                conn,
+                domain_id,
+                q_vec,
+                ["zephyrquorum"],
+                vec_limit=10,
+                per_probe_limit=10,
+            )
+            pool_ids = {rec.chunk_id for rec, _, _ in pool}
+            assert gold_target.chunk_id in pool_ids
+            assert secret_scope_chunk.chunk_id not in pool_ids
+            assert other_tenant_chunk.chunk_id not in pool_ids
+            gold_row = next(item for item in pool if item[0].chunk_id == gold_target.chunk_id)
+            assert gold_row[2] == 1
+
+            # 2. Structured filters: source_types, published_after, published_before, title_query
+            lex_top = repo.search_doc_chunks_lexical_exact(
+                conn,
+                domain_id,
+                ["zephyrquorum"],
+                top_k=5,
+            )
+            assert lex_top[0].chunk_id == gold_target.chunk_id
+
+            lex_filtered = repo.search_doc_chunks_lexical_exact(
+                conn,
+                domain_id,
+                ["zephyrquorum"],
+                source_types=["confluence"],
+                published_after=date(2025, 1, 1),
+                published_before=date(2025, 12, 31),
+                title_query="Consensus Specification",
+                top_k=5,
+            )
+            assert [c.chunk_id for c in lex_filtered] == [gold_target.chunk_id]
+
+            lex_date_excluded = repo.search_doc_chunks_lexical_exact(
+                conn,
+                domain_id,
+                ["zephyrquorum"],
+                published_before=date(2024, 1, 1),
+                top_k=5,
+            )
+            assert lex_date_excluded == []
+    finally:
+        with psycopg.connect(settings.db_admin_url) as adm:
+            adm.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (domain_id,))
+            adm.execute("DELETE FROM domain_packs WHERE domain_id = %s;", (domain_id,))
+            adm.commit()
