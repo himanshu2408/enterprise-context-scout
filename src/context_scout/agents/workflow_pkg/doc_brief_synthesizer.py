@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -55,6 +56,10 @@ from context_scout.security.guardrails import (
 
 logger = logging.getLogger(__name__)
 
+SYNTHESIS_MAX_CHUNKS: int = 24
+SYNTHESIS_MAX_PER_DOC: int = 3
+SYNTHESIS_MAX_TOTAL_CHARS: int = 36_000
+
 
 class DocBriefSynthesizerMixin:
     """Gemma-4 & deterministic doc brief synthesis methods for LocalGemmaClient."""
@@ -74,6 +79,8 @@ class DocBriefSynthesizerMixin:
         llm_backend: LLMBackendSPI | None
         _active_domain_id: str | None
         _last_chunks_fed: int
+        _last_retrieved_chunks: list[DocChunkRecord]
+        _last_doc_scores: dict[str, float]
         _gpu_degraded_reason: str | None
 
         def _has_configured_live_backend(self) -> bool: ...
@@ -91,10 +98,10 @@ class DocBriefSynthesizerMixin:
     @staticmethod
     def _format_full_chunks_for_synthesis(
         chunks: list[DocChunkRecord],
-        max_total_chars: int = 28_000,
+        max_total_chars: int = SYNTHESIS_MAX_TOTAL_CHARS,
         max_chunk_chars: int = 3_600,
         max_chunks: int = 8,
-        max_per_doc: int = 3,
+        max_per_doc: int = SYNTHESIS_MAX_PER_DOC,
         *,
         nonce: str | None = None,
     ) -> list[str]:
@@ -135,12 +142,6 @@ class DocBriefSynthesizerMixin:
                 int(getattr(c, "chunk_ordinal", 0)),
             )
         )
-        distinct_dates = {
-            dt
-            for dt in (extract_effective_doc_date(c) for c in selected_chunks[:max_chunks])
-            if dt is not None
-        }
-        has_temporal_span = len(distinct_dates) >= 2
 
         formatted: list[str] = []
         used = 0
@@ -155,14 +156,9 @@ class DocBriefSynthesizerMixin:
             src_type = str(getattr(chk, "source_type", "doc") or "doc")
             eff_date = extract_effective_doc_date(chk)
             eff_str = eff_date.isoformat() if eff_date is not None else "unknown"
-            temporal_note = (
-                " [NEWER EVIDENCE SUPERSEDES OLDER DRAFT/MESSAGE UNLESS HISTORICAL STATE ASKED]"
-                if has_temporal_span and eff_date == max(distinct_dates)
-                else ""
-            )
             untrusted_chunk_text = (
                 f"[doc_id={chk.doc_id} | source_type={src_type} | effective_date={eff_str} | "
-                f"title={chk.doc_title}]{temporal_note}\n"
+                f"title={chk.doc_title}]\n"
                 f"doc_id: {chk.doc_id}\n"
                 f"doc_title: {chk.doc_title}\n"
                 f"source_uri: {chk.source_uri}\n"
@@ -399,6 +395,8 @@ class DocBriefSynthesizerMixin:
     ) -> DomainKnowledgeBrief | None:
         """Synthesizes a domain-agnostic DomainKnowledgeBrief for any document/knowledge domain."""
         self._last_chunks_fed = 0
+        self._last_retrieved_chunks = []
+        self._last_doc_scores = {}
         self._gpu_degraded_reason = None
         has_injected_chunks = "Retrieved Corpus Chunk:" in user_prompt or repo is None
         can_call_mlx = (not self.simulate_gpu_overload) and (self.use_live_mlx or self.is_online())
@@ -504,19 +502,83 @@ class DocBriefSynthesizerMixin:
                     AgenticDocRetriever,
                 )
 
-                ag_res = AgenticDocRetriever(
-                    repo=raw_underlying,
-                    reranker=reranker,
-                    embed_fn=active_embed_fn,
-                    max_hops=3,
-                ).retrieve(
-                    principal=active_principal,
-                    domain_id=domain_id,
-                    query=user_prompt,
-                    top_docs=8,
-                    max_chunks_total=16,
-                )
+                active_llm_complete_fn: Callable[[str, int], str] | None = None
+                if not self.offline_mode and can_call_mlx:
+
+                    def _agentic_llm_complete(prompt_txt: str, max_toks: int = 256) -> str:
+                        if self.llm_backend is not None and self.llm_backend is not cast(Any, self):
+                            return self.llm_backend.complete(
+                                prompt=prompt_txt,
+                                domain_id=domain_id,
+                                max_tokens=max_toks,
+                                principal=active_principal,
+                                priority=priority,
+                            )
+                        if self.use_live_mlx:
+                            if self.gpu_quota_manager is not None:
+                                with self.gpu_quota_manager.lease(
+                                    active_principal,
+                                    priority=priority,
+                                    estimated_tokens=max(128, max_toks),
+                                ):
+                                    return self._call_in_process_mlx(
+                                        prompt_txt,
+                                        domain_id=domain_id,
+                                        max_tokens=max_toks,
+                                        principal=active_principal,
+                                    )
+                            return self._call_in_process_mlx(
+                                prompt_txt,
+                                domain_id=domain_id,
+                                max_tokens=max_toks,
+                                principal=active_principal,
+                            )
+                        return self.complete(
+                            prompt=prompt_txt,
+                            domain_id=domain_id,
+                            max_tokens=max_toks,
+                            principal=active_principal,
+                            priority=priority,
+                        )
+
+                    active_llm_complete_fn = _agentic_llm_complete
+
+                init_kwargs: dict[str, Any] = {
+                    "repo": raw_underlying,
+                    "reranker": reranker,
+                    "embed_fn": active_embed_fn,
+                    "max_hops": 3,
+                }
+                init_sig = inspect.signature(AgenticDocRetriever.__init__)
+                if active_llm_complete_fn is not None and (
+                    "llm_complete_fn" in init_sig.parameters
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in init_sig.parameters.values()
+                    )
+                ):
+                    init_kwargs["llm_complete_fn"] = active_llm_complete_fn
+
+                retriever_inst = AgenticDocRetriever(**init_kwargs)
+                retrieve_kwargs: dict[str, Any] = {
+                    "principal": active_principal,
+                    "domain_id": domain_id,
+                    "query": user_prompt,
+                    "top_docs": 14,
+                    "max_chunks_total": 28,
+                }
+                ret_sig = inspect.signature(retriever_inst.retrieve)
+                if active_llm_complete_fn is not None and (
+                    "llm_complete_fn" in ret_sig.parameters
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in ret_sig.parameters.values()
+                    )
+                ):
+                    retrieve_kwargs["llm_complete_fn"] = active_llm_complete_fn
+
+                ag_res = retriever_inst.retrieve(**retrieve_kwargs)
                 chunks = list(ag_res.chunks)
+                self._last_doc_scores = dict(ag_res.doc_scores)
             if not chunks:
                 if len(plan.facets) >= 2 or plan.is_acronym_query:
                     chunks = _stratified_doc_search(
@@ -543,7 +605,8 @@ class DocBriefSynthesizerMixin:
             .lower()
             not in {"exclude", "demote"}
         ]
-        self._last_chunks_fed = min(15, len(fresh_chunks))
+        self._last_retrieved_chunks = list(fresh_chunks)
+        self._last_chunks_fed = min(SYNTHESIS_MAX_CHUNKS, len(fresh_chunks))
         chunks_by_id = {str(c.chunk_id): c for c in fresh_chunks}
         verified_citations = self._extract_verified_doc_citations(
             fresh_chunks,
@@ -556,7 +619,7 @@ class DocBriefSynthesizerMixin:
 
         query_facets, missing_aspects, completeness_ratio = _evaluate_query_plan_coverage(
             plan,
-            doc_chunks=fresh_chunks[:15],
+            doc_chunks=fresh_chunks[:SYNTHESIS_MAX_CHUNKS],
             code_slices=[],
             domain_id=domain_id,
         )
@@ -592,24 +655,11 @@ class DocBriefSynthesizerMixin:
             kb.core_findings_and_rules = [
                 unicodedata.normalize("NFKC", r) for r in kb.core_findings_and_rules
             ]
-            if (
-                mode in ("live_qlora_json", "live_base_gemma4_json")
-                and kb.sufficiency_verdict == "sufficient"
-                and not kb.missing_aspects
-                and all_facets_not_found
-            ):
-                kb.query_facets = query_facets
-                kb.missing_or_unverified_aspects = []
-                kb.missing_aspects = []
-                kb.completeness_ratio = 1.0
-                kb.synthesis_mode = mode
-                return kb
             kb.query_facets = query_facets
             kb.missing_or_unverified_aspects = list(
                 dict.fromkeys([*missing_aspects, *kb.missing_aspects])
             )
             kb.missing_aspects = list(kb.missing_or_unverified_aspects)
-            kb.completeness_ratio = completeness_ratio
             kb.synthesis_mode = mode
             if missing_aspects and kb.sufficiency_verdict == "sufficient":
                 if mode in ("deterministic_extractive_fallback", "degraded_extractive_reranked"):
@@ -620,11 +670,9 @@ class DocBriefSynthesizerMixin:
                     kb.sufficiency_verdict = "insufficient"
                 elif completeness_ratio > 0.0:
                     kb.sufficiency_verdict = "partial"
-            if missing_aspects and "not found" not in kb.executive_summary.lower():
-                kb.executive_summary = (
-                    f"{kb.executive_summary} | Missing from indexed corpus: "
-                    + "; ".join(missing_aspects)
-                )
+            kb.completeness_ratio = (
+                0.0 if kb.sufficiency_verdict == "insufficient" else completeness_ratio
+            )
             return kb
 
         slicer = DeterministicSlicer()
@@ -643,7 +691,11 @@ class DocBriefSynthesizerMixin:
             )
             request_nonce = generate_untrusted_nonce()
             chunk_lines = self._format_full_chunks_for_synthesis(
-                fresh_chunks, max_chunks=15, nonce=request_nonce
+                fresh_chunks,
+                max_total_chars=SYNTHESIS_MAX_TOTAL_CHARS,
+                max_chunks=SYNTHESIS_MAX_CHUNKS,
+                max_per_doc=SYNTHESIS_MAX_PER_DOC,
+                nonce=request_nonce,
             )
             if not chunk_lines:
                 chunk_lines = [
@@ -680,9 +732,14 @@ class DocBriefSynthesizerMixin:
                     "- Answer the user's question directly and thoroughly ONLY from the chunks "
                     "above, enumerating every distinct supported sub-fact in "
                     "`core_findings_and_rules`.\n"
-                    "- When chunks have different `effective_date`s or conflicting statements, "
-                    "explicitly resolve temporal/source supersession (newer official "
-                    "docs/decisions supersede older drafts unless historical state is asked).\n"
+                    "- Pay close attention to `[doc_id | source_type | date]` headers: for "
+                    "timeline, sequence, or cross-date comparison questions, preserve each "
+                    "event's exact date; when multiple versions of the same policy/decision "
+                    "exist and the user asks for the current state, cite the authoritative "
+                    "latest decision while noting superseded context if helpful; if required "
+                    "facts are absent from the chunks, state clearly what is missing (and set "
+                    "`sufficiency_verdict='insufficient'` if the question cannot be answered "
+                    "at all).\n"
                     "- Set `sufficiency_verdict` to `'sufficient'` when the chunks answer the "
                     "core question, or `'partial'` when the chunks genuinely answer the core "
                     "subject or majority of facets while leaving minor sub-details uncovered "
@@ -705,7 +762,7 @@ class DocBriefSynthesizerMixin:
                     parsed_kb = _parse_gemma4_domain_knowledge_brief(
                         raw_mlx,
                         domain_id=domain_id,
-                        candidate_chunks=fresh_chunks,
+                        candidate_chunks=None,
                         live_mode=live_mode,
                     )
                     if parsed_kb is not None:
@@ -725,7 +782,7 @@ class DocBriefSynthesizerMixin:
                     return _parse_gemma4_domain_knowledge_brief(
                         repaired_raw,
                         domain_id=domain_id,
-                        candidate_chunks=fresh_chunks,
+                        candidate_chunks=None,
                         live_mode=live_mode,
                     )
 
@@ -752,8 +809,6 @@ class DocBriefSynthesizerMixin:
                         priority=priority,
                     )
                 if rag_kb is not None:
-                    if rag_kb.sufficiency_verdict == "insufficient" and all_facets_not_found:
-                        return None
                     grounded_cits = [
                         cit
                         for cit in rag_kb.verified_citations
@@ -763,10 +818,11 @@ class DocBriefSynthesizerMixin:
                             chunk_content=chunks_by_id[cit.chunk_id].verbatim_content,
                         ).is_valid
                     ]
-                    if rag_kb.sufficiency_verdict == "insufficient":
-                        rag_kb.verified_citations = grounded_cits or rag_kb.verified_citations
+                    if rag_kb.sufficiency_verdict == "insufficient" or grounded_cits:
+                        rag_kb.verified_citations = grounded_cits
                     else:
-                        rag_kb.verified_citations = grounded_cits or verified_citations
+                        rag_kb.sufficiency_verdict = "insufficient"
+                        rag_kb.verified_citations = []
                     return _finalize_kb(rag_kb, mode=live_mode)
             except GPUOverloadError as exc:
                 self._gpu_degraded_reason = f"gpu_quota_overload:{exc.scope}"
