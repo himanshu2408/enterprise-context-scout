@@ -83,7 +83,7 @@ from context_scout.mcp_servers.http_transport import (
 from context_scout.mcp_servers.http_transport import (
     resolve_traceparent_from_headers as resolve_traceparent_from_headers,
 )
-from context_scout.schemas.contracts import DocumentScope, PrincipalContext
+from context_scout.schemas.contracts import DEFAULT_TENANT_ID, DocumentScope, PrincipalContext
 from context_scout.security.rbac import (
     scoped_db_session,
 )
@@ -526,6 +526,9 @@ class PostgresScoutGraphAdapter:
 
         raw_scopes = r[12]
         scopes_list = [str(s) for s in raw_scopes] if isinstance(raw_scopes, (list, tuple)) else []
+        source_type = str(r[13]) if len(r) > 13 and r[13] is not None else "doc"
+        chunk_ordinal = int(str(r[14])) if len(r) > 14 and r[14] is not None else 0
+        tenant_id = _as_uuid(r[15]) if len(r) > 15 and r[15] is not None else DEFAULT_TENANT_ID
         return DocChunkRecord(
             chunk_id=_as_uuid(r[0]),
             domain_id=str(r[1]),
@@ -541,6 +544,9 @@ class PostgresScoutGraphAdapter:
             metadata_json=meta_dict,
             allowed_scopes=scopes_list,
             embedding=[],
+            source_type=source_type,
+            chunk_ordinal=chunk_ordinal,
+            tenant_id=tenant_id,
         )
 
     def list_visible_doc_chunks(
@@ -555,7 +561,7 @@ class PostgresScoutGraphAdapter:
                 SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
                        market_scope, published_date, authority_weight,
                        section_heading, contextual_header, verbatim_content,
-                       metadata_json, allowed_scopes
+                       metadata_json, allowed_scopes, source_type, chunk_ordinal, tenant_id
                 FROM doc_chunks
                 WHERE domain_id = %s
                   AND is_stale = FALSE
@@ -730,7 +736,7 @@ class PostgresScoutGraphAdapter:
                     SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
                            market_scope, published_date, authority_weight,
                            section_heading, contextual_header, verbatim_content,
-                           metadata_json, allowed_scopes
+                           metadata_json, allowed_scopes, source_type, chunk_ordinal, tenant_id
                     FROM doc_chunks, q
                     WHERE domain_id = %s
                       AND is_stale = FALSE
@@ -743,7 +749,7 @@ class PostgresScoutGraphAdapter:
                 SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
                        market_scope, published_date, authority_weight,
                        section_heading, contextual_header, verbatim_content,
-                       metadata_json, allowed_scopes
+                       metadata_json, allowed_scopes, source_type, chunk_ordinal, tenant_id
                 FROM candidates
                 ORDER BY ({score_expr}) DESC, authority_weight DESC, doc_id ASC, chunk_id ASC
                 LIMIT %s;
@@ -785,7 +791,7 @@ class PostgresScoutGraphAdapter:
                 SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
                        market_scope, published_date, authority_weight,
                        section_heading, contextual_header, verbatim_content,
-                       metadata_json, allowed_scopes
+                       metadata_json, allowed_scopes, source_type, chunk_ordinal, tenant_id
                 FROM doc_chunks
                 WHERE domain_id = %s
                   AND chunk_id = ANY(%s::uuid[])
@@ -876,6 +882,127 @@ class PostgresScoutGraphAdapter:
         repo = PostgresRLSRepository()
         with scoped_db_session(self.connection_manager, principal) as conn:
             return repo.upsert_scout_session(conn=conn, record=record)
+
+    def fetch_doc_chunk_windows(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        doc_anchors: list[tuple[str, int]] | tuple[tuple[str, int], ...],
+        *,
+        window_radius: int = 2,
+        max_chunks_per_doc: int = 8,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """Hydrates sibling chunk windows around (doc_id, chunk_ordinal) under Forced RLS."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            conn.execute("SET LOCAL statement_timeout = '15000';")
+            return repo.fetch_doc_chunk_windows(
+                conn=conn,
+                domain_id=domain_id,
+                doc_anchors=doc_anchors,
+                window_radius=window_radius,
+                max_chunks_per_doc=max_chunks_per_doc,
+                include_stale=include_stale,
+            )
+
+    def search_doc_chunks_lexical_exact(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        exact_terms: list[str] | tuple[str, ...],
+        *,
+        phrase_queries: list[str] | tuple[str, ...] = (),
+        source_types: list[str] | tuple[str, ...] | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        top_k: int = 15,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """Executes LEAKPROOF title+body exact/phrase lexical search under Forced RLS."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            conn.execute("SET LOCAL statement_timeout = '15000';")
+            return repo.search_doc_chunks_lexical_exact(
+                conn=conn,
+                domain_id=domain_id,
+                exact_terms=exact_terms,
+                phrase_queries=phrase_queries,
+                source_types=source_types,
+                date_from=date_from,
+                date_to=date_to,
+                top_k=top_k,
+                include_stale=include_stale,
+            )
+
+    def search_doc_chunks_hybrid_rrf(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        query_text: str,
+        query_embedding: list[float],
+        *,
+        market_scope: DocumentScope | str | None = None,
+        top_k: int = 15,
+        include_stale: bool = False,
+        min_calibrated_score: float = 0.0,
+        source_types: list[str] | tuple[str, ...] | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        relax_lexical_floor_for_reranker: bool = False,
+    ) -> list[Any]:
+        """Executes PG17 3-way Hybrid RRF with optional source/date & reranker-floor relax."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            return repo.search_doc_chunks_hybrid_rrf(
+                conn=conn,
+                domain_id=domain_id,
+                query_text=query_text,
+                query_embedding=query_embedding,
+                market_scope=market_scope,
+                top_k=top_k,
+                include_stale=include_stale,
+                min_calibrated_score=min_calibrated_score,
+                source_types=source_types,
+                date_from=date_from,
+                date_to=date_to,
+                relax_lexical_floor_for_reranker=relax_lexical_floor_for_reranker,
+            )
+
+    def fetch_agentic_candidate_pool(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        query_embedding: list[float],
+        websearch_probes: list[str] | tuple[str, ...],
+        *,
+        vec_limit: int = 220,
+        per_probe_limit: int = 45,
+        include_stale: bool = False,
+    ) -> list[tuple[DocChunkRecord, float, int]]:
+        """Executes single-round-trip HNSW + multi-branch FTS candidate pool under FORCE RLS."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            conn.execute("SET LOCAL statement_timeout = '30000';")
+            conn.execute("SET LOCAL hnsw.ef_search = '200';")
+            conn.execute("SET LOCAL hnsw.max_scan_tuples = '80000';")
+            return repo.fetch_agentic_candidate_pool(
+                conn=conn,
+                domain_id=domain_id,
+                query_embedding=query_embedding,
+                websearch_probes=websearch_probes,
+                vec_limit=vec_limit,
+                per_probe_limit=per_probe_limit,
+                include_stale=include_stale,
+            )
 
 
 __all__ = [

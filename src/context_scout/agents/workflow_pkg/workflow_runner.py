@@ -142,9 +142,17 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
                 ):
                     self.registry.load_all()
                 local_client.adapter_pool = self.registry.adapter_pool
+            if (
+                getattr(local_client, "_domain_registry", None) is None
+                and self.registry is not None
+            ):
+                local_client._domain_registry = self.registry
             self.local_client = local_client
         else:
-            self.local_client = LocalGemmaClient(adapter_pool=resolved_pool)
+            self.local_client = LocalGemmaClient(
+                adapter_pool=resolved_pool,
+                domain_registry=self.registry,
+            )
 
         resolved_router = (
             adapter_router

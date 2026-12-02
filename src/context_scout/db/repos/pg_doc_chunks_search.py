@@ -370,6 +370,10 @@ class _PgDocChunksSearchMixin:
         top_k: int = 5,
         include_stale: bool = False,
         min_calibrated_score: float = 0.0,
+        source_types: Sequence[str] | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        relax_lexical_floor_for_reranker: bool = False,
     ) -> list[RankedSearchHit]:
         """Executes index-backed 3-way Hybrid RRF (LEAKPROOF FTS + Title FTS + halfvec HNSW)."""
         q_dim = len(query_embedding)
@@ -448,6 +452,29 @@ class _PgDocChunksSearchMixin:
         market_clause_params: tuple[object, ...] = (
             (inferred_markets, inferred_markets) if market_only_query else ()
         )
+        src_list = [str(s).strip().lower() for s in (source_types or ()) if str(s).strip()]
+
+        def _meta_filter(alias: str = "") -> tuple[str, tuple[object, ...]]:
+            prefix = f"{alias}." if alias else ""
+            clauses: list[str] = []
+            f_params: list[object] = []
+            if src_list:
+                clauses.append(f"AND LOWER({prefix}source_type) = ANY(%s::text[])")
+                f_params.append(src_list)
+            if date_from is not None:
+                clauses.append(
+                    f"AND ({prefix}published_date IS NULL OR {prefix}published_date >= %s::date)"
+                )
+                f_params.append(date_from)
+            if date_to is not None:
+                clauses.append(
+                    f"AND ({prefix}published_date IS NULL OR {prefix}published_date <= %s::date)"
+                )
+                f_params.append(date_to)
+            return "\n                      ".join(clauses), tuple(f_params)
+
+        _, _ = _meta_filter("")
+        d_meta_sql, d_meta_params = _meta_filter("d")
         query = f"""
             WITH domain_size AS (
                 SELECT COUNT(*) AS cnt FROM (
@@ -628,7 +655,8 @@ class _PgDocChunksSearchMixin:
               AND (%s::text IS NULL OR d.market_scope = %s)
               AND d.authority_weight > 0.0
               AND (%s OR NOT d.is_stale)
-              AND NOT d.is_low_signal;
+              AND NOT d.is_low_signal
+              {d_meta_sql};
         """
         params: tuple[object, ...] = (
             domain_id,
@@ -673,6 +701,7 @@ class _PgDocChunksSearchMixin:
             market_str,
             market_str,
             include_stale,
+            *d_meta_params,
         )
         rows = conn.execute(query, params).fetchall()
         scored_hits: list[tuple[float, float, float, str, CalibratedRankedSearchHit]] = []
@@ -725,6 +754,10 @@ class _PgDocChunksSearchMixin:
                     (vec_cos >= 0.46 and (lexical_cov > 0.0 or not content_tokens))
                     or (vec_cos >= 0.50)
                     or (vec_rank <= 5 and vec_cos >= 0.48)
+                    or (
+                        relax_lexical_floor_for_reranker
+                        and (vec_cos >= 0.42 or (vec_rank <= 25 and vec_cos >= 0.35))
+                    )
                     or (
                         lexical_cov >= 0.34
                         and (vec_cos >= 0.18 or fts_score > 0.0 or title_score >= 0.18)

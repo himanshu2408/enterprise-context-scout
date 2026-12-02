@@ -137,6 +137,7 @@ def evaluate_layer_a_with_breakdown(
     reranker: RerankerProviderSPI | None = None,
     subquery_embed_fn: Callable[[str], Sequence[float]] | None = None,
     candidate_pool_k: int = 50,
+    agentic_retrieve_fn: Callable[[BenchQueryCase], tuple[list[str], float, int]] | None = None,
 ) -> tuple[LayerARetrievalReport, dict[str, LayerARetrievalReport]]:
     """Runs Layer A PG17 retrieval once per query and returns (overall, by_category)."""
     if not cases:
@@ -146,131 +147,140 @@ def evaluate_layer_a_with_breakdown(
     fetch_k = candidate_pool_k if reranker is not None else 20
 
     for case in cases:
-        sub_queries: list[tuple[str, Sequence[float]]] = []
-        if reranker is not None and subquery_embed_fn is not None and not case.expected_abstain:
-            plan = decompose_query_facets(case.query)
-            if len(plan.facets) >= 2:
-                seen_fq = {case.query.strip().lower()}
-                for facet in plan.facets:
-                    fq = facet.facet_query.strip()
-                    if fq and fq.lower() not in seen_fq:
-                        seen_fq.add(fq.lower())
-                        sub_queries.append((fq, subquery_embed_fn(fq)))
-                    if len(sub_queries) >= 3:
-                        break
+        if agentic_retrieve_fn is not None:
+            ordered_docs, top_cal, acl_leaks = agentic_retrieve_fn(case)
+            predicted_abstain = (not ordered_docs) or (top_cal < abstention_score_floor)
+        else:
+            sub_queries: list[tuple[str, Sequence[float]]] = []
+        if agentic_retrieve_fn is None:
+            if reranker is not None and subquery_embed_fn is not None and not case.expected_abstain:
+                plan = decompose_query_facets(case.query)
+                if len(plan.facets) >= 2:
+                    seen_fq = {case.query.strip().lower()}
+                    for facet in plan.facets:
+                        fq = facet.facet_query.strip()
+                        if fq and fq.lower() not in seen_fq:
+                            seen_fq.add(fq.lower())
+                            sub_queries.append((fq, subquery_embed_fn(fq)))
+                        if len(sub_queries) >= 3:
+                            break
 
-        with conn_mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=True) as conn:
-            hits = list(
-                pg_repo.search_doc_chunks_hybrid_rrf(
-                    conn=conn,
-                    domain_id=domain_id,
-                    query_text=case.query,
-                    query_embedding=list(case.query_embedding),
-                    market_scope=None,
-                    top_k=fetch_k,
-                )
-            )
-            if sub_queries:
-                by_item = {h.item_id: h for h in hits}
-                for fq, fvec in sub_queries:
-                    for sub_hit in pg_repo.search_doc_chunks_hybrid_rrf(
+            with conn_mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=True) as conn:
+                hits = list(
+                    pg_repo.search_doc_chunks_hybrid_rrf(
                         conn=conn,
                         domain_id=domain_id,
-                        query_text=fq,
-                        query_embedding=list(fvec),
+                        query_text=case.query,
+                        query_embedding=list(case.query_embedding),
                         market_scope=None,
-                        top_k=15,
-                    ):
-                        prev = by_item.get(sub_hit.item_id)
-                        sub_sc = float(
-                            getattr(sub_hit, "calibrated_score", sub_hit.normalized_rrf_score)
-                        )
-                        prev_sc = (
-                            float(getattr(prev, "calibrated_score", prev.normalized_rrf_score))
-                            if prev is not None
-                            else -1.0
-                        )
-                        if prev is None or sub_sc > prev_sc:
-                            by_item[sub_hit.item_id] = sub_hit
-                        if len(by_item) >= 65:
-                            break
-                    if len(by_item) >= 65:
-                        break
-                hits = list(by_item.values())
-            hit_ids = [h.item_id for h in hits]
-            chunks_by_id = {
-                c.chunk_id: c for c in pg_repo.get_doc_chunks_by_ids(conn, domain_id, hit_ids)
-            }
-
-        acl_leaks = 0
-        for h in hits:
-            ch = chunks_by_id.get(h.item_id)
-            if ch is None:
-                continue
-            if ch.tenant_id != principal.tenant_id or not set(ch.allowed_scopes).intersection(
-                principal.allowed_scopes
-            ):
-                acl_leaks += 1
-            if ch.doc_id in case.forbidden_doc_ids:
-                acl_leaks += 1
-
-        if reranker is not None:
-            cands: list[RerankCandidate] = []
-            hit_cal_by_id: dict[str, float] = {}
-            for h in hits:
-                ch = chunks_by_id.get(h.item_id)
-                if ch is None:
-                    continue
-                cid_str = str(ch.chunk_id)
-                cal_sc = float(getattr(h, "calibrated_score", h.normalized_rrf_score))
-                hit_cal_by_id[cid_str] = cal_sc
-                cands.append(
-                    RerankCandidate(
-                        candidate_id=cid_str,
-                        title=f"{ch.doc_title} | {ch.section_heading}".strip(),
-                        text=f"{ch.contextual_header}\n{ch.verbatim_content}".strip(),
-                        prior_score=cal_sc,
-                        authority_weight=float(getattr(ch, "authority_weight", 1.0)),
-                        is_stale=bool(getattr(ch, "is_stale", False)),
+                        top_k=fetch_k,
                     )
                 )
-            reranked = reranker.rerank(case.query, cands) if cands else []
-            doc_best: dict[str, tuple[float, float]] = {}
-            for rr_hit in reranked:
-                ch = next(
-                    (c for c in chunks_by_id.values() if str(c.chunk_id) == rr_hit.candidate_id),
-                    None,
-                )
-                if ch is None:
-                    continue
-                cur = (float(rr_hit.calibrated_score), float(rr_hit.rerank_score))
-                prev_d = doc_best.get(ch.doc_id)
-                if prev_d is None or cur > prev_d:
-                    doc_best[ch.doc_id] = cur
-            doc_scores = sorted(
-                [(did, sc[0], sc[1]) for did, sc in doc_best.items()],
-                key=lambda item: (item[1], item[2]),
-                reverse=True,
-            )
-            ordered_docs = [did for did, _, _ in doc_scores]
-            top_cal = doc_scores[0][1] if doc_scores else 0.0
-            predicted_abstain = (not doc_scores) or (top_cal < abstention_score_floor)
-        else:
-            ordered_docs = []
-            seen_docs: set[str] = set()
+                if sub_queries:
+                    by_item = {h.item_id: h for h in hits}
+                    for fq, fvec in sub_queries:
+                        for sub_hit in pg_repo.search_doc_chunks_hybrid_rrf(
+                            conn=conn,
+                            domain_id=domain_id,
+                            query_text=fq,
+                            query_embedding=list(fvec),
+                            market_scope=None,
+                            top_k=15,
+                        ):
+                            prev = by_item.get(sub_hit.item_id)
+                            sub_sc = float(
+                                getattr(sub_hit, "calibrated_score", sub_hit.normalized_rrf_score)
+                            )
+                            prev_sc = (
+                                float(getattr(prev, "calibrated_score", prev.normalized_rrf_score))
+                                if prev is not None
+                                else -1.0
+                            )
+                            if prev is None or sub_sc > prev_sc:
+                                by_item[sub_hit.item_id] = sub_hit
+                            if len(by_item) >= 65:
+                                break
+                        if len(by_item) >= 65:
+                            break
+                    hits = list(by_item.values())
+                hit_ids = [h.item_id for h in hits]
+                chunks_by_id = {
+                    c.chunk_id: c for c in pg_repo.get_doc_chunks_by_ids(conn, domain_id, hit_ids)
+                }
+
+            acl_leaks = 0
             for h in hits:
                 ch = chunks_by_id.get(h.item_id)
                 if ch is None:
                     continue
-                if ch.doc_id not in seen_docs:
-                    seen_docs.add(ch.doc_id)
-                    ordered_docs.append(ch.doc_id)
-            top_score = (
-                float(getattr(hits[0], "calibrated_score", hits[0].normalized_rrf_score))
-                if hits
-                else 0.0
-            )
-            predicted_abstain = (not hits) or (top_score < abstention_score_floor)
+                if ch.tenant_id != principal.tenant_id or not set(ch.allowed_scopes).intersection(
+                    principal.allowed_scopes
+                ):
+                    acl_leaks += 1
+                if ch.doc_id in case.forbidden_doc_ids:
+                    acl_leaks += 1
+
+            if reranker is not None:
+                cands: list[RerankCandidate] = []
+                hit_cal_by_id: dict[str, float] = {}
+                for h in hits:
+                    ch = chunks_by_id.get(h.item_id)
+                    if ch is None:
+                        continue
+                    cid_str = str(ch.chunk_id)
+                    cal_sc = float(getattr(h, "calibrated_score", h.normalized_rrf_score))
+                    hit_cal_by_id[cid_str] = cal_sc
+                    cands.append(
+                        RerankCandidate(
+                            candidate_id=cid_str,
+                            title=f"{ch.doc_title} | {ch.section_heading}".strip(),
+                            text=f"{ch.contextual_header}\n{ch.verbatim_content}".strip(),
+                            prior_score=cal_sc,
+                            authority_weight=float(getattr(ch, "authority_weight", 1.0)),
+                            is_stale=bool(getattr(ch, "is_stale", False)),
+                        )
+                    )
+                reranked = reranker.rerank(case.query, cands) if cands else []
+                doc_best: dict[str, tuple[float, float]] = {}
+                for rr_hit in reranked:
+                    ch = next(
+                        (
+                            c
+                            for c in chunks_by_id.values()
+                            if str(c.chunk_id) == rr_hit.candidate_id
+                        ),
+                        None,
+                    )
+                    if ch is None:
+                        continue
+                    cur = (float(rr_hit.calibrated_score), float(rr_hit.rerank_score))
+                    prev_d = doc_best.get(ch.doc_id)
+                    if prev_d is None or cur > prev_d:
+                        doc_best[ch.doc_id] = cur
+                doc_scores = sorted(
+                    [(did, sc[0], sc[1]) for did, sc in doc_best.items()],
+                    key=lambda item: (item[1], item[2]),
+                    reverse=True,
+                )
+                ordered_docs = [did for did, _, _ in doc_scores]
+                top_cal = doc_scores[0][1] if doc_scores else 0.0
+                predicted_abstain = (not doc_scores) or (top_cal < abstention_score_floor)
+            else:
+                ordered_docs = []
+                seen_docs: set[str] = set()
+                for h in hits:
+                    ch = chunks_by_id.get(h.item_id)
+                    if ch is None:
+                        continue
+                    if ch.doc_id not in seen_docs:
+                        seen_docs.add(ch.doc_id)
+                        ordered_docs.append(ch.doc_id)
+                top_score = (
+                    float(getattr(hits[0], "calibrated_score", hits[0].normalized_rrf_score))
+                    if hits
+                    else 0.0
+                )
+                predicted_abstain = (not hits) or (top_score < abstention_score_floor)
 
         if case.expected_abstain:
             if case.forbidden_doc_ids:
@@ -356,6 +366,7 @@ def evaluate_layer_a_retrieval(
     reranker: RerankerProviderSPI | None = None,
     subquery_embed_fn: Callable[[str], Sequence[float]] | None = None,
     candidate_pool_k: int = 50,
+    agentic_retrieve_fn: Callable[[BenchQueryCase], tuple[list[str], float, int]] | None = None,
 ) -> LayerARetrievalReport:
     """Runs Layer A deterministic PG17 hybrid RRF retrieval metrics under FORCE RLS."""
     overall_rep, _ = evaluate_layer_a_with_breakdown(
@@ -368,5 +379,6 @@ def evaluate_layer_a_retrieval(
         reranker=reranker,
         subquery_embed_fn=subquery_embed_fn,
         candidate_pool_k=candidate_pool_k,
+        agentic_retrieve_fn=agentic_retrieve_fn,
     )
     return overall_rep

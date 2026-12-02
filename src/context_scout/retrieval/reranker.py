@@ -869,8 +869,10 @@ class SentenceTransformersRerankerProvider:
         )
         model = self._get_model()
         pairs = [(formatted, doc) for doc in docs]
+        indexed_pairs = sorted(enumerate(pairs), key=lambda item: len(item[1][1]))
+        sorted_pairs = [p for _, p in indexed_pairs]
         try:
-            raw_preds = model.predict(pairs, batch_size=32, show_progress_bar=False)
+            sorted_preds = model.predict(sorted_pairs, batch_size=48, show_progress_bar=False)
         except RuntimeError as exc:
             err_l = str(exc).lower()
             if "out of memory" in err_l or "mps" in err_l:
@@ -878,10 +880,12 @@ class SentenceTransformersRerankerProvider:
 
                 if hasattr(torch, "mps") and torch.backends.mps.is_available():
                     torch.mps.empty_cache()
-                raw_preds = model.predict(pairs, batch_size=8, show_progress_bar=False)
+                sorted_preds = model.predict(sorted_pairs, batch_size=8, show_progress_bar=False)
             else:
                 raise
-        scores = [float(val) for val in list(raw_preds)]
+        scores = [0.0] * len(docs)
+        for (orig_idx, _), pred in zip(indexed_pairs, list(sorted_preds), strict=True):
+            scores[orig_idx] = float(pred)
         if len(scores) != len(docs):
             raise ValueError(
                 f"CrossEncoder score mismatch: expected {len(docs)}, got {len(scores)}"
