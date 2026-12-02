@@ -268,7 +268,7 @@ class BoundGraphPgMixin:
                     SELECT chunk_id, domain_id, doc_id, doc_title, source_uri,
                            market_scope, published_date, authority_weight, section_heading,
                            contextual_header, verbatim_content, metadata_json, allowed_scopes,
-                           source_type, version_str, is_stale, stale_reason
+                           source_type, version_str, is_stale, stale_reason, chunk_ordinal
                     FROM doc_chunks
                     WHERE domain_id = %s
                 """
@@ -325,6 +325,7 @@ class BoundGraphPgMixin:
                         version_str=str(r[14]) if r[14] is not None else "1",
                         is_stale=bool(r[15]),
                         stale_reason=str(r[16]) if r[16] is not None else None,
+                        chunk_ordinal=int(str(r[17])) if len(r) > 17 and r[17] is not None else 0,
                         tenant_id=principal.tenant_id,
                     )
                 )

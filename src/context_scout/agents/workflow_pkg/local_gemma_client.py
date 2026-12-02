@@ -85,6 +85,7 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         simulate_gpu_overload: bool = False,
         require_live_llm: bool = False,
         llm_backend: LLMBackendSPI | None = None,
+        domain_registry: DomainRegistry | None = None,
     ) -> None:
         import os
 
@@ -111,6 +112,7 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         self.simulate_gpu_overload = simulate_gpu_overload
         self.require_live_llm = require_live_llm
         self.llm_backend: LLMBackendSPI | None = llm_backend
+        self._domain_registry: DomainRegistry | None = domain_registry
         self._manifest_cache: dict[str, DomainPackManifest] | None = None
         # Process-shared single-slot LRU cache prevents loading multiple ~15 GB models.
         self._mlx_cache: OrderedDict[tuple[str, str], tuple[Any, Any]] = _PROCESS_MLX_CACHE
@@ -160,6 +162,10 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
     def _get_domain_manifest(self, domain_id: str | None) -> DomainPackManifest | None:
         if not domain_id:
             return None
+        if self._domain_registry is not None:
+            reg_manifest = self._domain_registry.get(domain_id)
+            if reg_manifest is not None:
+                return reg_manifest
         if self._manifest_cache is None:
             try:
                 domains_dir = Path(__file__).resolve().parents[4] / "domains"

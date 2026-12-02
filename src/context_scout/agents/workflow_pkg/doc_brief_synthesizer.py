@@ -99,6 +99,10 @@ class DocBriefSynthesizerMixin:
         nonce: str | None = None,
     ) -> list[str]:
         """Format top chunks with per-request XML nonce framing around untrusted content."""
+        from context_scout.agents.workflow_pkg.agentic_doc_retriever import (
+            extract_effective_doc_date,
+        )
+
         active_nonce = nonce or generate_untrusted_nonce()
         selected_chunks: list[DocChunkRecord] = []
         per_doc_counts: dict[str, int] = {}
@@ -120,6 +124,24 @@ class DocBriefSynthesizerMixin:
                 if len(selected_chunks) >= max_chunks:
                     break
 
+        doc_first_seen: dict[str, int] = {}
+        for idx, chk in enumerate(selected_chunks):
+            dk = str(getattr(chk, "doc_id", "") or chk.chunk_id)
+            if dk not in doc_first_seen:
+                doc_first_seen[dk] = idx
+        selected_chunks.sort(
+            key=lambda c: (
+                doc_first_seen.get(str(getattr(c, "doc_id", "") or c.chunk_id), 0),
+                int(getattr(c, "chunk_ordinal", 0)),
+            )
+        )
+        distinct_dates = {
+            dt
+            for dt in (extract_effective_doc_date(c) for c in selected_chunks[:max_chunks])
+            if dt is not None
+        }
+        has_temporal_span = len(distinct_dates) >= 2
+
         formatted: list[str] = []
         used = 0
         for chk in selected_chunks[:max_chunks]:
@@ -130,7 +152,17 @@ class DocBriefSynthesizerMixin:
                 body = body[:max_chunk_chars].rstrip() + " ..."
             raw_scope = getattr(chk, "market_scope", None)
             scope_str = str(getattr(raw_scope, "value", raw_scope) or "GLOBAL")
+            src_type = str(getattr(chk, "source_type", "doc") or "doc")
+            eff_date = extract_effective_doc_date(chk)
+            eff_str = eff_date.isoformat() if eff_date is not None else "unknown"
+            temporal_note = (
+                " [NEWER EVIDENCE SUPERSEDES OLDER DRAFT/MESSAGE UNLESS HISTORICAL STATE ASKED]"
+                if has_temporal_span and eff_date == max(distinct_dates)
+                else ""
+            )
             untrusted_chunk_text = (
+                f"[doc_id={chk.doc_id} | source_type={src_type} | effective_date={eff_str} | "
+                f"title={chk.doc_title}]{temporal_note}\n"
                 f"doc_id: {chk.doc_id}\n"
                 f"doc_title: {chk.doc_title}\n"
                 f"source_uri: {chk.source_uri}\n"
@@ -362,6 +394,8 @@ class DocBriefSynthesizerMixin:
         pre_retrieved_chunks: list[DocChunkRecord] | None = None,
         *,
         priority: GPUPriorityClass = GPUPriorityClass.P0,
+        reranker: Any = None,
+        embed_fn: Any = None,
     ) -> DomainKnowledgeBrief | None:
         """Synthesizes a domain-agnostic DomainKnowledgeBrief for any document/knowledge domain."""
         self._last_chunks_fed = 0
@@ -440,22 +474,66 @@ class DocBriefSynthesizerMixin:
 
         if pre_retrieved_chunks:
             chunks = list(pre_retrieved_chunks)
-        elif len(plan.facets) >= 2 or plan.is_acronym_query:
-            chunks = _stratified_doc_search(
-                bound_repo,
-                principal=active_principal,
-                domain_id=domain_id,
-                plan=plan,
-                per_facet_limit=10,
-                max_total=24,
-            )
         else:
-            chunks = bound_repo.search_visible_doc_chunks(
-                principal=active_principal,
-                domain_id=domain_id,
-                query_text=user_prompt,
-                limit=30,
-            )
+            raw_underlying = getattr(bound_repo, "_repo", bound_repo)
+            chunks = []
+            active_embed_fn = embed_fn
+            if active_embed_fn is None and (self.use_live_mlx or self.is_online()):
+                try:
+                    from context_scout.retrieval.embedder import get_embedding_provider
+
+                    _emb = getattr(self, "_cached_query_embedder", None)
+                    if _emb is None:
+                        _emb = get_embedding_provider()
+                        self._cached_query_embedder = _emb
+
+                    def _embed_q(txt: str) -> list[float]:
+                        return list(_emb.embed_query(txt))
+
+                    active_embed_fn = _embed_q
+                except Exception as exc:
+                    logger.debug("Query embedder unavailable (%s): %s", type(exc).__name__, exc)
+                    active_embed_fn = None
+
+            if (
+                active_embed_fn is not None
+                and hasattr(raw_underlying, "search_doc_chunks_hybrid_rrf")
+                and hasattr(raw_underlying, "search_doc_chunks_lexical_exact")
+            ):
+                from context_scout.agents.workflow_pkg.agentic_doc_retriever import (
+                    AgenticDocRetriever,
+                )
+
+                ag_res = AgenticDocRetriever(
+                    repo=raw_underlying,
+                    reranker=reranker,
+                    embed_fn=active_embed_fn,
+                    max_hops=3,
+                ).retrieve(
+                    principal=active_principal,
+                    domain_id=domain_id,
+                    query=user_prompt,
+                    top_docs=8,
+                    max_chunks_total=16,
+                )
+                chunks = list(ag_res.chunks)
+            if not chunks:
+                if len(plan.facets) >= 2 or plan.is_acronym_query:
+                    chunks = _stratified_doc_search(
+                        bound_repo,
+                        principal=active_principal,
+                        domain_id=domain_id,
+                        plan=plan,
+                        per_facet_limit=10,
+                        max_total=24,
+                    )
+                else:
+                    chunks = bound_repo.search_visible_doc_chunks(
+                        principal=active_principal,
+                        domain_id=domain_id,
+                        query_text=user_prompt,
+                        limit=30,
+                    )
         fresh_chunks = [
             c
             for c in chunks
@@ -595,38 +673,68 @@ class DocBriefSynthesizerMixin:
                 )
                 + (
                     "\n\nAdditional Grounding Rules:\n"
+                    "- Keep any <thought> reasoning concise (<= 150 words) so the JSON output is "
+                    "never truncated.\n"
                     "- Include `sufficiency_verdict` ('sufficient' | 'partial' | 'insufficient') "
                     "and `missing_aspects` (list of missing sub-topics).\n"
                     "- Answer the user's question directly and thoroughly ONLY from the chunks "
-                    "above.\n"
+                    "above, enumerating every distinct supported sub-fact in "
+                    "`core_findings_and_rules`.\n"
+                    "- When chunks have different `effective_date`s or conflicting statements, "
+                    "explicitly resolve temporal/source supersession (newer official "
+                    "docs/decisions supersede older drafts unless historical state is asked).\n"
                     "- Set `sufficiency_verdict` to `'sufficient'` when the chunks answer the "
                     "core question, or `'partial'` when the chunks genuinely answer the core "
                     "subject or majority of facets while leaving minor sub-details uncovered "
                     "(listing those in `missing_aspects`).\n"
-                    "- Set `sufficiency_verdict` to `'insufficient'` ONLY when the chunks are "
-                    "off-topic, unrelated/decoy, or fail to address the core subject of the "
-                    "user's question.\n"
+                    "- Set `sufficiency_verdict` to `'insufficient'` with empty `citation_ids: []` "
+                    "when the chunks are off-topic, discuss a DIFFERENT entity/metric/timeframe "
+                    "than asked, or fail to address the core subject.\n"
                 )
             )
             try:
                 rag_kb: DomainKnowledgeBrief | None = None
+
+                def _run_live_mlx_with_repair() -> DomainKnowledgeBrief | None:
+                    raw_mlx = self._call_in_process_mlx(
+                        rag_prompt,
+                        domain_id=domain_id,
+                        max_tokens=2560,
+                        principal=active_principal,
+                    )
+                    parsed_kb = _parse_gemma4_domain_knowledge_brief(
+                        raw_mlx,
+                        domain_id=domain_id,
+                        candidate_chunks=fresh_chunks,
+                        live_mode=live_mode,
+                    )
+                    if parsed_kb is not None:
+                        return parsed_kb
+                    repair_prompt = (
+                        f"{rag_prompt}\n\n"
+                        "CRITICAL FORMAT REPAIR: Output ONLY a single valid JSON object "
+                        "starting with '{' and ending with '}'. Zero <thought> blocks, zero "
+                        "markdown fences, zero prose."
+                    )
+                    repaired_raw = self._call_in_process_mlx(
+                        repair_prompt,
+                        domain_id=domain_id,
+                        max_tokens=1536,
+                        principal=active_principal,
+                    )
+                    return _parse_gemma4_domain_knowledge_brief(
+                        repaired_raw,
+                        domain_id=domain_id,
+                        candidate_chunks=fresh_chunks,
+                        live_mode=live_mode,
+                    )
+
                 if self.gpu_quota_manager is not None:
                     with self.gpu_quota_manager.lease(
-                        active_principal, priority=priority, estimated_tokens=2048
+                        active_principal, priority=priority, estimated_tokens=2560
                     ):
                         if self.use_live_mlx:
-                            raw_mlx = self._call_in_process_mlx(
-                                rag_prompt,
-                                domain_id=domain_id,
-                                max_tokens=2048,
-                                principal=active_principal,
-                            )
-                            rag_kb = _parse_gemma4_domain_knowledge_brief(
-                                raw_mlx,
-                                domain_id=domain_id,
-                                candidate_chunks=fresh_chunks,
-                                live_mode=live_mode,
-                            )
+                            rag_kb = _run_live_mlx_with_repair()
                         else:
                             rag_kb = self._call_mlx_domain_knowledge_brief(
                                 rag_prompt,
@@ -635,18 +743,7 @@ class DocBriefSynthesizerMixin:
                                 priority=priority,
                             )
                 elif self.use_live_mlx:
-                    raw_mlx = self._call_in_process_mlx(
-                        rag_prompt,
-                        domain_id=domain_id,
-                        max_tokens=2048,
-                        principal=active_principal,
-                    )
-                    rag_kb = _parse_gemma4_domain_knowledge_brief(
-                        raw_mlx,
-                        domain_id=domain_id,
-                        candidate_chunks=fresh_chunks,
-                        live_mode=live_mode,
-                    )
+                    rag_kb = _run_live_mlx_with_repair()
                 else:
                     rag_kb = self._call_mlx_domain_knowledge_brief(
                         rag_prompt,

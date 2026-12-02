@@ -13,7 +13,7 @@ import numpy as np
 
 from context_scout.db.repositories import PostgresRLSRepository
 from context_scout.db.schema import DocChunkRecord
-from context_scout.db.session import RLSConnectionManager
+from context_scout.db.session import PoolRole, RLSConnectionManager
 from context_scout.schemas.contracts import DEFAULT_TENANT_ID, PrincipalContext
 
 
@@ -142,7 +142,7 @@ def bulk_ingest_chunks_isolated(
     if principal.tenant_id != tenant_id:
         raise BenchTargetGuardError("principal.tenant_id must match target tenant_id")
 
-    mgr = RLSConnectionManager(db_url, use_pool=False)
+    mgr = RLSConnectionManager(db_url, use_pool=False, pool_role=PoolRole.INGESTION)
     pg_repo = PostgresRLSRepository()
     total_inserted = 0
     step = max(1, int(batch_size))

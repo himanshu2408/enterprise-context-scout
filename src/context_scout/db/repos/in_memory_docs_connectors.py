@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 
@@ -564,6 +564,131 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
             and _connector_ingest_or_scopes_intersect(d.allowed_scopes, principal.allowed_scopes)
         ]
 
+    def fetch_doc_chunk_windows(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        doc_anchors: list[tuple[str, int]] | tuple[tuple[str, int], ...],
+        *,
+        window_radius: int = 2,
+        max_chunks_per_doc: int = 8,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """In-memory mirror of PG17 sibling window hydration under scope isolation."""
+        visible = self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale)
+        by_doc: dict[str, list[DocChunkRecord]] = {}
+        for d in visible:
+            by_doc.setdefault(d.doc_id, []).append(d)
+        radius = max(0, min(int(window_radius), 12))
+        cap = max(1, min(int(max_chunks_per_doc), 32))
+        out: list[DocChunkRecord] = []
+        seen: set[UUID] = set()
+        anchors_by_doc: dict[str, list[int]] = {}
+        for did, ord_val in doc_anchors:
+            anchors_by_doc.setdefault(did, []).append(max(0, int(ord_val)))
+        for did, centers in anchors_by_doc.items():
+            cands = [
+                c
+                for c in by_doc.get(did, [])
+                if any(abs(c.chunk_ordinal - ctr) <= radius for ctr in centers)
+            ]
+            if len(cands) > cap:
+                cands.sort(
+                    key=lambda c: (
+                        min(abs(c.chunk_ordinal - ctr) for ctr in centers),
+                        c.chunk_ordinal,
+                    )
+                )
+                cands = cands[:cap]
+            cands.sort(key=lambda c: (c.chunk_ordinal, str(c.chunk_id)))
+            for c in cands:
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    out.append(c)
+        return out
+
+    def search_doc_chunks_lexical_exact(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        exact_terms: list[str] | tuple[str, ...],
+        *,
+        phrase_queries: list[str] | tuple[str, ...] = (),
+        source_types: list[str] | tuple[str, ...] | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        top_k: int = 15,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """In-memory mirror of LEAKPROOF exact/phrase lexical search."""
+        src_set = {str(s).strip().lower() for s in (source_types or ()) if str(s).strip()}
+        terms = [str(t).strip().lower() for t in exact_terms if str(t).strip()]
+        phrases = [str(p).strip().lower() for p in phrase_queries if str(p).strip()]
+        scored: list[tuple[float, DocChunkRecord]] = []
+        for d in self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale):
+            if d.authority_weight <= 0.0:
+                continue
+            if src_set and d.source_type.lower() not in src_set:
+                continue
+            if (
+                date_from is not None
+                and d.published_date is not None
+                and d.published_date < date_from
+            ):
+                continue
+            if date_to is not None and d.published_date is not None and d.published_date > date_to:
+                continue
+            title_low = d.doc_title.lower()
+            body_low = f"{d.contextual_header} {d.verbatim_content}".lower()
+            score = 0.0
+            for t in terms:
+                if t in title_low:
+                    score += 2.5
+                if t in body_low:
+                    score += 1.0
+            for ph in phrases:
+                if ph in title_low:
+                    score += 5.0
+                if ph in body_low:
+                    score += 3.0
+            if score > 0.0:
+                scored.append((score * d.authority_weight, d))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [d for _, d in scored[: max(1, top_k)]]
+
+    def fetch_agentic_candidate_pool(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        query_embedding: list[float],
+        websearch_probes: list[str] | tuple[str, ...],
+        *,
+        vec_limit: int = 220,
+        per_probe_limit: int = 45,
+        include_stale: bool = False,
+    ) -> list[tuple[DocChunkRecord, float, int]]:
+        """In-memory mirror of PG17 multi-branch HNSW + FTS candidate pool."""
+        _ = (vec_limit, per_probe_limit)
+        visible = [
+            d
+            for d in self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale)
+            if d.authority_weight > 0.0 and not d.is_low_signal
+        ]
+        probes_low = [p.lower().replace('"', "") for p in websearch_probes if p and p.strip()]
+        out: list[tuple[DocChunkRecord, float, int]] = []
+        for d in visible:
+            cos_v = max(0.0, float(_cosine_similarity(d.embedding, query_embedding)))
+            txt = f"{d.doc_title} {d.contextual_header} {d.verbatim_content}".lower()
+            best_b = 99
+            for b_idx, pr in enumerate(probes_low):
+                toks = [t for t in pr.replace(" or ", " ").split() if len(t) >= 2]
+                if toks and any(t in txt for t in toks):
+                    best_b = b_idx
+                    break
+            out.append((d, cos_v, best_b))
+        out.sort(key=lambda item: item[1], reverse=True)
+        return out
+
     def search_doc_chunks_hybrid_rrf(
         self,
         principal: PrincipalContext,
@@ -574,11 +699,17 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
         top_k: int = 5,
         include_stale: bool = False,
         min_calibrated_score: float = 0.0,
+        source_types: list[str] | tuple[str, ...] | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        relax_lexical_floor_for_reranker: bool = False,
     ) -> list[RankedSearchHit]:
         """Executes RLS-filtered 3-way Normalized RRF over doc_chunks.
 
         Combines BM25 lexical rank, vector cosine similarity, and trigram/authority.
         """
+        _ = relax_lexical_floor_for_reranker
+        src_set = {str(s).strip().lower() for s in (source_types or ()) if str(s).strip()}
         visible = [
             d
             for d in self.list_visible_doc_chunks(
@@ -588,6 +719,9 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
                 include_stale=include_stale,
             )
             if d.authority_weight > 0.0
+            and (not src_set or d.source_type.lower() in src_set)
+            and (date_from is None or d.published_date is None or d.published_date >= date_from)
+            and (date_to is None or d.published_date is None or d.published_date <= date_to)
         ]
         if not visible:
             return []

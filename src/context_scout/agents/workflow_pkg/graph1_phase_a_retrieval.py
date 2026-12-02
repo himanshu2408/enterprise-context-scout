@@ -186,10 +186,16 @@ class Graph1RetrievalMixin:
         def _synth_domain_brief(target_doc_domain: str) -> DomainKnowledgeBrief | None:
             nonlocal gpu_degraded
             pre_chunks: list[DocChunkRecord] | None = None
+            is_live_synthesis = not self.local_client.offline_mode and (
+                self.local_client.use_live_mlx or self.local_client.is_online()
+            )
             if isinstance(filtered_doc_chunks, list):
                 pre_chunks = _rerank_doc_pool(list(filtered_doc_chunks))
             elif (
-                len(query_plan.facets) < 2 and not query_plan.is_acronym_query and reranked_s1_docs
+                not is_live_synthesis
+                and len(query_plan.facets) < 2
+                and not query_plan.is_acronym_query
+                and reranked_s1_docs
             ):
                 matching_pre = [
                     c
@@ -214,6 +220,7 @@ class Graph1RetrievalMixin:
                             principal=principal,
                             pre_retrieved_chunks=pre_chunks,
                             priority=GPUPriorityClass.P0,
+                            reranker=self.reranker,
                         )
                     if self.local_client._gpu_degraded_reason is not None:
                         gpu_degraded = True
