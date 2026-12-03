@@ -264,13 +264,11 @@ def test_doc_brief_synthesizer_json_repair_retry_recovers_truncated_thought() ->
     assert "365 days" in kb.executive_summary
 
 
+@pytest.mark.postgres
 def test_pg17_window_hydration_force_rls_negative_control_and_lexical_exact() -> None:
     settings = ScoutSettings()
-    try:
-        with psycopg.connect(settings.db_admin_url, connect_timeout=2) as chk:
-            chk.execute("SELECT 1;")
-    except Exception:
-        pytest.skip("Local PG17 not reachable")
+    with psycopg.connect(settings.db_admin_url, connect_timeout=2) as chk:
+        chk.execute("SELECT 1;")
 
     tenant_a = uuid4()
     tenant_b = uuid4()

@@ -615,6 +615,9 @@ class DocBriefSynthesizerMixin:
         ]
         self._last_retrieved_chunks = list(fresh_chunks)
         self._last_chunks_fed = min(SYNTHESIS_MAX_CHUNKS, len(fresh_chunks))
+        fed_doc_ids = {c.doc_id for c in fresh_chunks}
+        local_doc_scores = {d: s for d, s in local_doc_scores.items() if d in fed_doc_ids}
+        self._last_doc_scores = dict(local_doc_scores)
         if _out_retrieval_telemetry is not None:
             _out_retrieval_telemetry["retrieved_chunks"] = list(fresh_chunks)
             _out_retrieval_telemetry["doc_scores"] = dict(local_doc_scores)

@@ -994,6 +994,7 @@ def test_pack_retriever_doc_scores_seam_and_agentic_failure_counter_tracking() -
         "gap_failures": 2,
         "reranker_failures": 1,
         "total_failures": 4,
+        "multi_doc_mode_queries": 0,
     }
 
 
@@ -1014,3 +1015,175 @@ def test_owned_eval_modules_respect_loc_limits() -> None:
         assert loc <= 1200, f"{path} exceeded 1,200 LOC ({loc})"
         if path.name == "hf_runner.py":
             assert loc < 1050, f"hf_runner.py exceeded 1,050 LOC ({loc})"
+
+
+def _export_fixture_chunk(tenant_id: Any, doc_id: str, ordinal: int = 0) -> DocChunkRecord:
+    return DocChunkRecord(
+        chunk_id=uuid4(),
+        tenant_id=tenant_id,
+        domain_id="bench_redwood_1k",
+        doc_id=doc_id,
+        doc_title=f"Title {doc_id}",
+        source_uri=f"bench://confluence/{doc_id}",
+        market_scope=None,
+        published_date=None,
+        authority_weight=1.0,
+        section_heading="S",
+        contextual_header="",
+        verbatim_content=f"Content for {doc_id}.",
+        metadata_json={},
+        allowed_scopes=["public_eng"],
+        embedding=[0.1] * 8,
+        chunk_ordinal=ordinal,
+    )
+
+
+def test_layer_a_cache_persists_multi_doc_mode_and_tracker_counts_it(tmp_path: Path) -> None:
+    """multi_doc_mode survives the Layer A cache roundtrip and is counted in Layer A telemetry."""
+    tenant = hf_runner.BENCH_TENANT_ID
+    principal = PrincipalContext(
+        user_id="u",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tenant,
+    )
+    path = tmp_path / "cache.jsonl"
+    save_layer_a_retrieval_cache(
+        {
+            "q_multi": CachedLayerAEntry(
+                query_id="q_multi",
+                ranked_doc_ids=["d1"],
+                doc_scores={"d1": 0.9},
+                chunks=[_export_fixture_chunk(tenant, "d1")],
+                multi_doc_mode=True,
+            ),
+            "q_single": CachedLayerAEntry(
+                query_id="q_single",
+                ranked_doc_ids=["d2"],
+                doc_scores={"d2": 0.9},
+                chunks=[_export_fixture_chunk(tenant, "d2")],
+            ),
+        },
+        path,
+    )
+    loaded = load_layer_a_retrieval_cache(path, principal=principal)
+    assert loaded["q_multi"].multi_doc_mode is True
+    assert loaded["q_single"].multi_doc_mode is False
+
+    tracker = AgenticFailureTracker()
+    tracker.record(SimpleNamespace(multi_doc_mode=True))
+    tracker.record(SimpleNamespace(multi_doc_mode=False))
+    assert tracker.to_dict()["multi_doc_mode_queries"] == 1
+
+
+def test_cold_and_cache_paths_export_identical_document_ids(tmp_path: Path) -> None:
+    """Cache-reuse and cold paths must export the same document_ids for the same retrieval."""
+    from context_scout.agents.workflow_pkg.agentic_doc_retriever import AgenticRetrievalResult
+    from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
+    from context_scout.db.repositories import InMemoryRLSRepository
+
+    tenant = hf_runner.BENCH_TENANT_ID
+    principal = PrincipalContext(
+        user_id="u",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tenant,
+    )
+    fed = [_export_fixture_chunk(tenant, f"d{i}") for i in range(3)]
+    retrieved = AgenticRetrievalResult(
+        chunks=fed,
+        ranked_doc_ids=["d0", "d1", "d2", "d_unfed"],
+        doc_scores={"d0": 0.95, "d1": 0.90, "d2": 0.80, "d_unfed": 0.99},
+    )
+
+    class _HybridStubRepo(InMemoryRLSRepository):
+        def search_doc_chunks_hybrid_rrf(self, *_a: Any, **_k: Any) -> list[Any]:
+            return []
+
+        def search_doc_chunks_lexical_exact(self, *_a: Any, **_k: Any) -> list[Any]:
+            return []
+
+    repo = _HybridStubRepo()
+    for ch in fed:
+        repo.insert_doc_chunk(principal, ch)
+
+    client = LocalGemmaClient(offline_mode=True, use_live_mlx=False)
+    with patch(
+        "context_scout.agents.workflow_pkg.agentic_doc_retriever.AgenticDocRetriever.retrieve",
+        return_value=retrieved,
+    ):
+        client._cached_query_embedder = SimpleNamespace(embed_query=lambda _t: [0.1] * 8)
+        cold_kb = client.generate_domain_knowledge_brief(
+            user_prompt="Content for d0?",
+            domain_id="bench_redwood_1k",
+            repo=repo,
+            principal=principal,
+            embed_fn=lambda _t: [0.1] * 8,
+        )
+    assert cold_kb is not None
+    assert "d_unfed" not in cold_kb.retriever_doc_scores
+
+    cit_docs = ["d0"]
+    cits = [
+        DocCitationSpan(
+            chunk_id=str(fed[0].chunk_id),
+            doc_id="d0",
+            doc_title="Title d0",
+            source_uri="bench://confluence/d0",
+            section_heading="S",
+            verbatim_quote="Content for d0.",
+        )
+    ]
+    brief = DomainKnowledgeBrief(
+        brief_title="B",
+        domain_id="bench_redwood_1k",
+        executive_summary="E",
+        core_findings_and_rules=["F"],
+        domain_constraints_and_caveats=["C"],
+        known_risks_and_failure_modes=["R"],
+        verified_citations=cits,
+        synthesis_mode="live_base_gemma4_json",
+    )
+    pack = ImplementationContextPack(
+        trace_id=str(uuid4()),
+        domain_id="bench_redwood_1k",
+        user_task="q",
+        architectural_execution_plan=["p"],
+        is_abstention=False,
+        local_tokens_consumed=1,
+        pack_token_count=1,
+        supporting_doc_citations=cits,
+        domain_knowledge_brief=brief,
+        preflight_report=PreFlightValidationReport(
+            passed=True, normalized_rrf_score=0.9, citations_verified_100_pct=True
+        ),
+    )
+    assert cit_docs == ["d0"]
+
+    cache_path = tmp_path / "c.jsonl"
+    save_layer_a_retrieval_cache(
+        {
+            "q": CachedLayerAEntry(
+                query_id="q",
+                ranked_doc_ids=list(retrieved.ranked_doc_ids),
+                doc_scores=dict(retrieved.doc_scores),
+                chunks=fed,
+            )
+        },
+        cache_path,
+    )
+    entry = load_layer_a_retrieval_cache(cache_path, principal=principal)["q"]
+
+    cold = extract_layer_b_pack_result(
+        pack,
+        retriever_doc_scores=dict(cold_kb.retriever_doc_scores),
+        prompt_fed_doc_ids=None,
+    )
+    warm = extract_layer_b_pack_result(
+        pack,
+        retriever_doc_scores=entry.doc_scores,
+        prompt_fed_doc_ids=[c.doc_id for c in entry.chunks],
+    )
+    assert cold[2] == warm[2]
+    assert "d_unfed" not in warm[2]
+    assert warm[2][0] == "d0"

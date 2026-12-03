@@ -768,6 +768,7 @@ def run_oracle_and_layer_a(
                     ranked_doc_ids=list(res.ranked_doc_ids),
                     doc_scores=dict(res.doc_scores),
                     chunks=list(res.chunks),
+                    multi_doc_mode=bool(res.multi_doc_mode),
                 )
             top_sc = max(res.doc_scores.values()) if res.doc_scores else 0.0
             return res.ranked_doc_ids, top_sc, leaks

@@ -470,6 +470,7 @@ class CachedLayerAEntry:
     ranked_doc_ids: list[str]
     doc_scores: dict[str, float]
     chunks: list[DocChunkRecord]
+    multi_doc_mode: bool = False
 
 
 def serialize_doc_chunk(chunk: DocChunkRecord) -> dict[str, Any]:
@@ -544,6 +545,7 @@ def save_layer_a_retrieval_cache(
                 "query_id": entry.query_id,
                 "ranked_doc_ids": list(entry.ranked_doc_ids),
                 "doc_scores": {str(k): float(v) for k, v in entry.doc_scores.items()},
+                "multi_doc_mode": bool(entry.multi_doc_mode),
                 "chunks": [serialize_doc_chunk(c) for c in entry.chunks],
             }
             fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -593,6 +595,7 @@ def load_layer_a_retrieval_cache(
             ranked_doc_ids=ranked,
             doc_scores=doc_scores,
             chunks=visible_chunks,
+            multi_doc_mode=bool(rec.get("multi_doc_mode", False)),
         )
     return out
 
@@ -696,11 +699,13 @@ class AgenticFailureTracker:
     planner_failures: int = 0
     gap_failures: int = 0
     reranker_failures: int = 0
+    multi_doc_mode_queries: int = 0
 
     def record(self, result: Any) -> None:
         self.planner_failures += int(getattr(result, "planner_failures", 0) or 0)
         self.gap_failures += int(getattr(result, "gap_failures", 0) or 0)
         self.reranker_failures += int(getattr(result, "reranker_failures", 0) or 0)
+        self.multi_doc_mode_queries += int(bool(getattr(result, "multi_doc_mode", False)))
 
     def to_dict(self) -> dict[str, int]:
         total = self.planner_failures + self.gap_failures + self.reranker_failures
@@ -709,6 +714,7 @@ class AgenticFailureTracker:
             "gap_failures": self.gap_failures,
             "reranker_failures": self.reranker_failures,
             "total_failures": total,
+            "multi_doc_mode_queries": self.multi_doc_mode_queries,
         }
 
 

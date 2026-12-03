@@ -490,6 +490,7 @@ def run_multihop_external_eval(
                     ranked_doc_ids=list(r.ranked_doc_ids),
                     doc_scores=dict(r.doc_scores),
                     chunks=list(r.chunks),
+                    multi_doc_mode=bool(r.multi_doc_mode),
                 )
                 return (
                     r.ranked_doc_ids,
