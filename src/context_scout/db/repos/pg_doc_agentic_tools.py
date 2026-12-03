@@ -277,9 +277,9 @@ class _PgDocAgenticToolsMixin:
         title_filter_params: list[Any] = []
         if clean_title:
             title_filter_sql = (
-                "AND dc.fts_doc @@ websearch_to_tsquery('english', %s) "
+                "AND dc.fts_doc @@ plainto_tsquery('english', %s) "
                 "AND to_tsvector('english', COALESCE(dc.doc_title, '') || ' ' || "
-                "COALESCE(dc.section_heading, '')) @@ websearch_to_tsquery('english', %s)"
+                "COALESCE(dc.section_heading, '')) @@ plainto_tsquery('english', %s)"
             )
             title_filter_params = [clean_title, clean_title]
 
@@ -299,7 +299,7 @@ class _PgDocAgenticToolsMixin:
                       AND dc.authority_weight > 0.0
                       {meta_sql}
                       {title_filter_sql}
-                      AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
+                      AND dc.fts_doc @@ plainto_tsquery('english', %s)
                     LIMIT %s
                 )"""
             )
@@ -316,15 +316,17 @@ class _PgDocAgenticToolsMixin:
             rank_unions.append(
                 f"""(
                     SELECT m.chunk_id,
-                           ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
-                           * m.authority_weight AS body_rank,
+                           (
+                               ts_rank_cd(m.fts_doc, plainto_tsquery('english', %s))
+                               + ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
+                           ) * m.authority_weight AS body_rank,
                            {b_idx} AS b_prio
                     FROM {cte_name} m
                     ORDER BY body_rank DESC, m.chunk_id ASC
                     LIMIT {per_branch_cap}
                 )"""
             )
-            rank_params.append(p_str)
+            rank_params.extend([p_str, p_str])
 
         phrase_boost_parts: list[str] = []
         phrase_params: list[Any] = []
@@ -477,11 +479,11 @@ class _PgDocAgenticToolsMixin:
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
                       {f_meta_sql}
-                      AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
+                      AND dc.fts_doc @@ plainto_tsquery('english', %s)
                       AND to_tsvector(
                           'english',
                           COALESCE(dc.doc_title, '') || ' ' || COALESCE(dc.section_heading, '')
-                      ) @@ websearch_to_tsquery('english', %s)
+                      ) @@ plainto_tsquery('english', %s)
                     LIMIT %s
                 )"""
             )
@@ -507,6 +509,7 @@ class _PgDocAgenticToolsMixin:
                                    ),
                                    websearch_to_tsquery('english', %s)
                                ) * 2.5
+                               + ts_rank_cd(m.fts_doc, plainto_tsquery('english', %s))
                                + ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
                            ) * m.authority_weight AS f_score,
                            0 AS b_prio
@@ -515,7 +518,7 @@ class _PgDocAgenticToolsMixin:
                     LIMIT {f_lim}
                 )"""
             )
-            f_params.extend([clean_title, clean_title])
+            f_params.extend([clean_title, clean_title, clean_title])
 
         for b_idx, pq_str in enumerate(probes, start=1):
             cte_name = f"_fts_m{b_idx}"
@@ -528,7 +531,7 @@ class _PgDocAgenticToolsMixin:
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
                       {f_meta_sql}
-                      AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
+                      AND dc.fts_doc @@ plainto_tsquery('english', %s)
                     LIMIT %s
                 )"""
             )
@@ -536,15 +539,17 @@ class _PgDocAgenticToolsMixin:
             fts_unions.append(
                 f"""(
                     SELECT m.chunk_id,
-                           ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
-                           * m.authority_weight AS f_score,
+                           (
+                               ts_rank_cd(m.fts_doc, plainto_tsquery('english', %s))
+                               + ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
+                           ) * m.authority_weight AS f_score,
                            {b_idx} AS b_prio
                     FROM {cte_name} m
                     ORDER BY f_score DESC, m.chunk_id ASC
                     LIMIT {f_lim}
                 )"""
             )
-            f_params.append(pq_str)
+            f_params.extend([pq_str, pq_str])
 
         mat_prefix = (", ".join(mat_ctes) + ",") if mat_ctes else ""
         fts_sql = (
