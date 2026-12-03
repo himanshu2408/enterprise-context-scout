@@ -641,6 +641,8 @@ class DocBriefSynthesizerMixin:
         if _out_retrieval_telemetry is not None:
             _out_retrieval_telemetry["retrieved_chunks"] = list(fresh_chunks)
             _out_retrieval_telemetry["doc_scores"] = dict(local_doc_scores)
+            if effective_multi_doc_mode is not None:
+                _out_retrieval_telemetry["multi_doc_mode"] = bool(effective_multi_doc_mode)
         chunks_by_id = {str(c.chunk_id): c for c in fresh_chunks}
         verified_citations = self._extract_verified_doc_citations(
             fresh_chunks,
@@ -708,6 +710,7 @@ class DocBriefSynthesizerMixin:
                 0.0 if kb.sufficiency_verdict == "insufficient" else completeness_ratio
             )
             kb.retriever_doc_scores = dict(local_doc_scores)
+            kb.multi_doc_mode = effective_multi_doc_mode
             return kb
 
         slicer = DeterministicSlicer()

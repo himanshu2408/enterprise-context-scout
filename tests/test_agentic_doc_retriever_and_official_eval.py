@@ -419,3 +419,126 @@ def test_pg17_window_hydration_force_rls_negative_control_and_lexical_exact() ->
             adm.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (domain_id,))
             adm.execute("DELETE FROM domain_packs WHERE domain_id = %s;", (domain_id,))
             adm.commit()
+
+
+def test_cold_vs_cached_multi_doc_mode_parity_seam() -> None:
+    """Cold AgenticDocRetriever multi_doc_mode=True propagates onto DomainKnowledgeBrief."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from context_scout.agents.workflow_pkg.agentic_doc_retriever import AgenticRetrievalResult
+    from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+        CachedLayerAEntry,
+        extract_layer_b_pack_result,
+        resolve_multi_doc_mode,
+    )
+    from context_scout.schemas.contracts import (
+        ImplementationContextPack,
+        PreFlightValidationReport,
+    )
+
+    tid = uuid4()
+    principal = PrincipalContext(
+        user_id="bench@test.local",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tid,
+    )
+    chunks = [
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=tid,
+            domain_id="bench_redwood_1k",
+            doc_id=f"proj-{i}",
+            doc_title=f"Project {i}",
+            source_uri=f"bench://confluence/proj-{i}",
+            market_scope=None,
+            published_date=date(2025, 2, 11),
+            authority_weight=1.0,
+            section_heading="Status",
+            contextual_header=f"[confluence | proj-{i}]",
+            verbatim_content=f"Milestone alpha status for project {i} is active.",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=[0.1] * 8,
+            source_type="confluence",
+            chunk_ordinal=0,
+        )
+        for i in range(6)
+    ]
+    scores = {f"proj-{i}": round(0.94 - 0.02 * i, 3) for i in range(6)}
+    ag_res = AgenticRetrievalResult(
+        chunks=chunks,
+        ranked_doc_ids=list(scores.keys()),
+        doc_scores=scores,
+        hops_used=2,
+        multi_doc_mode=True,
+    )
+
+    repo = InMemoryRLSRepository()
+    for ch in chunks:
+        repo.insert_doc_chunk(principal, ch)
+
+    client = LocalGemmaClient(offline_mode=True, use_live_mlx=False)
+    telemetry: dict[str, object] = {}
+    with patch(
+        "context_scout.agents.workflow_pkg.agentic_doc_retriever.AgenticDocRetriever.retrieve",
+        return_value=ag_res,
+    ):
+        client._cached_query_embedder = SimpleNamespace(embed_query=lambda _t: [0.1] * 8)
+        cold_kb = client.generate_domain_knowledge_brief(
+            user_prompt="List all active Milestone alpha projects.",
+            domain_id="bench_redwood_1k",
+            repo=repo,
+            principal=principal,
+            embed_fn=lambda _t: [0.1] * 8,
+            _out_retrieval_telemetry=telemetry,
+        )
+    assert cold_kb is not None
+    assert telemetry.get("multi_doc_mode") is True
+
+    live_brief = cold_kb.model_copy(
+        update={
+            "verified_citations": cold_kb.verified_citations[:1],
+            "synthesis_mode": "live_base_gemma4_json",
+        }
+    )
+    pack = ImplementationContextPack(
+        trace_id=str(uuid4()),
+        domain_id="bench_redwood_1k",
+        user_task="List all active Milestone alpha projects.",
+        architectural_execution_plan=["plan"],
+        is_abstention=False,
+        local_tokens_consumed=10,
+        pack_token_count=10,
+        supporting_doc_citations=cold_kb.verified_citations[:1],
+        domain_knowledge_brief=live_brief,
+        retriever_doc_scores=dict(cold_kb.retriever_doc_scores),
+        preflight_report=PreFlightValidationReport(
+            passed=True, normalized_rrf_score=0.9, citations_verified_100_pct=True
+        ),
+    )
+    assert resolve_multi_doc_mode(pack, cached_entry=None) is True
+
+    cached_entry = CachedLayerAEntry(
+        query_id="q_multi",
+        ranked_doc_ids=list(scores.keys()),
+        doc_scores=scores,
+        chunks=chunks,
+        multi_doc_mode=True,
+    )
+    cold_out = extract_layer_b_pack_result(
+        pack,
+        retriever_doc_scores=dict(cold_kb.retriever_doc_scores),
+        prompt_fed_doc_ids=None,
+        multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=None),
+    )
+    warm_out = extract_layer_b_pack_result(
+        pack,
+        retriever_doc_scores=cached_entry.doc_scores,
+        prompt_fed_doc_ids=[c.doc_id for c in cached_entry.chunks],
+        multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=cached_entry),
+    )
+    assert cold_out[2] == warm_out[2]
+    assert len(cold_out[2]) == 6
