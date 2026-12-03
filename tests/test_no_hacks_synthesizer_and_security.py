@@ -1072,6 +1072,93 @@ def test_v3_sft_targets_never_use_first_sentences_or_hardwire_sufficient() -> No
     assert v_none == "insufficient"
 
 
+@pytest.mark.postgres
+def test_v4_resolve_bench_app_url_rejects_fallback_and_main_db_real_pg17(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#56: resolve_bench_app_url never falls back to SCOUT_DB_APP_URL and blocks main DB."""
+    from urllib.parse import urlparse, urlunparse
+
+    import psycopg
+
+    from context_scout.config import ScoutSettings
+
+    live_settings = ScoutSettings()
+    real_main_app_url = live_settings.db_app_url
+    real_main_admin_url = live_settings.db_admin_url
+
+    # 1. Prove real unmocked PostgreSQL 17 connection to the active main DB
+    with psycopg.connect(real_main_app_url, connect_timeout=5) as real_conn:
+        db_row = real_conn.execute("SELECT current_database(), current_user;").fetchone()
+    assert db_row is not None
+    assert str(db_row[0]).strip() != ""
+
+    # 2. When ONLY SCOUT_DB_APP_URL is configured (env + .env), resolve_bench_app_url MUST fail
+    dot_env = tmp_path / ".env"
+    dot_env.write_text(
+        f"SCOUT_DB_APP_URL={real_main_app_url}\nSCOUT_DB_ADMIN_URL={real_main_admin_url}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SCOUT_DB_APP_URL", real_main_app_url)
+    monkeypatch.setenv("SCOUT_DB_ADMIN_URL", real_main_admin_url)
+    monkeypatch.delenv("SCOUT_BENCH_DB_APP_URL", raising=False)
+
+    with pytest.raises(RuntimeError, match="SCOUT_BENCH_DB_APP_URL"):
+        public_corpus_streamer.resolve_bench_app_url(_env_file=dot_env)
+
+    # 3. Even if SCOUT_BENCH_DB_APP_URL (or explicit_url / localhost alias) points at the main DB
+    #    identity from ScoutSettings, both resolve_bench_app_url and ingest must fail closed!
+    monkeypatch.setenv("SCOUT_BENCH_DB_APP_URL", real_main_app_url)
+    with pytest.raises(RuntimeError, match=r"main|ScoutSettings|Refusing"):
+        public_corpus_streamer.resolve_bench_app_url(_env_file=dot_env)
+
+    parsed_main = urlparse(real_main_app_url)
+    alt_host = "localhost" if (parsed_main.hostname or "") == "127.0.0.1" else "127.0.0.1"
+    netloc_alias = parsed_main.netloc.replace(parsed_main.hostname or "", alt_host, 1)
+    aliased_main_url = urlunparse(parsed_main._replace(netloc=netloc_alias))
+    with pytest.raises(RuntimeError, match=r"main|ScoutSettings|Refusing"):
+        public_corpus_streamer.ingest_public_training_corpus(
+            bench_app_url=aliased_main_url,
+            cache_dir=tmp_path,
+        )
+
+    # Verify on the real main DB connection that 0 training rows were written
+    with psycopg.connect(real_main_app_url, connect_timeout=5) as verify_conn:
+        cnt_row = verify_conn.execute(
+            "SELECT COUNT(*) FROM domain_packs WHERE domain_id = %s;",
+            (public_corpus_streamer.TRAIN_DOMAIN_ID,),
+        ).fetchone()
+    assert cnt_row is not None and int(str(cnt_row[0])) == 0
+
+    # 4. Prove main DB identity comes dynamically from ScoutSettings (not hardcoded 54329/name)
+    #    and that a distinct real PG17 bench URL connects cleanly
+    monkeypatch.setenv(
+        "SCOUT_DB_APP_URL",
+        "postgresql://scout_app_user:distinct_pw@127.0.0.1:65431/custom_main_daily_db",
+    )
+    monkeypatch.setenv(
+        "SCOUT_DB_ADMIN_URL",
+        "postgresql://postgres:distinct_pw@127.0.0.1:65431/custom_main_daily_db",
+    )
+    with pytest.raises(RuntimeError, match=r"main|ScoutSettings|Refusing"):
+        public_corpus_streamer.resolve_bench_app_url(
+            "postgresql://scout_app_user:pw@127.0.0.1:65431/other_bench_db",
+            _env_file=None,
+        )
+    with pytest.raises(RuntimeError, match=r"main|ScoutSettings|Refusing"):
+        public_corpus_streamer.resolve_bench_app_url(
+            "postgresql://scout_app_user:pw@127.0.0.1:54330/custom_main_daily_db",
+            _env_file=None,
+        )
+
+    monkeypatch.setenv("SCOUT_BENCH_DB_APP_URL", real_main_app_url)
+    resolved_bench = public_corpus_streamer.resolve_bench_app_url(_env_file=None)
+    assert resolved_bench == real_main_app_url
+    with psycopg.connect(resolved_bench, connect_timeout=5) as bench_conn:
+        ok_row = bench_conn.execute("SELECT 1;").fetchone()
+    assert ok_row == (1,)
+
+
 def test_touched_python_files_strictly_within_1200_loc_limit() -> None:
     """Every owned Python module and test file must remain <= 1,200 LOC."""
     for rel_path in OWNED_FILES:
