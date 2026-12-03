@@ -33,12 +33,14 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     ALIGNED_AGENTIC_MAX_CHUNKS,
     ALIGNED_AGENTIC_TOP_DOCS,
     DEFAULT_LORA_ADAPTER_PATH,
+    AgenticFailureTracker,
     CachedLayerAEntry,
     build_agentic_doc_retriever,
     build_bench_workflow,
     build_live_mlx_complete_fn,
     extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
+    resolve_retriever_doc_scores,
     save_layer_a_retrieval_cache,
     select_disjoint_multihop_dev40,
 )
@@ -452,6 +454,7 @@ def run_multihop_external_eval(
 
         active_llm_fn = llm_complete_fn
         agentic_fn = None
+        failure_tracker = AgenticFailureTracker()
         if use_agentic_retriever:
             if use_agentic_llm and active_llm_fn is None:
                 active_llm_fn = build_live_mlx_complete_fn(
@@ -474,6 +477,7 @@ def run_multihop_external_eval(
                     top_docs=ALIGNED_AGENTIC_TOP_DOCS,
                     max_chunks_total=ALIGNED_AGENTIC_MAX_CHUNKS,
                 )
+                failure_tracker.record(r)
                 leaks = sum(
                     1
                     for ch in r.chunks
@@ -522,6 +526,7 @@ def run_multihop_external_eval(
             "use_agentic_retriever": use_agentic_retriever,
             "use_agentic_llm": use_agentic_llm or llm_complete_fn is not None,
             "layer_a_cache_path": str(layer_a_cache_path) if layer_a_cache_entries else None,
+            "agentic_failure_counts": failure_tracker.to_dict(),
             "overall": layer_a_overall.__dict__,
             "by_category": {k: v.__dict__ for k, v in layer_a_by_cat.items()},
         }
@@ -572,14 +577,14 @@ def run_multihop_external_eval(
                     res = workflow.run(
                         user_prompt=q.question, principal=eval_p, domain_id=MULTIHOP_DOMAIN_ID
                     )
-                live_scores = dict(getattr(workflow.local_client, "_last_doc_scores", None) or {})
+                doc_scores = resolve_retriever_doc_scores(
+                    res, cached_entry=cached_entry, local_client=workflow.local_client
+                )
+                fed_docs = [c.doc_id for c in cached_entry.chunks] if cached_entry else None
                 abstained, ans_text, doc_ids, synthesis_mode = extract_layer_b_pack_result(
                     res,
-                    retriever_doc_scores=(
-                        cached_entry.doc_scores
-                        if cached_entry is not None
-                        else (live_scores or None)
-                    ),
+                    retriever_doc_scores=doc_scores,
+                    prompt_fed_doc_ids=fed_docs,
                     include_caveats=False,
                 )
                 row_payload = {

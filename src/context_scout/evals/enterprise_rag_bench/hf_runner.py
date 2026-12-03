@@ -39,12 +39,14 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     ALIGNED_AGENTIC_MAX_CHUNKS,
     ALIGNED_AGENTIC_TOP_DOCS,
     DEFAULT_LORA_ADAPTER_PATH,
+    AgenticFailureTracker,
     CachedLayerAEntry,
     build_agentic_doc_retriever,
     build_bench_workflow,
     build_live_mlx_complete_fn,
     extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
+    resolve_retriever_doc_scores,
     save_layer_a_retrieval_cache,
     score_fact_grounding,
     select_stratified_erb_dev50,
@@ -720,6 +722,7 @@ def run_oracle_and_layer_a(
     reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
     agentic_hops: list[int] = []
     agentic_latencies_ms: list[float] = []
+    failure_tracker = AgenticFailureTracker()
     layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
     agentic_fn = None
     active_llm_fn = llm_complete_fn
@@ -751,6 +754,7 @@ def run_oracle_and_layer_a(
             )
             agentic_hops.append(res.hops_used)
             agentic_latencies_ms.append(res.latency_ms)
+            failure_tracker.record(res)
             leaks = sum(
                 1
                 for ch in res.chunks
@@ -788,28 +792,24 @@ def run_oracle_and_layer_a(
             sub_embedder = None
         release_accelerator_memory()
 
-    by_cat: dict[str, dict[str, Any]] = {}
-    for cat, sub_rep in cat_reports.items():
-        by_cat[cat] = {
-            "queries": sub_rep.total_queries,
-            "gold_bearing_queries": sub_rep.gold_bearing_queries,
-            "doc_recall_at_5": sub_rep.doc_recall_at_5,
-            "doc_recall_at_10": sub_rep.doc_recall_at_10,
-            "doc_recall_at_20": sub_rep.doc_recall_at_20,
-            "completeness_at_10": sub_rep.completeness_at_10,
-            "mrr": sub_rep.mrr,
-            "ndcg_at_10": sub_rep.ndcg_at_10,
-            "abstention_recall": sub_rep.abstention_recall,
-            "acl_leaks": sub_rep.cross_tenant_or_acl_leaks,
+    by_cat = {
+        cat: {
+            "queries": r.total_queries,
+            "gold_bearing_queries": r.gold_bearing_queries,
+            "doc_recall_at_5": r.doc_recall_at_5,
+            "doc_recall_at_10": r.doc_recall_at_10,
+            "doc_recall_at_20": r.doc_recall_at_20,
+            "completeness_at_10": r.completeness_at_10,
+            "mrr": r.mrr,
+            "ndcg_at_10": r.ndcg_at_10,
+            "abstention_recall": r.abstention_recall,
+            "acl_leaks": r.cross_tenant_or_acl_leaks,
         }
-
-    if agentic_latencies_ms:
-        ag_sorted = sorted(agentic_latencies_ms)
-        ag_p50 = round(ag_sorted[len(ag_sorted) // 2], 2)
-        ag_p95 = round(ag_sorted[int(0.95 * (len(ag_sorted) - 1))], 2)
-    else:
-        ag_p50 = 0.0
-        ag_p95 = 0.0
+        for cat, r in cat_reports.items()
+    }
+    ag_sorted = sorted(agentic_latencies_ms)
+    ag_p50 = round(ag_sorted[len(ag_sorted) // 2], 2) if ag_sorted else 0.0
+    ag_p95 = round(ag_sorted[int(0.95 * (len(ag_sorted) - 1))], 2) if ag_sorted else 0.0
 
     reports_dir = cache_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -841,6 +841,7 @@ def run_oracle_and_layer_a(
         "agentic_avg_hops": round(sum(agentic_hops) / max(1, len(agentic_hops)), 3)
         if agentic_hops
         else 0.0,
+        "agentic_failure_counts": failure_tracker.to_dict(),
         "overall": {
             "total_queries": overall_rep.total_queries,
             "gold_bearing_queries": overall_rep.gold_bearing_queries,
@@ -954,14 +955,14 @@ def run_layer_b_live_eval(
                     )
                 else:
                     res = workflow.run(user_prompt=q.query, principal=eval_p, domain_id=domain_id)
-                live_scores = dict(getattr(workflow.local_client, "_last_doc_scores", None) or {})
+                doc_scores = resolve_retriever_doc_scores(
+                    res, cached_entry=cached_entry, local_client=workflow.local_client
+                )
+                fed_docs = [c.doc_id for c in cached_entry.chunks] if cached_entry else None
                 abstained, ans_text, cited_doc_ids, synthesis_mode = extract_layer_b_pack_result(
                     res,
-                    retriever_doc_scores=(
-                        cached_entry.doc_scores
-                        if cached_entry is not None
-                        else (live_scores or None)
-                    ),
+                    retriever_doc_scores=doc_scores,
+                    prompt_fed_doc_ids=fed_docs,
                     include_caveats=True,
                 )
                 if q.expected_abstain:

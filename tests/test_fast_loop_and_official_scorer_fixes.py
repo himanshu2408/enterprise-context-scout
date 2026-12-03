@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import re
 from collections import Counter
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -25,12 +27,15 @@ from context_scout.evals.enterprise_rag_bench.evaluator import (
 from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     ALIGNED_AGENTIC_MAX_CHUNKS,
     ALIGNED_AGENTIC_TOP_DOCS,
+    DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
     DEFAULT_LORA_ADAPTER_PATH,
+    AgenticFailureTracker,
     CachedLayerAEntry,
     build_agentic_doc_retriever,
     extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
     normalize_lora_adapter_path,
+    resolve_retriever_doc_scores,
     save_layer_a_retrieval_cache,
     select_disjoint_multihop_dev40,
     select_export_document_ids,
@@ -171,10 +176,12 @@ def test_bug_b_info_not_found_routes_to_judge_while_pure_null_query_requires_abs
     assert judged_qids == ["q_inf_caveated", "q_inf_fabricated"]
     assert by_id["q_inf_caveated"]["correctness"] == 1
     assert by_id["q_inf_caveated"]["completeness"] == 1.0
-    assert by_id["q_inf_caveated"]["invalid_extra_docs"] == 0
+    # Strict accounting (#31 #9): extra_docs = len(cand_docs) unconditionally on expected_abstain
+    assert by_id["q_inf_caveated"]["invalid_extra_docs"] == 1
     assert by_id["q_inf_fabricated"]["correctness"] == 0
     assert by_id["q_inf_fabricated"]["invalid_extra_docs"] == 2
     assert by_id["q_inf_abstained"]["correctness"] == 1
+    assert by_id["q_inf_abstained"]["invalid_extra_docs"] == 0
     assert by_id["mh_null_wrong"]["correctness"] == 0
     assert by_id["mh_null_explicit"]["correctness"] == 1
 
@@ -484,22 +491,29 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert docs_with_scores == ["doc-1", "doc-2"]
 
-    # LLM cited doc-2 only, while doc-1 (higher retriever score) was also fed & cleared floor
-    docs_merged = select_export_document_ids(
+    # Verify max_docs_with_scores unlocked to 12 for genuine multi-doc completeness/project queries
+    assert DEFAULT_EXPORT_DOC_MAX_WITH_SCORES == 12
+    nine_doc_scores = {f"doc-{i}": round(0.90 - 0.03 * i, 2) for i in range(1, 10)}
+    nine_doc_scores["doc-noise"] = 0.20
+    docs_nine = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["doc-2"],
-        supporting_doc_ids=["doc-1", "doc-2", "doc-3", "doc-4", "doc-5"],
-        retriever_doc_scores={
-            "doc-1": 0.92,
-            "doc-2": 0.85,
-            "doc-3": 0.80,
-            "doc-4": 0.78,
-            "doc-5": 0.75,
-        },
+        supporting_doc_ids=list(nine_doc_scores),
+        retriever_doc_scores=nine_doc_scores,
     )
-    assert docs_merged[0] == "doc-2"
-    assert "doc-1" in docs_merged
-    assert len(docs_merged) == 4  # capped at max_docs_with_scores=4
+    assert docs_nine[0] == "doc-2"
+    assert len(docs_nine) == 9
+    assert "doc-noise" not in docs_nine
+
+    # Cap at 12 when 14 docs all clear the calibrated floor
+    fourteen_scores = {f"d{i}": round(0.95 - 0.01 * i, 2) for i in range(14)}
+    docs_capped_12 = select_export_document_ids(
+        abstained=False,
+        verified_citation_doc_ids=[],
+        supporting_doc_ids=list(fourteen_scores),
+        retriever_doc_scores=fourteen_scores,
+    )
+    assert len(docs_capped_12) == 12
 
     # Without retriever scores, fallback caps at 3 total docs
     docs_fallback = select_export_document_ids(
@@ -764,7 +778,8 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
     )
     assert abstained_ext is False
     assert mode_ext == "deterministic_extractive_fallback"
-    assert docs_ext == ["d_ext_0", "d_ext_1", "d_ext_2", "d_ext_3"]
+    # threshold = max(0.35, 0.55 * 0.95) = 0.5225 -> keeps 9 high-confidence docs, prunes 3 tail
+    assert docs_ext == [f"d_ext_{i}" for i in range(9)]
 
     # Also verify extract_layer_b_pack_result abstention contract directly
     abstained, ans, docs, mode = extract_layer_b_pack_result(
@@ -860,9 +875,37 @@ def test_seam_empty_pre_retrieved_chunks_skips_sql_and_multihop_wires_subquery_e
     assert "pre_retrieved_chunks=" in mh_src
 
 
-def test_qualification_cli_fast_loop_flags_and_dev50_test_guard(tmp_path: Path) -> None:
-    """CLI supports --subset dev50, --reuse-layer-a-cache, --agentic-llm & defaults LoRA off."""
+def test_qualification_cli_fast_loop_flags_no_password_literals_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI has 0 hardcoded passwords, fails closed when DB URLs unset, & parses fast-loop flags."""
     import scripts.run_enterprise_scale_qualification as cli
+
+    cli_src = (
+        Path(__file__).resolve().parents[1] / "scripts/run_enterprise_scale_qualification.py"
+    ).read_text(encoding="utf-8")
+    assert "postgres_local_admin_pw" not in cli_src
+    assert "scout_app_pw" not in cli_src
+    assert not re.search(r"postgresql://[^:\s]+:[^@\s]+@", cli_src)
+
+    # Fail-closed when env vars and .env are unset
+    for k in (
+        "SCOUT_BENCH_DB_ADMIN_URL",
+        "SCOUT_BENCH_DB_APP_URL",
+        "SCOUT_DB_ADMIN_URL",
+        "SCOUT_DB_APP_URL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    with pytest.raises(RuntimeError, match="SCOUT_BENCH_DB_APP_URL"):
+        cli.resolve_bench_db_url(
+            None,
+            env_var="SCOUT_BENCH_DB_APP_URL",
+            fallback_env_var="SCOUT_DB_APP_URL",
+            settings_attr="db_app_url",
+            default_unconfigured=cli._DEFAULT_UNCONFIGURED_APP_URL,
+            cli_flag="--bench-app-url",
+            env_file=tmp_path / "nonexistent.env",
+        )
 
     with (
         patch.object(cli, "run_oracle_and_layer_a", return_value={"ok": True}) as mock_a,
@@ -884,6 +927,10 @@ def test_qualification_cli_fast_loop_flags_and_dev50_test_guard(tmp_path: Path) 
                 "--reuse-layer-a-cache",
                 "--run-tag",
                 "gear2_fast",
+                "--bench-admin-url",
+                "postgresql://admin@127.0.0.1:54330/context_scout_bench",
+                "--bench-app-url",
+                "postgresql://scout_app_user@127.0.0.1:54330/context_scout_bench",
                 "--cache-dir",
                 str(tmp_path),
             ]
@@ -898,12 +945,56 @@ def test_qualification_cli_fast_loop_flags_and_dev50_test_guard(tmp_path: Path) 
 
     with pytest.raises(ValueError, match="subset='dev50' is only valid for split='dev'"):
         hf_runner.run_oracle_and_layer_a(
-            bench_app_url="postgresql://scout_app_user:pw@127.0.0.1:54330/context_scout_bench",
+            bench_app_url="postgresql://scout_app_user@127.0.0.1:54330/context_scout_bench",
             cache_dir=tmp_path,
             scale="512k",
             split="test",
             subset="dev50",
         )
+
+
+def test_pack_retriever_doc_scores_seam_and_agentic_failure_counter_tracking() -> None:
+    """#31 #10 & #5: reads retriever_doc_scores from pack/brief first & tracks failure counters."""
+    cached = CachedLayerAEntry(
+        query_id="q1", ranked_doc_ids=["d_cache"], doc_scores={"d_cache": 0.7}, chunks=[]
+    )
+    stale_client = SimpleNamespace(_last_doc_scores={"d_stale": 0.99})
+
+    # 1. Pack-level retriever_doc_scores takes top priority
+    pack_with_scores = SimpleNamespace(
+        retriever_doc_scores={"d_pack": 0.91},
+        domain_knowledge_brief=SimpleNamespace(retriever_doc_scores={"d_brief": 0.85}),
+    )
+    assert resolve_retriever_doc_scores(
+        pack_with_scores, cached_entry=cached, local_client=stale_client
+    ) == {"d_pack": 0.91}
+
+    # 2. Brief-level retriever_doc_scores is checked before cache or legacy client
+    pack_brief_scores = SimpleNamespace(
+        retriever_doc_scores={},
+        domain_knowledge_brief=SimpleNamespace(retriever_doc_scores={"d_brief": 0.88}),
+    )
+    assert resolve_retriever_doc_scores(
+        pack_brief_scores, cached_entry=cached, local_client=stale_client
+    ) == {"d_brief": 0.88}
+
+    # 3. Skipped-synthesis pack (brief=None, no pack scores, no cache) NEVER reads stale client!
+    pack_no_brief = SimpleNamespace(retriever_doc_scores={}, domain_knowledge_brief=None)
+    assert (
+        resolve_retriever_doc_scores(pack_no_brief, cached_entry=None, local_client=stale_client)
+        is None
+    )
+
+    # 4. AgenticFailureTracker records planner/gap/reranker failures cleanly
+    tracker = AgenticFailureTracker()
+    tracker.record(SimpleNamespace(planner_failures=1, gap_failures=2, reranker_failures=0))
+    tracker.record(SimpleNamespace(planner_failures=0, reranker_failures=1))
+    assert tracker.to_dict() == {
+        "planner_failures": 1,
+        "gap_failures": 2,
+        "reranker_failures": 1,
+        "total_failures": 4,
+    }
 
 
 def test_owned_eval_modules_respect_loc_limits() -> None:

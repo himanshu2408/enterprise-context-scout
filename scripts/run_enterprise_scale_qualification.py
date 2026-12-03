@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from context_scout.config import ScoutSettings
 from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     DEFAULT_LORA_ADAPTER_PATH,
 )
@@ -27,6 +28,51 @@ from context_scout.evals.multihop_external_eval import (
     MultiHopSubsetLabel,
     run_multihop_external_eval,
 )
+
+_DEFAULT_UNCONFIGURED_ADMIN_URL = "postgresql://postgres@127.0.0.1:5432/context_scout"
+_DEFAULT_UNCONFIGURED_APP_URL = "postgresql://scout_app_user@127.0.0.1:5432/context_scout"
+
+
+def _read_dotenv_var(env_file: Path, key: str) -> str:
+    if not env_file.is_file():
+        return ""
+    prefix = f"{key}="
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or not line.startswith(prefix):
+            continue
+        return line[len(prefix) :].strip().strip("\"'")
+    return ""
+
+
+def resolve_bench_db_url(
+    explicit_url: str | None,
+    *,
+    env_var: str,
+    fallback_env_var: str,
+    settings_attr: str,
+    default_unconfigured: str,
+    cli_flag: str,
+    env_file: Path | None = Path(".env"),
+) -> str:
+    """Resolves benchmark DB URL from CLI, env, .env, or ScoutSettings; fails closed if unset."""
+    candidate = (
+        (explicit_url or "").strip()
+        or os.environ.get(env_var, "").strip()
+        or (_read_dotenv_var(env_file, env_var) if env_file is not None else "")
+        or os.environ.get(fallback_env_var, "").strip()
+    )
+    if not candidate and env_file is not None and env_file.is_file():
+        settings = ScoutSettings(_env_file=env_file)  # type: ignore[call-arg]
+        val = str(getattr(settings, settings_attr, "") or "").strip()
+        if val and val != default_unconfigured:
+            candidate = val
+    if not candidate:
+        raise RuntimeError(
+            f"Benchmark database URL is unset; configure {env_var} (or {fallback_env_var}) "
+            f"in the environment/.env or pass {cli_flag}."
+        )
+    return candidate
 
 
 def _cmd_mps_probe() -> dict[str, Any]:
@@ -140,19 +186,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--bench-admin-url",
-        default=os.environ.get(
-            "SCOUT_BENCH_DB_ADMIN_URL",
-            "postgresql://postgres:postgres_local_admin_pw@127.0.0.1:54330/context_scout_bench",
+        default=None,
+        help=(
+            "Isolated benchmark admin database URL "
+            "(defaults to SCOUT_BENCH_DB_ADMIN_URL / .env; fails closed if unset)"
         ),
-        help="Isolated benchmark admin database URL (port 54330)",
     )
     parser.add_argument(
         "--bench-app-url",
-        default=os.environ.get(
-            "SCOUT_BENCH_DB_APP_URL",
-            "postgresql://scout_app_user:scout_app_pw@127.0.0.1:54330/context_scout_bench",
+        default=None,
+        help=(
+            "Isolated benchmark app database URL "
+            "(defaults to SCOUT_BENCH_DB_APP_URL / .env; fails closed if unset)"
         ),
-        help="Isolated benchmark app database URL (port 54330)",
     )
     parser.add_argument(
         "--cache-dir",
@@ -165,6 +211,40 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage == "mps-probe":
         print(json.dumps(_cmd_mps_probe(), indent=2))
         return 0
+
+    needs_admin = args.stage in {"ingest", "eval-multihop", "run-all"}
+    needs_app = args.stage in {
+        "ingest",
+        "oracle",
+        "eval-layer-a",
+        "eval-layer-b",
+        "eval-multihop",
+        "run-all",
+    }
+    bench_admin_url = (
+        resolve_bench_db_url(
+            args.bench_admin_url,
+            env_var="SCOUT_BENCH_DB_ADMIN_URL",
+            fallback_env_var="SCOUT_DB_ADMIN_URL",
+            settings_attr="db_admin_url",
+            default_unconfigured=_DEFAULT_UNCONFIGURED_ADMIN_URL,
+            cli_flag="--bench-admin-url",
+        )
+        if needs_admin
+        else ""
+    )
+    bench_app_url = (
+        resolve_bench_db_url(
+            args.bench_app_url,
+            env_var="SCOUT_BENCH_DB_APP_URL",
+            fallback_env_var="SCOUT_DB_APP_URL",
+            settings_attr="db_app_url",
+            default_unconfigured=_DEFAULT_UNCONFIGURED_APP_URL,
+            cli_flag="--bench-app-url",
+        )
+        if needs_app
+        else ""
+    )
 
     scale: ScaleLabel = args.scale
     split: SplitLabel = args.split
@@ -181,8 +261,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.stage in {"ingest", "run-all"}:
         out["ingest"] = ingest_enterprise_rag_bench(
-            bench_admin_url=args.bench_admin_url,
-            bench_app_url=args.bench_app_url,
+            bench_admin_url=bench_admin_url,
+            bench_app_url=bench_app_url,
             cache_dir=args.cache_dir,
             scale=scale,
             reset_domain=args.reset_domain,
@@ -191,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.stage in {"oracle", "eval-layer-a", "run-all"}:
         out["layer_a"] = run_oracle_and_layer_a(
-            bench_app_url=args.bench_app_url,
+            bench_app_url=bench_app_url,
             cache_dir=args.cache_dir,
             scale=scale,
             split=split,
@@ -203,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.stage == "eval-layer-b" or (args.stage == "run-all" and args.with_layer_b):
         out["layer_b"] = run_layer_b_live_eval(
-            bench_app_url=args.bench_app_url,
+            bench_app_url=bench_app_url,
             cache_dir=args.cache_dir,
             scale=scale,
             split=split,
@@ -215,8 +295,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.stage == "eval-multihop":
         out["multihop"] = run_multihop_external_eval(
-            bench_admin_url=args.bench_admin_url,
-            bench_app_url=args.bench_app_url,
+            bench_admin_url=bench_admin_url,
+            bench_app_url=bench_app_url,
             cache_dir=args.cache_dir / "multihop_rag",
             tag=args.run_tag or f"{mh_subset}_run",
             subset=mh_subset,
