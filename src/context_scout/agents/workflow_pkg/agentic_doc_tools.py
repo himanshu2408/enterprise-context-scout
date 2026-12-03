@@ -153,8 +153,18 @@ _HUMAN_DATE_RE = re.compile(
     r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+(\d{1,2}),?\s+(20\d{2}|19\d{2})\b",
     re.IGNORECASE,
 )
-_THOUGHT_BLOCK_RE = re.compile(
-    r"<(?:thought|think)>.*?(?:</(?:thought|think)>|$)",
+_CLOSED_THOUGHT_CHANNEL_RE = re.compile(r"<\|channel>thought.*?<channel\|>", re.DOTALL)
+_CLOSED_ALT_THOUGHT_RE = re.compile(
+    r"<\|?thought\|?>.*?<\|?(?:/thought|end_of_thought)\|?>",
+    re.DOTALL | re.IGNORECASE,
+)
+_CLOSED_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THOUGHT_BEFORE_JSON_RE = re.compile(
+    r"^\s*(?:<\|channel>thought|<\|?thought\|?>|<think>).*?(?=(?:\n\s*[\[\{]|\{\s*\"))",
+    re.DOTALL | re.IGNORECASE,
+)
+_UNCLOSED_THOUGHT_TO_END_RE = re.compile(
+    r"^\s*(?:<\|channel>thought|<\|?thought\|?>|<think>).*\Z",
     re.DOTALL | re.IGNORECASE,
 )
 _SAFE_META_LABEL_RE = re.compile(r"[^A-Za-z0-9_.\- :/|]+")
@@ -438,6 +448,36 @@ def _is_adversarial_search_text(text: str) -> bool:
     return is_mal
 
 
+def _strip_thought_and_fences(raw_text: str) -> str:
+    """Strips closed and unclosed Gemma-4 / Qwen / DeepSeek thought prefixes and fences."""
+    cleaned = _CLOSED_THOUGHT_CHANNEL_RE.sub("", raw_text)
+    cleaned = _CLOSED_ALT_THOUGHT_RE.sub("", cleaned)
+    cleaned = _CLOSED_THINK_TAG_RE.sub("", cleaned)
+    low = cleaned.lower()
+    if "<|channel>thought" in low or "<|thought|>" in low or "<thought>" in low or "<think>" in low:
+        stripped_to_json = _UNCLOSED_THOUGHT_BEFORE_JSON_RE.sub("", cleaned)
+        if stripped_to_json != cleaned:
+            cleaned = stripped_to_json
+        else:
+            cleaned = _UNCLOSED_THOUGHT_TO_END_RE.sub("", cleaned)
+    cleaned = (
+        cleaned.replace("<eos>", "")
+        .replace("<end_of_turn>", "")
+        .replace("<turn|>", "")
+        .replace("<channel|>", "")
+        .replace("<|thought|>", "")
+        .replace("<|/thought|>", "")
+        .replace("<|end_of_thought|>", "")
+        .strip()
+    )
+    cleaned = re.sub(
+        r"```(?:json)?\s*\n?(.*?)```", r"\1", cleaned, flags=re.DOTALL | re.IGNORECASE
+    ).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned
+
+
 def invoke_llm_json(
     llm_complete_fn: Callable[[str, int], str],
     prompt: str,
@@ -468,19 +508,24 @@ def invoke_llm_json(
     if not raw or not str(raw).strip():
         logger.warning("AgenticDocRetriever %s LLM call returned empty output.", stage_label)
         return None, True
-    cleaned = _THOUGHT_BLOCK_RE.sub("", str(raw)).strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = _strip_thought_and_fences(str(raw))
 
     decoder = json.JSONDecoder()
-    for idx, ch in enumerate(cleaned):
-        if ch == "{":
-            try:
-                obj, _ = decoder.raw_decode(cleaned[idx:])
-                if isinstance(obj, dict):
-                    return obj, False
-            except json.JSONDecodeError:
-                continue
+    decoded_dicts: list[dict[str, Any]] = []
+    pos = 0
+    while pos < len(cleaned):
+        brace_idx = cleaned.find("{", pos)
+        if brace_idx == -1:
+            break
+        try:
+            obj, end_offset = decoder.raw_decode(cleaned[brace_idx:])
+            if isinstance(obj, dict):
+                decoded_dicts.append(obj)
+            pos = brace_idx + max(1, end_offset)
+        except json.JSONDecodeError:
+            pos = brace_idx + 1
+    if decoded_dicts:
+        return decoded_dicts[-1], False
     logger.warning(
         "AgenticDocRetriever %s LLM output lacked valid JSON object (len=%d).",
         stage_label,
@@ -522,7 +567,7 @@ def plan_hop1_probes_with_llm(
         "Do NOT answer the question.\n"
         f"User query: {base.full_query}"
     )
-    data, failed = invoke_llm_json(llm_complete_fn, prompt, 256, stage_label="hop1_planner")
+    data, failed = invoke_llm_json(llm_complete_fn, prompt, 384, stage_label="hop1_planner")
     if failed or not isinstance(data, Mapping):
         return base, 1, 1
 
@@ -668,9 +713,11 @@ def analyze_gaps_with_llm(
         "matching documents),\n"
         '  "multi_doc_set_query": boolean,\n'
         '  "missing_info": short string,\n'
-        '  "follow_ups": list of 0-3 objects {"tool": "hybrid"|"lexical"|"doc_window", '
-        '"query": "specific missing entity/topic keywords", '
-        '"source_types": [], "title_query": null, "doc_id": null, "center_ordinal": null}.\n'
+        '  "follow_ups": list of 0-3 objects: for search use '
+        '{"tool": "hybrid"|"lexical", "query": "specific missing entity/topic keywords", '
+        '"source_types": [], "title_query": null}; for reading neighbor chunks of a '
+        "retrieved doc above use "
+        '{"tool": "doc_window", "doc_id": "<retrieved doc_id>", "center_ordinal": 0}.\n'
         "Do NOT repeat already-tried queries.\n"
         f"Already tried: {tried_str}\n"
         f"User query: {query}\n"
@@ -679,7 +726,7 @@ def analyze_gaps_with_llm(
     data, failed = invoke_llm_json(
         llm_complete_fn,
         prompt,
-        220,
+        512,
         stage_label=f"hop{hop_index}_gap_check",
     )
     if failed or not isinstance(data, Mapping):
@@ -704,11 +751,16 @@ def analyze_gaps_with_llm(
                 else ("doc_window" if raw_tool == "doc_window" else "hybrid")
             )
             q_str = " ".join(str(item.get("query") or "").split()).strip()
-            doc_id_raw = str(item.get("doc_id") or "").strip()
-            doc_id = doc_id_raw if doc_id_raw and doc_id_raw.lower() != "null" else None
+            raw_doc_id = item.get("doc_id")
+            doc_id_raw = str(raw_doc_id).strip() if raw_doc_id is not None else ""
+            doc_id = (
+                doc_id_raw if doc_id_raw and doc_id_raw.lower() not in {"null", "none"} else None
+            )
 
             if tool == "doc_window":
-                if not doc_id or doc_id not in valid_pool_doc_ids:
+                if doc_id is None:
+                    continue
+                if doc_id not in valid_pool_doc_ids:
                     logger.warning(
                         "Blocked doc_window follow-up targeting unpooled doc_id=%r",
                         doc_id,
