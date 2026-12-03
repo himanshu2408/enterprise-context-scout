@@ -61,8 +61,7 @@ DEFAULT_EXPORT_DOC_MAX_WITH_SCORES = 12
 DEFAULT_EXPORT_DOC_MAX_FALLBACK = 3
 DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN = 0.03
 DEFAULT_EXPORT_SINGLE_DOC_MAX = 3
-DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR = 0.70
-DEFAULT_EXPORT_MULTI_DOC_TIE_MARGIN = 0.08
+DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR = 0.35
 DEFAULT_EXPORT_MULTI_DOC_CITED_MAX = 6
 
 _FACT_STOPWORDS: frozenset[str] = frozenset(
@@ -391,7 +390,6 @@ def select_export_document_ids(
     single_doc_tie_margin: float = DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN,
     max_docs_single_cited: int = DEFAULT_EXPORT_SINGLE_DOC_MAX,
     multi_doc_cited_floor: float = DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR,
-    multi_doc_tie_margin: float = DEFAULT_EXPORT_MULTI_DOC_TIE_MARGIN,
     max_docs_multi_cited: int = DEFAULT_EXPORT_MULTI_DOC_CITED_MAX,
     max_docs_with_scores: int = DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
     max_docs_without_scores: int = DEFAULT_EXPORT_DOC_MAX_FALLBACK,
@@ -419,7 +417,7 @@ def select_export_document_ids(
                 threshold = max(relevance_floor, top_score - single_doc_tie_margin)
                 cap = max(max_docs_single_cited, len(out))
             elif verified and multi_doc_mode:
-                threshold = max(multi_doc_cited_floor, top_score - multi_doc_tie_margin)
+                threshold = multi_doc_cited_floor
                 cap = min(max_docs_with_scores, max(max_docs_multi_cited, len(out)))
             else:
                 threshold = max(relevance_floor, relative_floor_ratio * top_score)
@@ -459,10 +457,10 @@ def resolve_prompt_fed_doc_ids(
     *,
     multi_doc_mode: bool,
 ) -> list[str] | None:
-    """Returns distinct doc_ids actually fed into synthesis (top 5 single-doc, top 10 multi-doc)."""
+    """Returns distinct doc_ids actually fed into synthesis (top 5 single-doc, top 16 multi-doc)."""
     if cached_entry is None:
         return None
-    max_docs = 10 if multi_doc_mode else 5
+    max_docs = 16 if multi_doc_mode else 5
     out: list[str] = []
     seen: set[str] = set()
     for chk in cached_entry.chunks:

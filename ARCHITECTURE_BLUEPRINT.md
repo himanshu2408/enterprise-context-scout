@@ -3,7 +3,7 @@
 
 **Project Repository:** `enterprise-context-scout`  
 **Release Version:** `1.1.1` (Apache-2.0)  
-**Last Updated:** 2026-11-29  
+**Last Updated:** 2026-12-03  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
 **Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `google/embeddinggemma-2`, `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
 **Core Runtime Stack:** Python `3.12+`, FastAPI + SSE, `google-adk`, stateless Streamable HTTP MCP (`2026-07-28`), PostgreSQL 17 (`23/23` tables `FORCE ROW LEVEL SECURITY` + `pgvector` `halfvec(D)` + `pg_trgm` + FTS), Zoekt RE2, Redis, Air-Gapped React/TypeScript Workbench (`web-ui/`).
@@ -122,7 +122,7 @@ All database DDL is managed via Alembic (`src/context_scout/db/migrations/versio
 | **Domain & Model Registry (3)** | `domain_packs`, `domain_sync_manifests`, `model_artifacts` | `0001`, `0002`, `0018`–`0020` |
 | **Code Graph & Overlays (7)** | `repositories`, `repo_commits`, `code_files`, `ast_symbols`, `ast_edges`, `ref_snapshots`, `overlay_file_deltas` | `0001`, `0007`–`0010` |
 | **Side-Effects & Vectors (2)** | `side_effects`, `embedding_spaces` | `0002`, `0011`–`0014` |
-| **Enterprise Docs & Trackers (3)** | `doc_chunks`, `confluence_pages`, `jira_issues` | `0001` |
+| **Enterprise Docs & Trackers (3)** | `doc_chunks`, `confluence_pages`, `jira_issues` | `0001`, `0025`–`0028` |
 | **Sync & Worker Queues (3)** | `indexing_queue`, `indexing_dead_letter`, `connector_sync_watermarks` | `0001`, `0011`–`0014`, `0024` |
 | **Sessions & Telemetry (2)** | `scout_sessions`, `execution_telemetry` | `0001`, `0015`–`0017` |
 | **Zero-Trust Audit & SCIM (3)** | `audit_events` (WORM hash-chained), `scim_users`, `scim_groups` | `0021`–`0024` |
@@ -204,7 +204,7 @@ Cross-encoder reranking applies recency/version-supersession penalties (ensuring
 
 ### 5.3 3-Graph `google-adk` Orchestrator & Deterministic Pre-Flight Gate
 1. **Graph 0 (`SessionCompactor`):** Compacts multi-turn session history persisted in `scout_sessions` under `FORCE RLS` and invalidates stale slices when `git_commit_sha` drifts.
-2. **Graph 1 (Federated Retrieval & Synthesis):** Probes authorized `domains/<id>/domain.yaml` packs, executes 5-pillar retrieval (including bounded `max_hops=3` `AgenticDocRetriever` with `FORCE RLS` sibling-window hydration via `fetch_doc_chunk_windows`, non-starving `UNION ALL` FTS+HNSW candidate pooling via `fetch_agentic_candidate_pool`, exact lexical search via `search_doc_chunks_lexical_exact`, and 3-way `(CE, Vec, Lex)` fusion), routes via `AdapterRouter` (`OWASP ASI06`), and synthesizes structured pointers/briefs with `sufficiency_verdict`, chronological conflict headers, 1-shot JSON-repair retry, and per-facet grounding.
+2. **Graph 1 (Federated Retrieval & Synthesis):** Probes authorized `domains/<id>/domain.yaml` packs, executes 5-pillar retrieval (including bounded `max_hops=3` `AgenticDocRetriever` combining LLM Hop-1 query probe planning `plan_hop1_probes_with_llm` + LLM Hop-1/2 gap analysis `analyze_gaps_with_llm` [`max_tokens=512`, thought-stripped JSON parsing, zero-failure fallback], `FORCE RLS` sibling-window hydration via `fetch_doc_chunk_windows`, `MATERIALIZED` non-lossy `plainto_tsquery` GIN-bounded `query_fts_gin_scan_limit=3000` + HNSW candidate pooling via `fetch_agentic_candidate_pool`, ranked lexical search via `search_doc_chunks_lexical_exact`, and 3-way `(CE, Vec, Lex)` score fusion), routes via `AdapterRouter` (`OWASP ASI06`, defaulting to `lora_enabled: false` / `adapters/none` on open-ended prose domains), and synthesizes structured pointers/briefs with `multi_doc_mode` context gating (`max_docs=5` focused vs `max_docs=16` multi-doc), cited-chunk Slicer re-anchoring, `sufficiency_verdict`, chronological conflict headers, 1-shot JSON-repair retry, and per-facet grounding.
 3. **Graph 2 (`PreFlightValidator` & `ClaimVerifier`):** Deterministically checks AST symbol resolution, prompt identifier partitioning, Normalized RRF threshold (`>= 0.55` / `0.65` or cross-encoder `>= 0.60`), NFKC verbatim citation overlap (`>= 0.98`, fail-closed on missing `chunk_id`), freshness, and facet coverage. Failed drafts trigger `1` local `$0` bounce-back retry; unresolved drafts terminate cleanly with `InsufficientContextDiagnostic(paid_tokens_spent=0)`.
 
 ---
@@ -215,7 +215,7 @@ Cross-encoder reranking applies recency/version-supersession penalties (ensuring
 2. **Declarative Domain Packs (`domains/`):** Four shipped domain-neutral packs (`code_architecture_scout`, `data_engineering_scout`, `enterprise_docs_scout`, `polyglot_unseen_v2`) plus `custom_json_contract` archetype compiled by `SpecializationCompiler` from `domain.yaml`, `specialization.yaml`, `glossary.yaml`, and `schema.json`.
 3. **ACL-Safe `rsLoRA` Invariants (`OWASP ASI06` & `vllm#12174`):**
    - `use_rslora=True`, `use_dora=False`, `rank in {8, 16, 32}`, `assistant_only_loss=True`, frozen MoE router gates & Mamba SSM states.
-   - Ceiling-bounded `TeacherDistiller` v2 and `public_corpus_streamer.py` (`TENANT_TRAIN_ID`) against live PG17 `FORCE RLS`, 3-way SHA-256 disjoint `train`/`valid`/`eval` splits + `corpus_disjointness_proof.json` (`0` overlap with `EnterpriseRAG-Bench` & `MultiHopRAG`), `15%` general replay buffer, `rsLoRA` (`alpha/sqrt(r)=8.0`) + single-model precomputed-reference DPO (`mlx_dpo_and_rslora.py`), and `CanaryMemorizationGate` (`0/10` canary extraction).
+   - Ceiling-bounded `TeacherDistiller` v2 and `public_corpus_streamer.py` (`TENANT_TRAIN_ID`, strictly via pooled `RLSConnectionManager` without `db_admin_url`) against live PG17 `FORCE RLS`, 3-way SHA-256 disjoint `train`/`valid`/`eval` splits + `corpus_disjointness_proof.json` (`0` overlap with `EnterpriseRAG-Bench` & `MultiHopRAG`), `15%` general replay buffer, `rsLoRA` (`alpha/sqrt(r)=8.0`) + single-model precomputed-reference DPO (`mlx_dpo_and_rslora.py`), and `CanaryMemorizationGate` (`0/10` canary extraction). Code-pointer `rsLoRA` cartridges (`code_architecture_scout`, `polyglot_unseen_v2`) are certified active, whereas the experimental 54-row `enterprise_docs_scout` `rsLoRA`+DPO cartridge (`PR #90`) is quarantined out of default serving (`base_open_weights` / `lora=none` default) after exhibiting a `-10.00 pp` out-of-domain regression on `MultiHopRAG` (`80.63% -> 70.63%`, `22.6%` fallback rate).
    - `AdapterRouter` routes to a LoRA cartridge **only** when `set(training_scope_ceiling).issubset(set(principal.allowed_scopes))` within the matching `tenant_id`; otherwise routes strictly to the frozen base model (`lora_request=None`).
    - Per-pod `AdapterSyncSidecar` verifies SHA-256 digests and Cosign bundles from `gs://` or `s3://` and manages atomic vLLM multi-LoRA load/unload/rollback.
 
@@ -262,7 +262,7 @@ enterprise-context-scout/
 │   ├── api/                            # FastAPI SSE, IAP/OIDC/SCIM, stateless MCP HTTP, /health/{live,ready}
 │   ├── ast_engine/                     # 15-plugin Tree-sitter/SCIP (PEP 562 lazy package exports), slicer
 │   ├── connectors/                     # GitLab 18.7+, GitHub App, Confluence, Jira, air-gap bundle, 3-tier sync
-│   ├── db/                             # Alembic migrations 0001–0024, RLSConnectionManager, PG17 repositories
+│   ├── db/                             # Alembic migrations 0001–0028, RLSConnectionManager, PG17 repositories
 │   ├── evals/                          # Retrieval, citation faithfulness, 10-dim baseline ledger/probes, wiki-scale harnesses
 │   ├── ops/                            # ArtifactPurgeCoordinator (<60s) & PITR StateReconciler
 │   ├── schemas/                        # Domain-neutral Pydantic v2 contracts
@@ -270,6 +270,6 @@ enterprise-context-scout/
 │   ├── serving/                        # Pruned per-pod AdapterSyncSidecar (gs:// & s3://)
 │   ├── storage/                        # Keyless GCS (ADC/WIF) & S3 object stores
 │   └── tuning/                         # SpecializationCompiler, TeacherDistiller v2, PEFTRsLoRATrainer, CanaryGate
-├── tests/                              # 89 zero-skip Python suites (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
+├── tests/                              # 99 zero-skip Python suites (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
 └── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 83 tests, WCAG 2.2 AA)
 ```

@@ -127,28 +127,23 @@ class DocBriefSynthesizerMixin:
                 filtered_by_doc.append(chk)
             candidate_chunks = filtered_by_doc
 
-        doc_buckets: dict[str, list[DocChunkRecord]] = {}
+        selected_chunks: list[DocChunkRecord] = []
+        per_doc_counts: dict[str, int] = {}
+        overflow_chunks: list[DocChunkRecord] = []
         for chk in candidate_chunks:
             doc_key = str(
                 getattr(chk, "doc_id", "") or getattr(chk, "doc_title", "") or chk.chunk_id
             )
-            doc_buckets.setdefault(doc_key, []).append(chk)
-
-        selected_chunks: list[DocChunkRecord] = []
-        for round_idx in range(max_per_doc):
-            for bucket in doc_buckets.values():
-                if round_idx < len(bucket):
-                    selected_chunks.append(bucket[round_idx])
-                    if len(selected_chunks) >= max_chunks:
-                        break
-            if len(selected_chunks) >= max_chunks:
-                break
+            if per_doc_counts.get(doc_key, 0) < max_per_doc:
+                selected_chunks.append(chk)
+                per_doc_counts[doc_key] = per_doc_counts.get(doc_key, 0) + 1
+                if len(selected_chunks) >= max_chunks:
+                    break
+            else:
+                overflow_chunks.append(chk)
         if len(selected_chunks) < max_chunks:
-            for bucket in doc_buckets.values():
-                for chk in bucket[max_per_doc:]:
-                    selected_chunks.append(chk)
-                    if len(selected_chunks) >= max_chunks:
-                        break
+            for chk in overflow_chunks:
+                selected_chunks.append(chk)
                 if len(selected_chunks) >= max_chunks:
                     break
 
@@ -746,9 +741,9 @@ class DocBriefSynthesizerMixin:
                 chunk_lines = self._format_full_chunks_for_synthesis(
                     fresh_chunks,
                     max_total_chars=SYNTHESIS_MAX_TOTAL_CHARS,
-                    max_chunks=18,
+                    max_chunks=SYNTHESIS_MAX_CHUNKS,
                     max_per_doc=2,
-                    max_docs=10,
+                    max_docs=16,
                     nonce=request_nonce,
                 )
             if not chunk_lines:
@@ -785,11 +780,6 @@ class DocBriefSynthesizerMixin:
                     "truncated.\n"
                     "- Include `sufficiency_verdict` ('sufficient' | 'partial' | 'insufficient') "
                     "and `missing_aspects` (list of missing sub-topics).\n"
-                    "- In `executive_summary`, state the direct answer in the very first 1-2 "
-                    "sentences—giving exact identifiers, header/config names, numbers, "
-                    "thresholds, dates, or a clear Yes/No conclusion immediately without vague "
-                    "meta-openers (never write 'The scheme uses a specific header...' before "
-                    "naming the actual value).\n"
                     "- Answer strictly what was asked using only directly matching document(s); "
                     "do not blend numbers, SLAs, or policies from unrelated customers, projects, "
                     "or incidents.\n"

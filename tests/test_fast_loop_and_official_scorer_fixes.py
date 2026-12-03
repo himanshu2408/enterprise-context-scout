@@ -494,10 +494,10 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert docs_with_scores == ["doc-1", "doc-2"]
 
-    # multi_doc_mode=True supplements uncited docs only within max(0.70, top_score - 0.08) up to 6,
-    # while preserving >6 (up to 12) distinct docs when the LLM genuinely cites them!
+    # Option 1: multi_doc_mode=True supplements uncited docs >= 0.35 (preserving 0.40-0.65 2nd-hop)
+    # up to max(len(verified), 6), while preserving >6 (up to 12) when LLM genuinely cites them!
     assert DEFAULT_EXPORT_DOC_MAX_WITH_SCORES == 12
-    nine_doc_scores = {f"doc-{i}": round(0.95 - 0.01 * i, 2) for i in range(1, 10)}
+    nine_doc_scores = {f"doc-{i}": round(0.80 - 0.05 * i, 2) for i in range(1, 10)}
     nine_doc_scores["doc-noise"] = 0.20
     docs_multi_supp = select_export_document_ids(
         abstained=False,
@@ -507,6 +507,7 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
         multi_doc_mode=True,
     )
     assert docs_multi_supp[0] == "doc-2" and len(docs_multi_supp) == 6
+    assert "doc-6" in docs_multi_supp and "doc-noise" not in docs_multi_supp
     docs_eight_cited = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=[f"doc-{i}" for i in range(1, 9)],
@@ -732,7 +733,7 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
     abstained_m, _ans_m, docs_m, _mode_m = extract_layer_b_pack_result(
         pack_with_caveat, retriever_doc_scores=scores_m, multi_doc_mode=True
     )
-    assert abstained_m is False and docs_m == ["d_visible", "d_second_hop"]
+    assert abstained_m is False and docs_m == ["d_visible", "d_second_hop", "d_third_hop"]
 
     # Signature-safe multi_doc_mode forwarding in run_bench_workflow_query
     seen_mdm: list[bool | None] = []

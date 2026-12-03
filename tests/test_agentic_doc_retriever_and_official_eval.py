@@ -541,7 +541,7 @@ def test_cold_vs_cached_multi_doc_mode_parity_seam() -> None:
         multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=cached_entry),
     )
     assert cold_out[2] == warm_out[2]
-    assert len(cold_out[2]) == 5
+    assert len(cold_out[2]) == 6
 
 
 def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) -> None:
@@ -582,7 +582,7 @@ def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) ->
         )
 
     tid = uuid4()
-    twelve_chunks = [
+    twenty_chunks = [
         DocChunkRecord(
             chunk_id=uuid4(),
             tenant_id=tid,
@@ -602,13 +602,13 @@ def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) ->
             source_type="confluence",
             chunk_ordinal=0,
         )
-        for i in range(12)
+        for i in range(20)
     ]
-    entry = CachedLayerAEntry("q", [c.doc_id for c in twelve_chunks], {}, twelve_chunks, False)
+    entry = CachedLayerAEntry("q", [c.doc_id for c in twenty_chunks], {}, twenty_chunks, False)
     assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=False) == [
         f"d{i:02d}" for i in range(5)
     ]
     assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=True) == [
-        f"d{i:02d}" for i in range(10)
+        f"d{i:02d}" for i in range(16)
     ]
     assert resolve_prompt_fed_doc_ids(None, multi_doc_mode=True) is None
