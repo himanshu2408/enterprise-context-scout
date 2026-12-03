@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Sequence
 from datetime import date
 from typing import Any, Final
 from uuid import UUID
@@ -883,11 +884,18 @@ class PostgresScoutGraphAdapter:
         with scoped_db_session(self.connection_manager, principal) as conn:
             return repo.upsert_scout_session(conn=conn, record=record)
 
+    def _apply_query_statement_timeout(self, conn: Any) -> None:
+        timeout_ms = max(100, int(self.settings.query_statement_timeout_ms))
+        conn.execute(
+            "SELECT set_config('statement_timeout', %s, true);",
+            (f"{timeout_ms}ms",),
+        )
+
     def fetch_doc_chunk_windows(
         self,
         principal: PrincipalContext,
         domain_id: str,
-        doc_anchors: list[tuple[str, int]] | tuple[tuple[str, int], ...],
+        doc_anchors: Sequence[tuple[str, int]],
         *,
         window_radius: int = 2,
         max_chunks_per_doc: int = 8,
@@ -898,7 +906,7 @@ class PostgresScoutGraphAdapter:
 
         repo = PostgresRLSRepository()
         with scoped_db_session(self.connection_manager, principal) as conn:
-            conn.execute("SET LOCAL statement_timeout = '15000';")
+            self._apply_query_statement_timeout(conn)
             return repo.fetch_doc_chunk_windows(
                 conn=conn,
                 domain_id=domain_id,
@@ -912,29 +920,35 @@ class PostgresScoutGraphAdapter:
         self,
         principal: PrincipalContext,
         domain_id: str,
-        exact_terms: list[str] | tuple[str, ...],
+        exact_terms: Sequence[str] = (),
         *,
-        phrase_queries: list[str] | tuple[str, ...] = (),
-        source_types: list[str] | tuple[str, ...] | None = None,
+        phrase_queries: Sequence[str] = (),
+        source_types: Sequence[str] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
+        title_query: str | None = None,
         top_k: int = 15,
         include_stale: bool = False,
     ) -> list[DocChunkRecord]:
-        """Executes LEAKPROOF title+body exact/phrase lexical search under Forced RLS."""
+        """Executes LEAKPROOF title+body ranked lexical search under Forced RLS."""
         from context_scout.db.repositories import PostgresRLSRepository
 
         repo = PostgresRLSRepository()
         with scoped_db_session(self.connection_manager, principal) as conn:
-            conn.execute("SET LOCAL statement_timeout = '60000';")
+            self._apply_query_statement_timeout(conn)
             return repo.search_doc_chunks_lexical_exact(
                 conn=conn,
                 domain_id=domain_id,
                 exact_terms=exact_terms,
                 phrase_queries=phrase_queries,
                 source_types=source_types,
+                published_after=published_after,
+                published_before=published_before,
                 date_from=date_from,
                 date_to=date_to,
+                title_query=title_query,
                 top_k=top_k,
                 include_stale=include_stale,
             )
@@ -950,7 +964,7 @@ class PostgresScoutGraphAdapter:
         top_k: int = 15,
         include_stale: bool = False,
         min_calibrated_score: float = 0.0,
-        source_types: list[str] | tuple[str, ...] | None = None,
+        source_types: Sequence[str] | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
         relax_lexical_floor_for_reranker: bool = False,
@@ -973,27 +987,32 @@ class PostgresScoutGraphAdapter:
                 date_from=date_from,
                 date_to=date_to,
                 relax_lexical_floor_for_reranker=relax_lexical_floor_for_reranker,
+                statement_timeout_ms=self.settings.query_statement_timeout_ms,
             )
 
     def fetch_agentic_candidate_pool(
         self,
         principal: PrincipalContext,
         domain_id: str,
-        query_embedding: list[float],
-        websearch_probes: list[str] | tuple[str, ...],
+        query_embedding: Sequence[float],
+        websearch_probes: Sequence[str],
         *,
-        vec_limit: int = 220,
-        per_probe_limit: int = 45,
+        vec_limit: int = 300,
+        per_probe_limit: int = 50,
+        source_types: Sequence[str] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
+        title_query: str | None = None,
         include_stale: bool = False,
     ) -> list[tuple[DocChunkRecord, float, int]]:
-        """Executes single-round-trip HNSW + multi-branch FTS candidate pool under FORCE RLS."""
+        """Executes single-round-trip HNSW + ranked multi-branch FTS pool under FORCE RLS."""
         from context_scout.db.repositories import PostgresRLSRepository
 
         repo = PostgresRLSRepository()
         with scoped_db_session(self.connection_manager, principal) as conn:
-            conn.execute("SET LOCAL statement_timeout = '60000';")
-            conn.execute("SET LOCAL hnsw.ef_search = '200';")
-            conn.execute("SET LOCAL hnsw.max_scan_tuples = '80000';")
+            self._apply_query_statement_timeout(conn)
+            conn.execute("SET LOCAL hnsw.ef_search = '160';")
+            conn.execute("SET LOCAL hnsw.max_scan_tuples = '40000';")
             return repo.fetch_agentic_candidate_pool(
                 conn=conn,
                 domain_id=domain_id,
@@ -1001,6 +1020,10 @@ class PostgresScoutGraphAdapter:
                 websearch_probes=websearch_probes,
                 vec_limit=vec_limit,
                 per_probe_limit=per_probe_limit,
+                source_types=source_types,
+                published_after=published_after,
+                published_before=published_before,
+                title_query=title_query,
                 include_stale=include_stale,
             )
 

@@ -594,6 +594,12 @@ class ScoutSettings(BaseSettings):
     query_pool_min_size: int = Field(default=1, ge=1, le=64)
     query_pool_max_size: int = Field(default=16, ge=1, le=128)
     query_statement_timeout_ms: int = Field(default=5_000, ge=100, le=60_000)
+    query_fts_gin_scan_limit: int = Field(
+        default=3_000,
+        ge=100,
+        le=500_000,
+        description="Per-branch PG17 GIN heap detoast ceiling before ts_rank_cd sort.",
+    )
     query_lock_timeout_ms: int = Field(default=2_000, ge=100, le=30_000)
     query_idle_tx_timeout_ms: int = Field(default=10_000, ge=500, le=120_000)
 

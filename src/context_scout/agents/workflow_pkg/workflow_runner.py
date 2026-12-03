@@ -13,6 +13,7 @@ from typing import Any, Literal
 from context_scout.agents.domain_registry import DomainRegistry
 from context_scout.agents.intent_router import (
     SourceFilter,
+    decompose_query_facets,
     filter_doc_chunks_by_source,
     plan_query_with_llm,
 )
@@ -373,6 +374,8 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
         branch_id: str | None = None,
         graph_mode: Literal["auto", "graph_1", "graph_2"] = "auto",
         _force_gpu_degraded: bool = False,
+        pre_retrieved_chunks: list[DocChunkRecord] | None = None,
+        multi_doc_mode: bool | None = None,
     ) -> ImplementationContextPack | InsufficientContextDiagnostic:
         """Executes the unified 3-Graph Scout Workflow DAG with OpenTelemetry instrumentation."""
         domain_id = _resolve_default_domain(domain_id, role="code")
@@ -409,6 +412,8 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
                     branch_id=branch_id,
                     graph_mode=graph_mode,
                     force_gpu_degraded=_force_gpu_degraded,
+                    pre_retrieved_chunks=pre_retrieved_chunks,
+                    multi_doc_mode=multi_doc_mode,
                 )
             except ModelUnavailableError as e:
                 logger.warning(
@@ -445,8 +450,15 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
         branch_id: str | None = None,
         graph_mode: Literal["auto", "graph_1", "graph_2"] = "auto",
         force_gpu_degraded: bool = False,
+        pre_retrieved_chunks: list[DocChunkRecord] | None = None,
+        multi_doc_mode: bool | None = None,
     ) -> ImplementationContextPack | InsufficientContextDiagnostic:
         """Executes the unified 3-Graph ADK Workflow (Graph 0 -> Graph 1 / Graph 2)."""
+        effective_doc_chunks = (
+            pre_retrieved_chunks
+            if (pre_retrieved_chunks is not None and doc_chunks is None)
+            else doc_chunks
+        )
         run_ctx: dict[str, Any] = {
             "dag_t0": time.perf_counter(),
             "user_prompt": user_prompt,
@@ -454,7 +466,9 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             "domain_id": domain_id,
             "active_trace_id": active_trace_id,
             "normalized_rrf_score": normalized_rrf_score,
-            "doc_chunks": doc_chunks,
+            "doc_chunks": effective_doc_chunks,
+            "pre_retrieved_already_ranked": pre_retrieved_chunks is not None,
+            "multi_doc_mode": multi_doc_mode,
             "supporting_doc_citations": supporting_doc_citations,
             "max_bounce_backs": max_bounce_backs,
             "on_stage_event": on_stage_event,
@@ -761,12 +775,41 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             visible_files=visible_files,
         )
         effective_query = preflight_session.effective_query
-        query_plan = plan_query_with_llm(
-            effective_query,
-            self.local_client,
-            domain_id=domain_id,
-            principal=principal,
+        filtered_doc_chunks = filter_doc_chunks_by_source(doc_chunks, source_filter)
+        doc_bound_repo: BoundGraphRepository | _SourceFilteredGraphRepo = (
+            _SourceFilteredGraphRepo(run_bound_repo, source_filter)
+            if source_filter != "all"
+            else run_bound_repo
         )
+        is_pure_doc_domain = (
+            not visible_files
+            and manifest.authority_rules.primary_truth_source == "document"
+            and source_filter != "code"
+        )
+        raw_underlying = getattr(self.repo, "_repo", self.repo)
+        will_use_agentic_retriever = bool(
+            is_pure_doc_domain
+            and not isinstance(filtered_doc_chunks, list)
+            and hasattr(raw_underlying, "search_doc_chunks_hybrid_rrf")
+            and hasattr(raw_underlying, "search_doc_chunks_lexical_exact")
+            and (
+                self.local_client.use_live_mlx
+                or (not self.local_client.offline_mode and self.local_client.is_online())
+            )
+        )
+        bypass_redundant_doc_sql = bool(
+            is_pure_doc_domain
+            and (isinstance(filtered_doc_chunks, list) or will_use_agentic_retriever)
+        )
+        if bypass_redundant_doc_sql:
+            query_plan = decompose_query_facets(effective_query)
+        else:
+            query_plan = plan_query_with_llm(
+                effective_query,
+                self.local_client,
+                domain_id=domain_id,
+                principal=principal,
+            )
         if domain_plugin is not None and hasattr(domain_plugin, "expand_query_plan"):
             query_plan = domain_plugin.expand_query_plan(query_plan)
 
@@ -784,12 +827,6 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             is_cross_repo=is_cross_repo,
         )
 
-        filtered_doc_chunks = filter_doc_chunks_by_source(doc_chunks, source_filter)
-        doc_bound_repo: BoundGraphRepository | _SourceFilteredGraphRepo = (
-            _SourceFilteredGraphRepo(run_bound_repo, source_filter)
-            if source_filter != "all"
-            else run_bound_repo
-        )
         count_fn = (
             getattr(doc_bound_repo, "count_visible_doc_chunks", None)
             or getattr(getattr(doc_bound_repo, "adapter", None), "count_visible_doc_chunks", None)
@@ -812,7 +849,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
                 )
             except TypeError:
                 visible_chunks_s1, stale_excluded_s1 = count_fn(principal, domain_id)
-            if visible_chunks_s1 > 0:
+            if visible_chunks_s1 > 0 and not bypass_redundant_doc_sql:
                 s1_raw_chunks, _ = doc_bound_repo.search_visible_doc_chunks_calibrated(
                     principal=principal,
                     domain_id=domain_id,
@@ -822,7 +859,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             else:
                 s1_raw_chunks = []
         else:
-            if retrieval_query.strip():
+            if retrieval_query.strip() and not bypass_redundant_doc_sql:
                 s1_raw_chunks, _ = doc_bound_repo.search_visible_doc_chunks_calibrated(
                     principal=principal,
                     domain_id=domain_id,
@@ -880,6 +917,9 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
                 "filtered_doc_chunks": filtered_doc_chunks,
                 "s1_raw_chunks": s1_raw_chunks,
                 "stale_excluded_s1": stale_excluded_s1,
+                "visible_chunks_s1": visible_chunks_s1,
+                "bypass_redundant_doc_sql": bypass_redundant_doc_sql,
+                "will_use_agentic_retriever": will_use_agentic_retriever,
                 "s1_trace": s1_trace,
                 "glossary": glossary,
                 "glossary_exp": glossary_exp,
@@ -953,6 +993,13 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
         run_ctx = self._get_run_ctx(ctx)
         if run_ctx is None:
             return
+        if (
+            not run_ctx.get("visible_files")
+            and run_ctx["manifest"].authority_rules.primary_truth_source == "document"
+        ):
+            run_ctx["g1_p2_syms"] = []
+            run_ctx["g1_p2_sym_hits"] = []
+            return
         bound_repo: BoundGraphRepository = run_ctx["run_bound_repo"]
         principal: PrincipalContext = run_ctx["principal"]
         domain_id: str = run_ctx["domain_id"]
@@ -973,6 +1020,12 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
     def _g1_p3_vector_halfvec(self, ctx: ADKContext) -> None:
         run_ctx = self._get_run_ctx(ctx)
         if run_ctx is None:
+            return
+        if bool(run_ctx.get("bypass_redundant_doc_sql")):
+            run_ctx["g1_p3_docs"] = []
+            run_ctx["g1_p3_doc_hits"] = []
+            run_ctx["g1_p3_research_docs"] = []
+            run_ctx["g1_p3_research_doc_hits"] = []
             return
         doc_bound_repo = run_ctx["doc_bound_repo"]
         principal: PrincipalContext = run_ctx["principal"]
@@ -1023,7 +1076,11 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
         if run_ctx is None:
             return
         glossary_exp = run_ctx.get("glossary_exp")
-        if glossary_exp is None or not glossary_exp.added_synonyms:
+        if (
+            glossary_exp is None
+            or not glossary_exp.added_synonyms
+            or bool(run_ctx.get("bypass_redundant_doc_sql"))
+        ):
             run_ctx["g1_p4_docs"] = []
             run_ctx["g1_p4_doc_hits"] = []
             return

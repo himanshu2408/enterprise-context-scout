@@ -6,11 +6,12 @@ import json
 import logging
 from collections.abc import Sequence
 from datetime import date
-from itertools import combinations
+from functools import lru_cache
 from uuid import UUID
 
 from psycopg import Connection
 
+from context_scout.config import ScoutSettings
 from context_scout.db.repos.types_and_helpers import (
     CalibratedRankedSearchHit,
     _apply_authority_score,
@@ -36,6 +37,16 @@ logger = logging.getLogger(__name__)
 
 def _sanitize_pg_text(val: str) -> str:
     return val.replace("\x00", "")
+
+
+@lru_cache(maxsize=1)
+def _default_query_statement_timeout_ms() -> int:
+    return ScoutSettings().query_statement_timeout_ms
+
+
+@lru_cache(maxsize=1)
+def _default_fts_gin_scan_limit() -> int:
+    return ScoutSettings().query_fts_gin_scan_limit
 
 
 class _PgDocChunksSearchMixin:
@@ -374,6 +385,8 @@ class _PgDocChunksSearchMixin:
         date_from: date | None = None,
         date_to: date | None = None,
         relax_lexical_floor_for_reranker: bool = False,
+        statement_timeout_ms: int | None = None,
+        fts_gin_scan_limit: int | None = None,
     ) -> list[RankedSearchHit]:
         """Executes index-backed 3-way Hybrid RRF (LEAKPROOF FTS + Title FTS + halfvec HNSW)."""
         q_dim = len(query_embedding)
@@ -422,6 +435,25 @@ class _PgDocChunksSearchMixin:
             key=lambda t: (any(c.isdigit() for c in t), len(t)),
             reverse=True,
         )
+        resolved_timeout_ms = (
+            max(100, int(statement_timeout_ms))
+            if statement_timeout_ms is not None
+            else _default_query_statement_timeout_ms()
+        )
+        resolved_gin_limit = max(
+            100,
+            min(
+                int(fts_gin_scan_limit)
+                if fts_gin_scan_limit is not None
+                else _default_fts_gin_scan_limit(),
+                500_000,
+            ),
+        )
+        conn.execute(
+            "SELECT set_config('statement_timeout', %s, true), set_config('jit', 'off', true);",
+            (f"{resolved_timeout_ms}ms",),
+        )
+
         fts_tier1_q = (
             or_query
             if is_disjunctive_query
@@ -429,15 +461,24 @@ class _PgDocChunksSearchMixin:
         )
         if is_disjunctive_query:
             fts_tier2_q = or_query
-        elif len(spec_tokens) >= 3:
-            fts_tier2_q = " OR ".join(" ".join(c) for c in combinations(spec_tokens[:5], 3))
-        elif len(spec_tokens) == 2:
+        elif len(spec_tokens) >= 4:
+            fts_tier2_q = " ".join(spec_tokens[:3])
+        elif len(spec_tokens) >= 2:
             fts_tier2_q = f"{spec_tokens[0]} {spec_tokens[1]}"
         else:
             fts_tier2_q = fts_tier1_q
 
-        nm_unique = list(dict.fromkeys(non_market_tokens)) or unique_tokens
-        _ = nm_unique
+        if is_disjunctive_query or market_only_query:
+            fts_tier3_q = or_query
+        elif len(spec_tokens) >= 4:
+            fts_tier3_q = f"{spec_tokens[0]} {spec_tokens[1]}"
+        elif len(spec_tokens) == 3:
+            fts_tier3_q = f"{spec_tokens[0]} {spec_tokens[2]}"
+        else:
+            fts_tier3_q = fts_tier2_q
+
+        fts_rank_ref_q = or_query
+        title_ref_q = non_market_or
 
         fts_market_clause = (
             """
@@ -478,50 +519,77 @@ class _PgDocChunksSearchMixin:
         query = f"""
             WITH domain_size AS (
                 SELECT COUNT(*) AS cnt FROM (
-                    SELECT 1 FROM doc_chunks WHERE domain_id = %s LIMIT 51
+                    SELECT 1 FROM doc_chunks
+                    WHERE domain_id = %s
+                    ORDER BY doc_id ASC
+                    LIMIT 51
                 ) _ds
             ),
             scope_hint AS (
                 SELECT %s::text[] AS markets, %s::text AS aliases, %s::text AS nm_or
             ),
+            _fts_b1 AS MATERIALIZED (
+                SELECT chunk_id, fts_doc, authority_weight
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND (%s::text IS NULL OR market_scope = %s)
+                  AND authority_weight > 0.0
+                  AND (%s OR NOT is_stale)
+                  AND NOT is_low_signal
+                  AND fts_doc @@ websearch_to_tsquery('english', %s)
+                LIMIT %s
+            ),
+            _fts_b2 AS MATERIALIZED (
+                SELECT chunk_id, fts_doc, authority_weight
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND (%s::text IS NULL OR market_scope = %s)
+                  AND authority_weight > 0.0
+                  AND (%s OR NOT is_stale)
+                  AND NOT is_low_signal
+                  AND fts_doc @@ websearch_to_tsquery('english', %s)
+                LIMIT %s
+            ),
+            _fts_b3 AS MATERIALIZED (
+                SELECT chunk_id, fts_doc, authority_weight
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND (%s::text IS NULL OR market_scope = %s)
+                  AND authority_weight > 0.0
+                  AND (%s OR NOT is_stale)
+                  AND NOT is_low_signal
+                  AND (
+                      fts_doc @@ websearch_to_tsquery('english', %s)
+                      {fts_market_clause}
+                  )
+                LIMIT %s
+            ),
             fts_pool AS (
                 (
                     SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND fts_doc @@ websearch_to_tsquery('english', %s)
-                    LIMIT 250
+                    FROM _fts_b1
+                    ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
+                             * authority_weight DESC,
+                             chunk_id ASC
+                    LIMIT 120
                 )
                 UNION
                 (
                     SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND fts_doc @@ websearch_to_tsquery('english', %s)
-                    LIMIT 250
+                    FROM _fts_b2
+                    ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
+                             * authority_weight DESC,
+                             chunk_id ASC
+                    LIMIT 120
                 )
                 UNION
                 (
                     SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND (
-                          fts_doc @@ websearch_to_tsquery('english', %s)
-                          {fts_market_clause}
-                      )
-                    LIMIT 150
+                    FROM _fts_b3
+                    ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
+                             * authority_weight DESC,
+                             chunk_id ASC
+                    LIMIT 120
                 )
             ),
             fts_ranked AS (
@@ -662,25 +730,31 @@ class _PgDocChunksSearchMixin:
             domain_id,
             inferred_markets,
             inferred_alias_str,
-            non_market_or,
+            title_ref_q,
             domain_id,
             market_str,
             market_str,
             include_stale,
             fts_tier1_q,
+            resolved_gin_limit,
             domain_id,
             market_str,
             market_str,
             include_stale,
             fts_tier2_q,
+            resolved_gin_limit,
             domain_id,
             market_str,
             market_str,
             include_stale,
-            or_query,
+            fts_tier3_q,
             *market_clause_params,
+            resolved_gin_limit,
+            fts_tier1_q,
+            fts_tier2_q,
+            fts_tier3_q,
             and_query,
-            or_query,
+            fts_rank_ref_q,
             domain_id,
             candidate_pool,
             vec_literal,
@@ -703,7 +777,6 @@ class _PgDocChunksSearchMixin:
             include_stale,
             *d_meta_params,
         )
-        conn.execute("SET LOCAL statement_timeout = '60000';")
         rows = conn.execute(query, params).fetchall()
         scored_hits: list[tuple[float, float, float, str, CalibratedRankedSearchHit]] = []
         for r in rows:

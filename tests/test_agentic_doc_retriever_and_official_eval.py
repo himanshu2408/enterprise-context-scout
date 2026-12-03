@@ -264,13 +264,11 @@ def test_doc_brief_synthesizer_json_repair_retry_recovers_truncated_thought() ->
     assert "365 days" in kb.executive_summary
 
 
+@pytest.mark.postgres
 def test_pg17_window_hydration_force_rls_negative_control_and_lexical_exact() -> None:
     settings = ScoutSettings()
-    try:
-        with psycopg.connect(settings.db_admin_url, connect_timeout=2) as chk:
-            chk.execute("SELECT 1;")
-    except Exception:
-        pytest.skip("Local PG17 not reachable")
+    with psycopg.connect(settings.db_admin_url, connect_timeout=2) as chk:
+        chk.execute("SELECT 1;")
 
     tenant_a = uuid4()
     tenant_b = uuid4()
@@ -421,3 +419,196 @@ def test_pg17_window_hydration_force_rls_negative_control_and_lexical_exact() ->
             adm.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (domain_id,))
             adm.execute("DELETE FROM domain_packs WHERE domain_id = %s;", (domain_id,))
             adm.commit()
+
+
+def test_cold_vs_cached_multi_doc_mode_parity_seam() -> None:
+    """Cold AgenticDocRetriever multi_doc_mode=True propagates onto DomainKnowledgeBrief."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from context_scout.agents.workflow_pkg.agentic_doc_retriever import AgenticRetrievalResult
+    from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+        CachedLayerAEntry,
+        extract_layer_b_pack_result,
+        resolve_multi_doc_mode,
+    )
+    from context_scout.schemas.contracts import (
+        ImplementationContextPack,
+        PreFlightValidationReport,
+    )
+
+    tid = uuid4()
+    principal = PrincipalContext(
+        user_id="bench@test.local",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tid,
+    )
+    chunks = [
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=tid,
+            domain_id="bench_redwood_1k",
+            doc_id=f"proj-{i}",
+            doc_title=f"Project {i}",
+            source_uri=f"bench://confluence/proj-{i}",
+            market_scope=None,
+            published_date=date(2025, 2, 11),
+            authority_weight=1.0,
+            section_heading="Status",
+            contextual_header=f"[confluence | proj-{i}]",
+            verbatim_content=f"Milestone alpha status for project {i} is active.",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=[0.1] * 8,
+            source_type="confluence",
+            chunk_ordinal=0,
+        )
+        for i in range(6)
+    ]
+    scores = {f"proj-{i}": round(0.94 - 0.02 * i, 3) for i in range(6)}
+    ag_res = AgenticRetrievalResult(
+        chunks=chunks,
+        ranked_doc_ids=list(scores.keys()),
+        doc_scores=scores,
+        hops_used=2,
+        multi_doc_mode=True,
+    )
+
+    repo = InMemoryRLSRepository()
+    for ch in chunks:
+        repo.insert_doc_chunk(principal, ch)
+
+    client = LocalGemmaClient(offline_mode=True, use_live_mlx=False)
+    telemetry: dict[str, object] = {}
+    with patch(
+        "context_scout.agents.workflow_pkg.agentic_doc_retriever.AgenticDocRetriever.retrieve",
+        return_value=ag_res,
+    ):
+        client._cached_query_embedder = SimpleNamespace(embed_query=lambda _t: [0.1] * 8)
+        cold_kb = client.generate_domain_knowledge_brief(
+            user_prompt="List all active Milestone alpha projects.",
+            domain_id="bench_redwood_1k",
+            repo=repo,
+            principal=principal,
+            embed_fn=lambda _t: [0.1] * 8,
+            _out_retrieval_telemetry=telemetry,
+        )
+    assert cold_kb is not None
+    assert telemetry.get("multi_doc_mode") is True
+
+    live_brief = cold_kb.model_copy(
+        update={
+            "verified_citations": cold_kb.verified_citations[:1],
+            "synthesis_mode": "live_base_gemma4_json",
+        }
+    )
+    pack = ImplementationContextPack(
+        trace_id=str(uuid4()),
+        domain_id="bench_redwood_1k",
+        user_task="List all active Milestone alpha projects.",
+        architectural_execution_plan=["plan"],
+        is_abstention=False,
+        local_tokens_consumed=10,
+        pack_token_count=10,
+        supporting_doc_citations=cold_kb.verified_citations[:1],
+        domain_knowledge_brief=live_brief,
+        retriever_doc_scores=dict(cold_kb.retriever_doc_scores),
+        preflight_report=PreFlightValidationReport(
+            passed=True, normalized_rrf_score=0.9, citations_verified_100_pct=True
+        ),
+    )
+    assert resolve_multi_doc_mode(pack, cached_entry=None) is True
+
+    cached_entry = CachedLayerAEntry(
+        query_id="q_multi",
+        ranked_doc_ids=list(scores.keys()),
+        doc_scores=scores,
+        chunks=chunks,
+        multi_doc_mode=True,
+    )
+    cold_out = extract_layer_b_pack_result(
+        pack,
+        retriever_doc_scores=dict(cold_kb.retriever_doc_scores),
+        prompt_fed_doc_ids=None,
+        multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=None),
+    )
+    warm_out = extract_layer_b_pack_result(
+        pack,
+        retriever_doc_scores=cached_entry.doc_scores,
+        prompt_fed_doc_ids=[c.doc_id for c in cached_entry.chunks],
+        multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=cached_entry),
+    )
+    assert cold_out[2] == warm_out[2]
+    assert len(cold_out[2]) == 6
+
+
+def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) -> None:
+    """#93: --layer-a-cache-tag resolves cross-run caches and fails closed if missing."""
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+        CachedLayerAEntry,
+        resolve_erb_layer_a_cache_path,
+        resolve_multihop_layer_a_cache_paths,
+        resolve_prompt_fed_doc_ids,
+    )
+
+    reports = tmp_path / "reports"
+    reports.mkdir(parents=True)
+    erb_v5 = reports / "layer_a_chunks_512k_dev_dev50_pr91_v5.jsonl"
+    erb_v5.write_text("", encoding="utf-8")
+    resolved_erb = resolve_erb_layer_a_cache_path(
+        reports, "512k", "dev", "dev50", "pr91_v6", "pr91_v5"
+    )
+    assert resolved_erb == erb_v5
+    with pytest.raises(FileNotFoundError, match="missing_tag"):
+        resolve_erb_layer_a_cache_path(reports, "512k", "dev", "dev50", "pr91_v6", "missing_tag")
+
+    mh_reports = tmp_path / "mh_reports"
+    mh_reports.mkdir(parents=True)
+    mh_chunks = mh_reports / "multihop_pr91_v5_dev40_layer_a_chunks.jsonl"
+    mh_json = mh_reports / "multihop_pr91_v5_dev40_layer_a.json"
+    mh_chunks.write_text("", encoding="utf-8")
+    mh_json.write_text("{}", encoding="utf-8")
+    assert resolve_multihop_layer_a_cache_paths(
+        mh_reports, tag="pr91_v6_dev40", subset="dev40", layer_a_cache_tag="pr91_v5"
+    ) == (mh_chunks, mh_json)
+    assert resolve_multihop_layer_a_cache_paths(
+        mh_reports, tag="pr91_v6_dev40", subset="dev40", layer_a_cache_tag="pr91_v5_dev40"
+    ) == (mh_chunks, mh_json)
+    with pytest.raises(FileNotFoundError, match="missing_mh"):
+        resolve_multihop_layer_a_cache_paths(
+            mh_reports, tag="pr91_v6_dev40", subset="dev40", layer_a_cache_tag="missing_mh"
+        )
+
+    tid = uuid4()
+    twenty_chunks = [
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=tid,
+            domain_id="bench_redwood_1k",
+            doc_id=f"d{i:02d}",
+            doc_title=f"Doc {i}",
+            source_uri=f"bench://confluence/d{i:02d}",
+            market_scope=None,
+            published_date=date(2025, 2, 11),
+            authority_weight=1.0,
+            section_heading="S",
+            contextual_header=f"[confluence | d{i:02d}]",
+            verbatim_content=f"Body {i}",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=[0.1] * 8,
+            source_type="confluence",
+            chunk_ordinal=0,
+        )
+        for i in range(20)
+    ]
+    entry = CachedLayerAEntry("q", [c.doc_id for c in twenty_chunks], {}, twenty_chunks, False)
+    assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=False) == [
+        f"d{i:02d}" for i in range(5)
+    ]
+    assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=True) == [
+        f"d{i:02d}" for i in range(16)
+    ]
+    assert resolve_prompt_fed_doc_ids(None, multi_doc_mode=True) is None

@@ -118,8 +118,8 @@ class Graph1RetrievalMixin:
 
         def _rerank_doc_pool(pool: list[DocChunkRecord]) -> list[DocChunkRecord]:
             nonlocal max_rerank_score
-            if len(pool) <= 1:
-                return pool
+            if len(pool) <= 1 or bool(run_ctx.get("pre_retrieved_already_ranked")):
+                return list(pool)
             doc_hit_scores: dict[str, float] = {}
             for hit in [*run_ctx.get("g1_p3_doc_hits", []), *run_ctx.get("g1_p4_doc_hits", [])]:
                 doc_hit_scores[str(hit.item_id)] = max(
@@ -183,8 +183,11 @@ class Graph1RetrievalMixin:
             )
             return _rerank_doc_pool(searched)
 
+        synth_retrieved_chunks: list[DocChunkRecord] = []
+        synth_doc_scores: dict[str, float] = {}
+
         def _synth_domain_brief(target_doc_domain: str) -> DomainKnowledgeBrief | None:
-            nonlocal gpu_degraded
+            nonlocal gpu_degraded, synth_retrieved_chunks, synth_doc_scores
             pre_chunks: list[DocChunkRecord] | None = None
             is_live_synthesis = not self.local_client.offline_mode and (
                 self.local_client.use_live_mlx or self.local_client.is_online()
@@ -208,6 +211,7 @@ class Graph1RetrievalMixin:
 
             if not gpu_degraded:
                 try:
+                    call_telemetry: dict[str, Any] = {}
                     with self.gpu_quota_manager.lease(
                         principal,
                         priority=GPUPriorityClass.P0,
@@ -219,9 +223,21 @@ class Graph1RetrievalMixin:
                             repo=doc_bound_repo,
                             principal=principal,
                             pre_retrieved_chunks=pre_chunks,
+                            multi_doc_mode=run_ctx.get("multi_doc_mode"),
                             priority=GPUPriorityClass.P0,
                             reranker=self.reranker,
+                            _out_retrieval_telemetry=call_telemetry,
                         )
+                    synth_retrieved_chunks = [
+                        c
+                        for c in list(call_telemetry.get("retrieved_chunks") or [])
+                        if c.tenant_id == principal.tenant_id
+                    ]
+                    synth_doc_scores = dict(
+                        (kb.retriever_doc_scores if kb is not None else None)
+                        or call_telemetry.get("doc_scores")
+                        or {}
+                    )
                     if self.local_client._gpu_degraded_reason is not None:
                         gpu_degraded = True
                     if kb is not None and gpu_degraded:
@@ -348,7 +364,11 @@ class Graph1RetrievalMixin:
         )
 
         has_visible_code = bool(visible_files)
-        has_visible_docs = bool(reranked_s1_docs) or bool(supporting_doc_citations)
+        has_visible_docs = (
+            bool(reranked_s1_docs)
+            or bool(supporting_doc_citations)
+            or int(run_ctx.get("visible_chunks_s1", 0)) > 0
+        )
         if (
             not has_visible_docs
             and research_domain_id != domain_id
@@ -380,16 +400,23 @@ class Graph1RetrievalMixin:
 
         if intent_decision.mode == QueryIntentMode.PURE_DOCUMENTATION:
             candidate_pointers = []
+            explicit_doc_abstention = False
             if is_doc_domain:
                 doc_domain = research_domain_id if auto_research_route else domain_id
                 domain_knowledge_brief = _synth_domain_brief(doc_domain)
                 if domain_knowledge_brief is not None and domain_knowledge_brief.verified_citations:
                     supporting_doc_citations = list(domain_knowledge_brief.verified_citations)
+                elif (
+                    domain_knowledge_brief is not None
+                    and domain_knowledge_brief.sufficiency_verdict == "insufficient"
+                ):
+                    explicit_doc_abstention = True
+                    supporting_doc_citations = []
                 else:
                     domain_knowledge_brief = None
                     supporting_doc_citations = supporting_doc_citations or []
 
-            if not supporting_doc_citations:
+            if not supporting_doc_citations and not explicit_doc_abstention:
                 candidate_doc_chunks = _get_doc_candidates_for_domain(domain_id)
                 if candidate_doc_chunks:
                     extracted_cits = _extract_hybrid_doc_citations(
@@ -408,7 +435,7 @@ class Graph1RetrievalMixin:
                             citations=extracted_cits,
                             chunks_by_id=chunks_by_id,
                         )
-            elif domain_knowledge_brief is None:
+            elif domain_knowledge_brief is None and supporting_doc_citations:
                 chunks_by_id = {str(c.chunk_id): c for c in reranked_s1_docs}
                 domain_knowledge_brief = _build_domain_brief_from_citations(
                     user_prompt=effective_query,
@@ -419,22 +446,33 @@ class Graph1RetrievalMixin:
 
             if (
                 not supporting_doc_citations
+                and not explicit_doc_abstention
                 and not is_doc_domain
                 and research_domain_id != domain_id
             ):
                 domain_knowledge_brief = _synth_domain_brief(research_domain_id)
-                if domain_knowledge_brief is not None and domain_knowledge_brief.verified_citations:
+                if domain_knowledge_brief is not None and (
+                    domain_knowledge_brief.verified_citations
+                    or domain_knowledge_brief.sufficiency_verdict == "insufficient"
+                ):
                     used_research_domain = True
                     supporting_doc_citations = list(domain_knowledge_brief.verified_citations)
         elif is_doc_domain and source_filter != "code":
             doc_domain = research_domain_id if auto_research_route else domain_id
             domain_knowledge_brief = _synth_domain_brief(doc_domain)
+            explicit_doc_abstention = False
             if domain_knowledge_brief is not None and domain_knowledge_brief.verified_citations:
                 supporting_doc_citations = list(domain_knowledge_brief.verified_citations)
+            elif (
+                domain_knowledge_brief is not None
+                and domain_knowledge_brief.sufficiency_verdict == "insufficient"
+            ):
+                explicit_doc_abstention = True
+                supporting_doc_citations = []
             else:
                 domain_knowledge_brief = None
                 supporting_doc_citations = supporting_doc_citations or []
-            if not supporting_doc_citations:
+            if not supporting_doc_citations and not explicit_doc_abstention:
                 candidate_doc_chunks = _get_doc_candidates_for_domain(domain_id)
                 if candidate_doc_chunks:
                     extracted_cits = _extract_hybrid_doc_citations(
@@ -503,6 +541,9 @@ class Graph1RetrievalMixin:
                         chunks_by_id=chunks_by_id,
                     )
 
+        if not reranked_s1_docs and synth_retrieved_chunks:
+            reranked_s1_docs = list(synth_retrieved_chunks)
+
         stage2_hits: list[CalibratedRankedSearchHit] = []
         if supporting_doc_citations or is_doc_domain:
             if auto_research_route or used_research_domain:
@@ -510,6 +551,34 @@ class Graph1RetrievalMixin:
             else:
                 stage2_hits.extend(run_ctx.get("g1_p3_doc_hits", []))
             stage2_hits.extend(run_ctx.get("g1_p4_doc_hits", []))
+            if (
+                not stage2_hits
+                and reranked_s1_docs
+                and bool(run_ctx.get("bypass_redundant_doc_sql"))
+            ):
+                for idx, chk in enumerate(reranked_s1_docs[:12]):
+                    raw_sc = float(
+                        synth_doc_scores.get(chk.doc_id, 0.78 if supporting_doc_citations else 0.0)
+                    )
+                    cal_sc = round(
+                        min(
+                            1.0,
+                            max(0.0, raw_sc if raw_sc <= 1.0 else (raw_sc / (1.0 + raw_sc))),
+                        ),
+                        4,
+                    )
+                    stage2_hits.append(
+                        CalibratedRankedSearchHit(
+                            item_id=chk.chunk_id,
+                            qualified_name_or_title=chk.doc_title,
+                            normalized_rrf_score=cal_sc,
+                            trigram_rank=None,
+                            bm25_rank=idx + 1,
+                            vector_rank=idx + 1,
+                            calibrated_score=cal_sc,
+                            domain_id=chk.domain_id,
+                        )
+                    )
         if candidate_pointers:
             stage2_hits.extend(run_ctx.get("g1_p2_sym_hits", []))
 
@@ -710,14 +779,22 @@ class Graph1RetrievalMixin:
                 candidate_pointers = [*overlay_ptrs, *candidate_pointers]
 
         pointer_paths = list({p.file_path for p in candidate_pointers})
-        targeted_files = bound_repo.get_code_files_by_paths(principal, domain_id, pointer_paths)
+        targeted_files = (
+            bound_repo.get_code_files_by_paths(principal, domain_id, pointer_paths)
+            if pointer_paths
+            else []
+        )
         files_by_path: dict[str, CodeFileRecord] = {
             f.file_path: f for f in [*visible_files, *targeted_files]
         }
         # Overlay working-tree files strictly supersede base HEAD files during MR branch queries.
         files_by_path.update(overlay_files_by_path)
 
-        visible_symbols = bound_repo.list_visible_ast_symbols(principal, domain_id)
+        visible_symbols = (
+            bound_repo.list_visible_ast_symbols(principal, domain_id)
+            if (candidate_pointers or visible_files)
+            else []
+        )
         hydrated_slices: list[VerbatimCodeSlice] = []
         unresolved_pointers: list[CodeSlicePointer] = []
         for ptr in candidate_pointers:
@@ -910,6 +987,7 @@ class Graph1RetrievalMixin:
             "hydrated_slices": hydrated_slices,
             "supporting_doc_citations": supporting_doc_citations,
             "domain_knowledge_brief": domain_knowledge_brief,
+            "retriever_doc_scores": dict(synth_doc_scores),
             "conflicts": conflicts,
             "conflict_doc_chunks": conflict_doc_chunks,
             "s2_trace": s2_trace,

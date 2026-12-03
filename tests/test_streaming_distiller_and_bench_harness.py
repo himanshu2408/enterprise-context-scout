@@ -453,7 +453,7 @@ def test_isolated_bench_harness_oracle_cache_and_layer_a_pg17(tmp_path: Path) ->
             cases=eval_cases,
         )
         assert layer_a.cross_tenant_or_acl_leaks == 0
-        assert layer_a.doc_recall_at_10 >= 0.99
+        assert layer_a.doc_recall_at_10 is not None and layer_a.doc_recall_at_10 >= 0.99
         assert layer_a.abstention_recall >= 0.99
         assert compute_cohens_kappa([1, 1, 0, 0], [1, 1, 0, 0]) == 1.0
     finally:

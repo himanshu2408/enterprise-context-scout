@@ -364,6 +364,8 @@ class DomainKnowledgeBrief(BaseModel):
     completeness_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
     sufficiency_verdict: Literal["sufficient", "partial", "insufficient"] = "sufficient"
     missing_aspects: list[str] = Field(default_factory=list)
+    retriever_doc_scores: dict[str, float] = Field(default_factory=dict)
+    multi_doc_mode: bool | None = None
     synthesis_mode: Literal[
         "live_qlora_json",
         "live_base_gemma4_json",
@@ -578,6 +580,8 @@ class InsufficientContextDiagnostic(BaseModel):
     paid_tokens_spent: Literal[0] = 0
     query_facets: list[QueryFacetCoverage] = Field(default_factory=list)
     missing_or_unverified_aspects: list[str] = Field(default_factory=list)
+    retriever_doc_scores: dict[str, float] = Field(default_factory=dict)
+    multi_doc_mode: bool | None = None
     stage_confidences: list[StageConfidence] = Field(default_factory=list)
     stage_traces: list[StageExecutionTrace] = Field(default_factory=list)
 
@@ -660,6 +664,8 @@ class ImplementationContextPack(BaseModel):
     query_facets: list[QueryFacetCoverage] = Field(default_factory=list)
     missing_or_unverified_aspects: list[str] = Field(default_factory=list)
     completeness_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    retriever_doc_scores: dict[str, float] = Field(default_factory=dict)
+    multi_doc_mode: bool | None = None
     synthesis_mode: Literal[
         "live_qlora_json",
         "live_base_gemma4_json",
