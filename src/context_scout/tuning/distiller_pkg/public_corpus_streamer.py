@@ -153,9 +153,8 @@ def resolve_bench_app_url(
         else ScoutSettings(_env_file=None)  # type: ignore[call-arg]
     )
     cand_host, cand_port, cand_db = _parse_pg_endpoint(candidate)
-    for main_url in (main_settings.db_app_url, main_settings.db_admin_url):
-        if not main_url:
-            continue
+    main_url = main_settings.db_app_url
+    if main_url:
         main_host, main_port, main_db = _parse_pg_endpoint(main_url)
         if cand_db and main_db and cand_db == main_db:
             raise RuntimeError(
