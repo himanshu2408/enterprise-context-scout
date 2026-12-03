@@ -71,17 +71,21 @@ def test_source_hygiene_no_hacks_no_hardcoded_60s_timeouts_and_loc_caps() -> Non
     assert "LIMIT 250" not in pg_tools_src
     assert "LIMIT 45" not in pg_tools_src
     assert "LIMIT 2001" not in pg_tools_src
+    assert "LIMIT 3000" not in pg_tools_src
     assert "MATERIALIZED" in pg_tools_src
     assert "SET LOCAL jit = off" in pg_tools_src
+    assert "_default_fts_gin_scan_limit" in pg_tools_src
     assert "ts_rank_cd(" in pg_tools_src
 
     pg_search_src = (REPO_ROOT / "src/context_scout/db/repos/pg_doc_chunks_search.py").read_text(
         encoding="utf-8"
     )
     assert "LIMIT 600" not in pg_search_src
+    assert "LIMIT 3000" not in pg_search_src
     assert "MATERIALIZED" in pg_search_src
     assert "set_config('jit', 'off', true)" in pg_search_src
     assert "_default_query_statement_timeout_ms" in pg_search_src
+    assert "_default_fts_gin_scan_limit" in pg_search_src
 
     from context_scout.db.repos.pg_doc_agentic_tools import _normalize_conjunctive_probes
 
@@ -189,6 +193,32 @@ def test_statement_timeout_routes_strictly_from_scout_settings() -> None:
     ]
     assert len(timeout_calls) == 4
     assert all(p == ("3450ms",) for p in timeout_calls)
+
+    # Empirical justification for ScoutSettings.query_fts_gin_scan_limit = 3_000 (#47 #2 / #57),
+    # measured read-only on :54330 (bench_redwood_512k, 2,105,629 chunks, scout_app_user FORCE RLS):
+    # - EXPLAIN (ANALYZE, BUFFERS) on high-DF probe ('Redwood service', 64,321 GIN matches):
+    #     scan_limit=3,000 -> 298.76 ms, 14,208 buffers (hit=10,820 read=3,388), 0 Seq Scan
+    #     untruncated      -> 10,158.27 ms (34.0x slower), 306,520 buffers (QueryCanceled >5s)
+    # - Fixed Dev-50 benchmark slice (N=50 queries, 47 gold-bearing, search_doc_chunks_hybrid_rrf):
+    #     scan_limit=3,000 -> R@20=52.48% (0.524823), R@10=48.23%, p50=741.6 ms,
+    #                         p95=1,579.2 ms, max=2,498.8 ms, >5s timeouts=0/50
+    #     untruncated (60s)-> R@20=52.48% (0.524823, 0.00 pp delta), R@10=45.39%,
+    #                         p50=1,299.2 ms, p95=10,807.9 ms, max=13,284.7 ms, >5s=7/50
+    #     mean top-20 Jaccard overlap = 0.8842 (29/50 identical ordered top-20 doc lists).
+    assert settings.query_fts_gin_scan_limit == 3000
+    executed_sql.clear()
+    pg_repo = PostgresRLSRepository()
+    fake_conn = _FakeTxCtx().__enter__()
+    pg_repo.search_doc_chunks_hybrid_rrf(
+        fake_conn,  # type: ignore[arg-type]
+        "dom",
+        "quorum protocol",
+        vec,
+        fts_gin_scan_limit=1750,
+    )
+    rrf_sql, rrf_params = executed_sql[-1]
+    assert "LIMIT %s" in rrf_sql
+    assert isinstance(rrf_params, tuple) and rrf_params.count(1750) == 3
 
 
 def test_round_robin_hydration_prevents_chat_starvation_across_14_docs() -> None:
@@ -987,12 +1017,18 @@ def test_pg17_ranked_fts_beats_heap_order_and_enforces_structured_filters_under_
             rrf_hits = repo.search_doc_chunks_hybrid_rrf(
                 conn=conn,
                 domain_id=domain_id,
-                query_text="ZephyrQuorum consensus protocol lease validation",
+                query_text=(
+                    "ZephyrQuorum consensus protocol lease validation architecture runbook"
+                ),
                 query_embedding=q_vec,
                 top_k=5,
                 statement_timeout_ms=settings.query_statement_timeout_ms,
+                fts_gin_scan_limit=settings.query_fts_gin_scan_limit,
             )
             assert rrf_hits[0].item_id == gold_target.chunk_id
+            rrf_hit_ids = {h.item_id for h in rrf_hits}
+            assert secret_scope_chunk.chunk_id not in rrf_hit_ids
+            assert other_tenant_chunk.chunk_id not in rrf_hit_ids
     finally:
         with psycopg.connect(settings.db_admin_url) as adm:
             adm.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (domain_id,))

@@ -44,6 +44,11 @@ def _default_query_statement_timeout_ms() -> int:
     return ScoutSettings().query_statement_timeout_ms
 
 
+@lru_cache(maxsize=1)
+def _default_fts_gin_scan_limit() -> int:
+    return ScoutSettings().query_fts_gin_scan_limit
+
+
 class _PgDocChunksSearchMixin:
     """DocChunk persistence, RLS-safe TEMP-table COPY upsert, and LEAKPROOF Hybrid RRF."""
 
@@ -381,6 +386,7 @@ class _PgDocChunksSearchMixin:
         date_to: date | None = None,
         relax_lexical_floor_for_reranker: bool = False,
         statement_timeout_ms: int | None = None,
+        fts_gin_scan_limit: int | None = None,
     ) -> list[RankedSearchHit]:
         """Executes index-backed 3-way Hybrid RRF (LEAKPROOF FTS + Title FTS + halfvec HNSW)."""
         q_dim = len(query_embedding)
@@ -434,6 +440,15 @@ class _PgDocChunksSearchMixin:
             if statement_timeout_ms is not None
             else _default_query_statement_timeout_ms()
         )
+        resolved_gin_limit = max(
+            100,
+            min(
+                int(fts_gin_scan_limit)
+                if fts_gin_scan_limit is not None
+                else _default_fts_gin_scan_limit(),
+                500_000,
+            ),
+        )
         conn.execute(
             "SELECT set_config('statement_timeout', %s, true), set_config('jit', 'off', true);",
             (f"{resolved_timeout_ms}ms",),
@@ -446,13 +461,9 @@ class _PgDocChunksSearchMixin:
         )
         if is_disjunctive_query:
             fts_tier2_q = or_query
-        elif len(spec_tokens) >= 3:
-            fts_tier2_q = (
-                f"{spec_tokens[0]} {spec_tokens[1]} OR "
-                f"{spec_tokens[0]} {spec_tokens[2]} OR "
-                f"{spec_tokens[1]} {spec_tokens[2]}"
-            )
-        elif len(spec_tokens) == 2:
+        elif len(spec_tokens) >= 4:
+            fts_tier2_q = " ".join(spec_tokens[:3])
+        elif len(spec_tokens) >= 2:
             fts_tier2_q = f"{spec_tokens[0]} {spec_tokens[1]}"
         else:
             fts_tier2_q = fts_tier1_q
@@ -460,13 +471,9 @@ class _PgDocChunksSearchMixin:
         if is_disjunctive_query or market_only_query:
             fts_tier3_q = or_query
         elif len(spec_tokens) >= 4:
-            fts_tier3_q = (
-                f"{spec_tokens[0]} {spec_tokens[3]} OR "
-                f"{spec_tokens[1]} {spec_tokens[3]} OR "
-                f"{unique_tokens[0]} {spec_tokens[0]}"
-            )
-        elif len(unique_tokens) >= 2:
-            fts_tier3_q = f"{unique_tokens[0]} {spec_tokens[0]}"
+            fts_tier3_q = f"{spec_tokens[0]} {spec_tokens[1]}"
+        elif len(spec_tokens) == 3:
+            fts_tier3_q = f"{spec_tokens[0]} {spec_tokens[2]}"
         else:
             fts_tier3_q = fts_tier2_q
 
@@ -530,7 +537,7 @@ class _PgDocChunksSearchMixin:
                   AND (%s OR NOT is_stale)
                   AND NOT is_low_signal
                   AND fts_doc @@ websearch_to_tsquery('english', %s)
-                LIMIT 3000
+                LIMIT %s
             ),
             _fts_b2 AS MATERIALIZED (
                 SELECT chunk_id, fts_doc, authority_weight
@@ -541,7 +548,7 @@ class _PgDocChunksSearchMixin:
                   AND (%s OR NOT is_stale)
                   AND NOT is_low_signal
                   AND fts_doc @@ websearch_to_tsquery('english', %s)
-                LIMIT 3000
+                LIMIT %s
             ),
             _fts_b3 AS MATERIALIZED (
                 SELECT chunk_id, fts_doc, authority_weight
@@ -555,7 +562,7 @@ class _PgDocChunksSearchMixin:
                       fts_doc @@ websearch_to_tsquery('english', %s)
                       {fts_market_clause}
                   )
-                LIMIT 3000
+                LIMIT %s
             ),
             fts_pool AS (
                 (
@@ -729,17 +736,20 @@ class _PgDocChunksSearchMixin:
             market_str,
             include_stale,
             fts_tier1_q,
+            resolved_gin_limit,
             domain_id,
             market_str,
             market_str,
             include_stale,
             fts_tier2_q,
+            resolved_gin_limit,
             domain_id,
             market_str,
             market_str,
             include_stale,
             fts_tier3_q,
             *market_clause_params,
+            resolved_gin_limit,
             fts_tier1_q,
             fts_tier2_q,
             fts_tier3_q,

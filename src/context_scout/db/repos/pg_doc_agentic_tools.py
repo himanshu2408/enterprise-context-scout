@@ -6,10 +6,12 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date
+from functools import lru_cache
 from typing import Any
 
 from psycopg import Connection
 
+from context_scout.config import ScoutSettings
 from context_scout.db.schema import DocChunkRecord
 
 _DOC_CHUNK_SELECT_COLS = (
@@ -20,10 +22,12 @@ _DOC_CHUNK_SELECT_COLS = (
     "dc.stale_reason, dc.embedding_space_id, dc.chunk_ordinal, dc.is_low_signal, dc.tenant_id"
 )
 
-# PostgreSQL GIN has no index-ordered ts_rank_cd scan; bounding materialized heap detoast at
-# 3,000 tuples preserves 100% exact ts_rank_cd ranking on selective probes (<= 3,000 matches)
-# while preventing >5s QueryCanceled timeouts on 300k-match corpus-wide terms (#36).
-_MAX_GIN_HEAP_TUPLES_PER_BRANCH = 3000
+
+@lru_cache(maxsize=1)
+def _default_fts_gin_scan_limit() -> int:
+    """Returns per-branch GIN heap detoast ceiling from ScoutSettings.query_fts_gin_scan_limit."""
+    return ScoutSettings().query_fts_gin_scan_limit
+
 
 _TOKEN_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.\-#]+")
 _IDENTIFIER_LIKE_RE = re.compile(r"(?:[A-Z]{2,}|[a-z][A-Z]|[0-9]|[-_.#])")
@@ -236,6 +240,7 @@ class _PgDocAgenticToolsMixin:
         title_query: str | None = None,
         top_k: int = 15,
         include_stale: bool = False,
+        fts_gin_scan_limit: int | None = None,
     ) -> list[DocChunkRecord]:
         """Executes GIN-backed ts_rank_cd DESC lexical search with MATERIALIZED detoast bound."""
         eff_after = published_after if published_after is not None else date_from
@@ -248,6 +253,15 @@ class _PgDocAgenticToolsMixin:
             return []
 
         conn.execute("SET LOCAL jit = off;")
+        gin_cap = max(
+            100,
+            min(
+                int(fts_gin_scan_limit)
+                if fts_gin_scan_limit is not None
+                else _default_fts_gin_scan_limit(),
+                500_000,
+            ),
+        )
         limit_k = max(1, min(int(top_k), 80))
         per_branch_cap = max(30, min(limit_k * 3, 120))
         phrase_list = [p.strip() for p in phrase_queries if p and p.strip()][:4]
@@ -286,7 +300,7 @@ class _PgDocAgenticToolsMixin:
                       {meta_sql}
                       {title_filter_sql}
                       AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
-                    LIMIT {_MAX_GIN_HEAP_TUPLES_PER_BRANCH}
+                    LIMIT %s
                 )"""
             )
             mat_params.extend(
@@ -296,6 +310,7 @@ class _PgDocAgenticToolsMixin:
                     *meta_params,
                     *title_filter_params,
                     p_str,
+                    gin_cap,
                 ]
             )
             rank_unions.append(
@@ -409,12 +424,22 @@ class _PgDocAgenticToolsMixin:
         published_before: date | None = None,
         title_query: str | None = None,
         include_stale: bool = False,
+        fts_gin_scan_limit: int | None = None,
     ) -> list[tuple[DocChunkRecord, float, int]]:
         """Executes single-round-trip HNSW + MATERIALIZED ts_rank_cd DESC multi-branch FTS pool."""
         q_dim = len(query_embedding)
         if q_dim < 128 or q_dim > 4096:
             raise ValueError(f"Query embedding dimension must be in [128, 4096], got {q_dim}")
         conn.execute("SET LOCAL jit = off;")
+        gin_cap = max(
+            100,
+            min(
+                int(fts_gin_scan_limit)
+                if fts_gin_scan_limit is not None
+                else _default_fts_gin_scan_limit(),
+                500_000,
+            ),
+        )
         vec_lit = "[" + ",".join(f"{float(v):.6f}" for v in query_embedding) + "]"
         v_lim = max(10, min(int(vec_limit), 500))
         f_lim = max(5, min(int(per_probe_limit), 120))
@@ -457,11 +482,18 @@ class _PgDocAgenticToolsMixin:
                           'english',
                           COALESCE(dc.doc_title, '') || ' ' || COALESCE(dc.section_heading, '')
                       ) @@ websearch_to_tsquery('english', %s)
-                    LIMIT {_MAX_GIN_HEAP_TUPLES_PER_BRANCH}
+                    LIMIT %s
                 )"""
             )
             mat_params.extend(
-                [domain_id, bool(include_stale), *f_meta_params, clean_title, clean_title]
+                [
+                    domain_id,
+                    bool(include_stale),
+                    *f_meta_params,
+                    clean_title,
+                    clean_title,
+                    gin_cap,
+                ]
             )
             fts_unions.append(
                 f"""(
@@ -497,10 +529,10 @@ class _PgDocAgenticToolsMixin:
                       AND dc.authority_weight > 0.0
                       {f_meta_sql}
                       AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
-                    LIMIT {_MAX_GIN_HEAP_TUPLES_PER_BRANCH}
+                    LIMIT %s
                 )"""
             )
-            mat_params.extend([domain_id, bool(include_stale), *f_meta_params, pq_str])
+            mat_params.extend([domain_id, bool(include_stale), *f_meta_params, pq_str, gin_cap])
             fts_unions.append(
                 f"""(
                     SELECT m.chunk_id,
