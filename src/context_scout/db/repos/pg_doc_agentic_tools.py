@@ -20,8 +20,14 @@ _DOC_CHUNK_SELECT_COLS = (
     "dc.stale_reason, dc.embedding_space_id, dc.chunk_ordinal, dc.is_low_signal, dc.tenant_id"
 )
 
+# PostgreSQL GIN has no index-ordered ts_rank_cd scan; bounding materialized heap detoast at
+# 3,000 tuples preserves 100% exact ts_rank_cd ranking on selective probes (<= 3,000 matches)
+# while preventing >5s QueryCanceled timeouts on 300k-match corpus-wide terms (#36).
+_MAX_GIN_HEAP_TUPLES_PER_BRANCH = 3000
+
 _TOKEN_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.\-#]+")
-_IDENTIFIER_LIKE_RE = re.compile(r"(?:[A-Z]{2,}|[0-9]|[-_.#])")
+_IDENTIFIER_LIKE_RE = re.compile(r"(?:[A-Z]{2,}|[a-z][A-Z]|[0-9]|[-_.#])")
+_DISJUNCTIVE_SPLIT_RE = re.compile(r"\s+(?:OR|\|)\s+", re.IGNORECASE)
 
 
 def _row_to_full_doc_chunk(row: tuple[object, ...]) -> DocChunkRecord:
@@ -37,37 +43,61 @@ def _clean_probe_text(raw: str | None) -> str:
     return " ".join(cleaned.split()).strip()
 
 
+def _normalize_conjunctive_probes(raw_probes: Sequence[str], *, max_probes: int = 6) -> list[str]:
+    """Splits any OR clauses into conjunctive branches and drops redundant 1-word generic probes."""
+    candidates: list[str] = []
+    for raw in raw_probes:
+        if not raw:
+            continue
+        for part in _DISJUNCTIVE_SPLIT_RE.split(str(raw)):
+            cleaned = _clean_probe_text(part)
+            if cleaned:
+                candidates.append(cleaned)
+    dedup = list(dict.fromkeys(candidates))
+    if len(dedup) <= 1:
+        return dedup[:max_probes]
+
+    multi_or_ident = [
+        p for p in dedup if (" " in p.strip('"')) or bool(_IDENTIFIER_LIKE_RE.search(p))
+    ]
+    if multi_or_ident:
+        return multi_or_ident[:max_probes]
+    return dedup[:max_probes]
+
+
 def _build_ranked_lexical_probes(
     exact_terms: Sequence[str],
     phrase_queries: Sequence[str],
     title_query: str | None = None,
 ) -> list[str]:
-    """Builds selective websearch_to_tsquery branches without broad multi-way OR scans."""
+    """Builds selective conjunctive/phrase websearch_to_tsquery branches without OR scans."""
     phrases: list[str] = []
     for raw_p in phrase_queries:
-        cleaned_p = _TOKEN_CLEAN_RE.sub(" ", str(raw_p or "")).strip().strip('"')
-        parts = [p for p in cleaned_p.split() if len(p) >= 2]
-        if parts:
-            phrases.append(f'"{" ".join(parts)}"')
+        for sub_p in _DISJUNCTIVE_SPLIT_RE.split(str(raw_p or "")):
+            cleaned_p = _TOKEN_CLEAN_RE.sub(" ", sub_p).strip().strip('"')
+            parts = [p for p in cleaned_p.split() if len(p) >= 2]
+            if parts:
+                phrases.append(f'"{" ".join(parts)}"')
 
     single_terms: list[str] = []
     identifier_terms: list[str] = []
     for raw_t in exact_terms:
-        raw_s = str(raw_t or "").strip()
-        if not raw_s:
-            continue
-        is_id = bool(_IDENTIFIER_LIKE_RE.search(raw_s))
-        tok = _TOKEN_CLEAN_RE.sub(" ", raw_s).strip()
-        parts = [p.lstrip("#") for p in tok.split() if len(p.lstrip("#")) >= 2]
-        if not parts:
-            continue
-        if len(parts) > 1:
-            phrases.append(f'"{" ".join(parts)}"')
-        else:
-            term = parts[0]
-            single_terms.append(term)
-            if is_id:
-                identifier_terms.append(term)
+        for raw_s in _DISJUNCTIVE_SPLIT_RE.split(str(raw_t or "")):
+            raw_s = raw_s.strip()
+            if not raw_s:
+                continue
+            is_id = bool(_IDENTIFIER_LIKE_RE.search(raw_s))
+            tok = _TOKEN_CLEAN_RE.sub(" ", raw_s).strip()
+            parts = [p.lstrip("#") for p in tok.split() if len(p.lstrip("#")) >= 2]
+            if not parts:
+                continue
+            if len(parts) > 1:
+                phrases.append(f'"{" ".join(parts)}"')
+            else:
+                term = parts[0]
+                single_terms.append(term)
+                if is_id:
+                    identifier_terms.append(term)
 
     dedup_phrases = list(dict.fromkeys(phrases))[:4]
     dedup_terms = list(dict.fromkeys(single_terms))[:8]
@@ -81,17 +111,13 @@ def _build_ranked_lexical_probes(
     elif len(dedup_terms) == 1:
         probes.append(dedup_terms[0])
 
-    # Distinct ticket/PR/identifier references may live in separate documents.
     for ident in dedup_idents:
         if ident not in probes:
             probes.append(ident)
 
-    if not probes and len(dedup_terms) >= 3:
-        probes.append(" ".join(dedup_terms[:2]))
-
     clean_title = _clean_probe_text(title_query)
     if clean_title and not probes:
-        probes.append(clean_title)
+        probes.extend(_normalize_conjunctive_probes([clean_title], max_probes=2))
 
     return list(dict.fromkeys(p for p in probes if p.strip()))[:6]
 
@@ -211,14 +237,17 @@ class _PgDocAgenticToolsMixin:
         top_k: int = 15,
         include_stale: bool = False,
     ) -> list[DocChunkRecord]:
-        """Executes GIN-backed ts_rank_cd DESC lexical search with structured metadata filters."""
+        """Executes GIN-backed ts_rank_cd DESC lexical search with MATERIALIZED detoast bound."""
         eff_after = published_after if published_after is not None else date_from
         eff_before = published_before if published_before is not None else date_to
-        clean_title = _clean_probe_text(title_query)
+        clean_title = " ".join(
+            _DISJUNCTIVE_SPLIT_RE.split(_clean_probe_text(title_query))[0].split()
+        )
         probes = _build_ranked_lexical_probes(exact_terms, phrase_queries, clean_title)
         if not probes:
             return []
 
+        conn.execute("SET LOCAL jit = off;")
         limit_k = max(1, min(int(top_k), 80))
         per_branch_cap = max(30, min(limit_k * 3, 120))
         phrase_list = [p.strip() for p in phrase_queries if p and p.strip()][:4]
@@ -233,8 +262,6 @@ class _PgDocAgenticToolsMixin:
         title_filter_sql = ""
         title_filter_params: list[Any] = []
         if clean_title:
-            # Gate title expression check with LEAKPROOF stored fts_doc GIN scan first so PG17
-            # never falls back to a security-barrier Seq Scan across multi-million-row tables.
             title_filter_sql = (
                 "AND dc.fts_doc @@ websearch_to_tsquery('english', %s) "
                 "AND to_tsvector('english', COALESCE(dc.doc_title, '') || ' ' || "
@@ -242,15 +269,15 @@ class _PgDocAgenticToolsMixin:
             )
             title_filter_params = [clean_title, clean_title]
 
-        branch_sqls: list[str] = []
-        branch_params: list[Any] = []
+        mat_ctes: list[str] = []
+        mat_params: list[Any] = []
+        rank_unions: list[str] = []
+        rank_params: list[Any] = []
         for b_idx, p_str in enumerate(probes):
-            branch_sqls.append(
-                f"""(
-                    SELECT dc.chunk_id,
-                           ts_rank_cd(dc.fts_doc, websearch_to_tsquery('english', %s))
-                           * dc.authority_weight AS body_rank,
-                           {b_idx} AS b_prio
+            cte_name = f"_lex_m{b_idx}"
+            mat_ctes.append(
+                f"""{cte_name} AS MATERIALIZED (
+                    SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
                       AND (%s OR NOT dc.is_stale)
@@ -259,13 +286,11 @@ class _PgDocAgenticToolsMixin:
                       {meta_sql}
                       {title_filter_sql}
                       AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
-                    ORDER BY body_rank DESC, dc.chunk_id ASC
-                    LIMIT {per_branch_cap}
+                    LIMIT {_MAX_GIN_HEAP_TUPLES_PER_BRANCH}
                 )"""
             )
-            branch_params.extend(
+            mat_params.extend(
                 [
-                    p_str,
                     domain_id,
                     bool(include_stale),
                     *meta_params,
@@ -273,6 +298,18 @@ class _PgDocAgenticToolsMixin:
                     p_str,
                 ]
             )
+            rank_unions.append(
+                f"""(
+                    SELECT m.chunk_id,
+                           ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
+                           * m.authority_weight AS body_rank,
+                           {b_idx} AS b_prio
+                    FROM {cte_name} m
+                    ORDER BY body_rank DESC, m.chunk_id ASC
+                    LIMIT {per_branch_cap}
+                )"""
+            )
+            rank_params.append(p_str)
 
         phrase_boost_parts: list[str] = []
         phrase_params: list[Any] = []
@@ -285,8 +322,9 @@ class _PgDocAgenticToolsMixin:
 
         rank_ref_query = clean_title or probes[0]
         sql = f"""
-            WITH ranked_branches AS (
-                {" UNION ALL ".join(branch_sqls)}
+            WITH {", ".join(mat_ctes)},
+            ranked_branches AS (
+                {" UNION ALL ".join(rank_unions)}
             ),
             dedup_pool AS (
                 SELECT chunk_id,
@@ -319,65 +357,43 @@ class _PgDocAgenticToolsMixin:
             LIMIT %s;
         """
         params: tuple[Any, ...] = (
-            *branch_params,
+            *mat_params,
+            *rank_params,
             domain_id,
             rank_ref_query,
             *phrase_params,
             limit_k,
         )
         rows = conn.execute(sql, params).fetchall()
-
-        # Small-domain safety net when synthetic test fixtures omit doc_title from contextual_header
-        if not rows and clean_title:
-            cnt_row = conn.execute(
-                """
-                SELECT COUNT(*) FROM (
-                    SELECT 1 FROM doc_chunks
-                    WHERE domain_id = %s
-                    ORDER BY doc_id ASC
-                    LIMIT 2001
-                ) _sz;
-                """,
-                (domain_id,),
-            ).fetchone()
-            small_cnt = int(str((cnt_row or (0,))[0] or 0))
-            if 0 < small_cnt <= 2000:
-                small_sql = f"""
-                    SELECT {_DOC_CHUNK_SELECT_COLS}
-                    FROM doc_chunks dc
-                    WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
-                      AND NOT dc.is_low_signal
-                      AND dc.authority_weight > 0.0
-                      {meta_sql}
-                      AND to_tsvector(
-                          'english',
-                          COALESCE(dc.doc_title, '') || ' ' || COALESCE(dc.section_heading, '')
-                      ) @@ websearch_to_tsquery('english', %s)
-                    ORDER BY ts_rank_cd(
-                        to_tsvector(
-                            'english',
-                            COALESCE(dc.doc_title, '') || ' ' || COALESCE(dc.section_heading, '')
-                        ),
-                        websearch_to_tsquery('english', %s)
-                    ) * dc.authority_weight DESC,
-                    dc.doc_id ASC,
-                    dc.chunk_ordinal ASC
-                    LIMIT %s;
-                """
-                rows = conn.execute(
-                    small_sql,
-                    (
-                        domain_id,
-                        bool(include_stale),
-                        *meta_params,
-                        clean_title,
-                        clean_title,
-                        limit_k,
-                    ),
-                ).fetchall()
-
         return [_row_to_full_doc_chunk(r) for r in rows]
+
+    def list_distinct_doc_source_types(
+        self,
+        conn: Connection[tuple[object, ...]],
+        domain_id: str,
+        *,
+        include_stale: bool = False,
+    ) -> list[str]:
+        """Lists distinct lowercase source_type values visible in domain_id under FORCE RLS."""
+        rows = conn.execute(
+            """
+            SELECT DISTINCT LOWER(btrim(source_type)) AS st
+            FROM (
+                SELECT source_type
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND (%s OR NOT is_stale)
+                ORDER BY doc_id ASC
+                LIMIT 4000
+            ) _sample
+            WHERE source_type IS NOT NULL
+              AND btrim(source_type) <> ''
+            ORDER BY st ASC
+            LIMIT 32;
+            """,
+            (domain_id, bool(include_stale)),
+        ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0]]
 
     def fetch_agentic_candidate_pool(
         self,
@@ -394,15 +410,18 @@ class _PgDocAgenticToolsMixin:
         title_query: str | None = None,
         include_stale: bool = False,
     ) -> list[tuple[DocChunkRecord, float, int]]:
-        """Executes single-round-trip HNSW + ts_rank_cd DESC ranked multi-branch FTS pool."""
+        """Executes single-round-trip HNSW + MATERIALIZED ts_rank_cd DESC multi-branch FTS pool."""
         q_dim = len(query_embedding)
         if q_dim < 128 or q_dim > 4096:
             raise ValueError(f"Query embedding dimension must be in [128, 4096], got {q_dim}")
+        conn.execute("SET LOCAL jit = off;")
         vec_lit = "[" + ",".join(f"{float(v):.6f}" for v in query_embedding) + "]"
         v_lim = max(10, min(int(vec_limit), 500))
         f_lim = max(5, min(int(per_probe_limit), 120))
-        probes = [_clean_probe_text(p) for p in websearch_probes if _clean_probe_text(p)][:6]
-        clean_title = _clean_probe_text(title_query)
+        probes = _normalize_conjunctive_probes(websearch_probes, max_probes=6)
+        clean_title = " ".join(
+            _DISJUNCTIVE_SPLIT_RE.split(_clean_probe_text(title_query))[0].split()
+        )
 
         v_meta_sql, v_meta_params = _build_metadata_where(
             alias="",
@@ -417,24 +436,16 @@ class _PgDocAgenticToolsMixin:
             published_before=published_before,
         )
 
+        mat_ctes: list[str] = []
+        mat_params: list[Any] = []
         fts_unions: list[str] = []
         f_params: list[Any] = []
+
         if clean_title:
-            fts_unions.append(
-                f"""(
-                    SELECT dc.chunk_id,
-                           (
-                               ts_rank_cd(
-                                   to_tsvector(
-                                       'english',
-                                       COALESCE(dc.doc_title, '') || ' '
-                                       || COALESCE(dc.section_heading, '')
-                                   ),
-                                   websearch_to_tsquery('english', %s)
-                               ) * 2.5
-                               + ts_rank_cd(dc.fts_doc, websearch_to_tsquery('english', %s))
-                           ) * dc.authority_weight AS f_score,
-                           0 AS b_prio
+            mat_ctes.append(
+                f"""_fts_mt AS MATERIALIZED (
+                    SELECT dc.chunk_id, dc.doc_title, dc.section_heading,
+                           dc.fts_doc, dc.authority_weight
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
                       AND (%s OR NOT dc.is_stale)
@@ -446,29 +457,39 @@ class _PgDocAgenticToolsMixin:
                           'english',
                           COALESCE(dc.doc_title, '') || ' ' || COALESCE(dc.section_heading, '')
                       ) @@ websearch_to_tsquery('english', %s)
-                    ORDER BY f_score DESC, dc.chunk_id ASC
+                    LIMIT {_MAX_GIN_HEAP_TUPLES_PER_BRANCH}
+                )"""
+            )
+            mat_params.extend(
+                [domain_id, bool(include_stale), *f_meta_params, clean_title, clean_title]
+            )
+            fts_unions.append(
+                f"""(
+                    SELECT m.chunk_id,
+                           (
+                               ts_rank_cd(
+                                   to_tsvector(
+                                       'english',
+                                       COALESCE(m.doc_title, '') || ' '
+                                       || COALESCE(m.section_heading, '')
+                                   ),
+                                   websearch_to_tsquery('english', %s)
+                               ) * 2.5
+                               + ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
+                           ) * m.authority_weight AS f_score,
+                           0 AS b_prio
+                    FROM _fts_mt m
+                    ORDER BY f_score DESC, m.chunk_id ASC
                     LIMIT {f_lim}
                 )"""
             )
-            f_params.extend(
-                [
-                    clean_title,
-                    clean_title,
-                    domain_id,
-                    bool(include_stale),
-                    *f_meta_params,
-                    clean_title,
-                    clean_title,
-                ]
-            )
+            f_params.extend([clean_title, clean_title])
 
         for b_idx, pq_str in enumerate(probes, start=1):
-            fts_unions.append(
-                f"""(
-                    SELECT dc.chunk_id,
-                           ts_rank_cd(dc.fts_doc, websearch_to_tsquery('english', %s))
-                           * dc.authority_weight AS f_score,
-                           {b_idx} AS b_prio
+            cte_name = f"_fts_m{b_idx}"
+            mat_ctes.append(
+                f"""{cte_name} AS MATERIALIZED (
+                    SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
                       AND (%s OR NOT dc.is_stale)
@@ -476,19 +497,32 @@ class _PgDocAgenticToolsMixin:
                       AND dc.authority_weight > 0.0
                       {f_meta_sql}
                       AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
-                    ORDER BY f_score DESC, dc.chunk_id ASC
+                    LIMIT {_MAX_GIN_HEAP_TUPLES_PER_BRANCH}
+                )"""
+            )
+            mat_params.extend([domain_id, bool(include_stale), *f_meta_params, pq_str])
+            fts_unions.append(
+                f"""(
+                    SELECT m.chunk_id,
+                           ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
+                           * m.authority_weight AS f_score,
+                           {b_idx} AS b_prio
+                    FROM {cte_name} m
+                    ORDER BY f_score DESC, m.chunk_id ASC
                     LIMIT {f_lim}
                 )"""
             )
-            f_params.extend([pq_str, domain_id, bool(include_stale), *f_meta_params, pq_str])
+            f_params.append(pq_str)
 
+        mat_prefix = (", ".join(mat_ctes) + ",") if mat_ctes else ""
         fts_sql = (
             " UNION ALL ".join(fts_unions)
             if fts_unions
             else "SELECT NULL::uuid AS chunk_id, 0.0::float8 AS f_score, 99 AS b_prio WHERE FALSE"
         )
         sql = f"""
-            WITH v AS (
+            WITH {mat_prefix}
+            v AS (
                 SELECT chunk_id
                 FROM doc_chunks
                 WHERE domain_id = %s
@@ -530,6 +564,7 @@ class _PgDocAgenticToolsMixin:
             WHERE dc.domain_id = %s;
         """
         params: tuple[Any, ...] = (
+            *mat_params,
             domain_id,
             bool(include_stale),
             *v_meta_params,

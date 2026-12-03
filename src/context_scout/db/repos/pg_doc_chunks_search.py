@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Sequence
 from datetime import date
+from functools import lru_cache
 from uuid import UUID
 
 from psycopg import Connection
@@ -36,6 +37,11 @@ logger = logging.getLogger(__name__)
 
 def _sanitize_pg_text(val: str) -> str:
     return val.replace("\x00", "")
+
+
+@lru_cache(maxsize=1)
+def _default_query_statement_timeout_ms() -> int:
+    return ScoutSettings().query_statement_timeout_ms
 
 
 class _PgDocChunksSearchMixin:
@@ -426,10 +432,10 @@ class _PgDocChunksSearchMixin:
         resolved_timeout_ms = (
             max(100, int(statement_timeout_ms))
             if statement_timeout_ms is not None
-            else ScoutSettings().query_statement_timeout_ms
+            else _default_query_statement_timeout_ms()
         )
         conn.execute(
-            "SELECT set_config('statement_timeout', %s, true);",
+            "SELECT set_config('statement_timeout', %s, true), set_config('jit', 'off', true);",
             (f"{resolved_timeout_ms}ms",),
         )
 
@@ -515,20 +521,46 @@ class _PgDocChunksSearchMixin:
             scope_hint AS (
                 SELECT %s::text[] AS markets, %s::text AS aliases, %s::text AS nm_or
             ),
+            _fts_b1 AS MATERIALIZED (
+                SELECT chunk_id, fts_doc, authority_weight
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND (%s::text IS NULL OR market_scope = %s)
+                  AND authority_weight > 0.0
+                  AND (%s OR NOT is_stale)
+                  AND NOT is_low_signal
+                  AND fts_doc @@ websearch_to_tsquery('english', %s)
+                LIMIT 3000
+            ),
+            _fts_b2 AS MATERIALIZED (
+                SELECT chunk_id, fts_doc, authority_weight
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND (%s::text IS NULL OR market_scope = %s)
+                  AND authority_weight > 0.0
+                  AND (%s OR NOT is_stale)
+                  AND NOT is_low_signal
+                  AND fts_doc @@ websearch_to_tsquery('english', %s)
+                LIMIT 3000
+            ),
+            _fts_b3 AS MATERIALIZED (
+                SELECT chunk_id, fts_doc, authority_weight
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND (%s::text IS NULL OR market_scope = %s)
+                  AND authority_weight > 0.0
+                  AND (%s OR NOT is_stale)
+                  AND NOT is_low_signal
+                  AND (
+                      fts_doc @@ websearch_to_tsquery('english', %s)
+                      {fts_market_clause}
+                  )
+                LIMIT 3000
+            ),
             fts_pool AS (
                 (
                     SELECT chunk_id
-                    FROM (
-                        SELECT chunk_id, fts_doc, authority_weight
-                        FROM doc_chunks
-                        WHERE domain_id = %s
-                          AND (%s::text IS NULL OR market_scope = %s)
-                          AND authority_weight > 0.0
-                          AND (%s OR NOT is_stale)
-                          AND NOT is_low_signal
-                          AND fts_doc @@ websearch_to_tsquery('english', %s)
-                        LIMIT 600
-                    ) _b1
+                    FROM _fts_b1
                     ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
                              * authority_weight DESC,
                              chunk_id ASC
@@ -537,17 +569,7 @@ class _PgDocChunksSearchMixin:
                 UNION
                 (
                     SELECT chunk_id
-                    FROM (
-                        SELECT chunk_id, fts_doc, authority_weight
-                        FROM doc_chunks
-                        WHERE domain_id = %s
-                          AND (%s::text IS NULL OR market_scope = %s)
-                          AND authority_weight > 0.0
-                          AND (%s OR NOT is_stale)
-                          AND NOT is_low_signal
-                          AND fts_doc @@ websearch_to_tsquery('english', %s)
-                        LIMIT 600
-                    ) _b2
+                    FROM _fts_b2
                     ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
                              * authority_weight DESC,
                              chunk_id ASC
@@ -556,20 +578,7 @@ class _PgDocChunksSearchMixin:
                 UNION
                 (
                     SELECT chunk_id
-                    FROM (
-                        SELECT chunk_id, fts_doc, authority_weight
-                        FROM doc_chunks
-                        WHERE domain_id = %s
-                          AND (%s::text IS NULL OR market_scope = %s)
-                          AND authority_weight > 0.0
-                          AND (%s OR NOT is_stale)
-                          AND NOT is_low_signal
-                          AND (
-                              fts_doc @@ websearch_to_tsquery('english', %s)
-                              {fts_market_clause}
-                          )
-                        LIMIT 600
-                    ) _b3
+                    FROM _fts_b3
                     ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
                              * authority_weight DESC,
                              chunk_id ASC
@@ -720,12 +729,10 @@ class _PgDocChunksSearchMixin:
             market_str,
             include_stale,
             fts_tier1_q,
-            fts_tier1_q,
             domain_id,
             market_str,
             market_str,
             include_stale,
-            fts_tier2_q,
             fts_tier2_q,
             domain_id,
             market_str,
@@ -733,6 +740,8 @@ class _PgDocChunksSearchMixin:
             include_stale,
             fts_tier3_q,
             *market_clause_params,
+            fts_tier1_q,
+            fts_tier2_q,
             fts_tier3_q,
             and_query,
             fts_rank_ref_q,
