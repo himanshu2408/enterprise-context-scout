@@ -392,13 +392,20 @@ class DocBriefSynthesizerMixin:
         priority: GPUPriorityClass = GPUPriorityClass.P0,
         reranker: Any = None,
         embed_fn: Any = None,
+        prompt_is_preformatted: bool = False,
+        _out_retrieval_telemetry: dict[str, Any] | None = None,
     ) -> DomainKnowledgeBrief | None:
         """Synthesizes a domain-agnostic DomainKnowledgeBrief for any document/knowledge domain."""
         self._last_chunks_fed = 0
         self._last_retrieved_chunks = []
         self._last_doc_scores = {}
         self._gpu_degraded_reason = None
-        has_injected_chunks = "Retrieved Corpus Chunk:" in user_prompt or repo is None
+        local_doc_scores: dict[str, float] = {}
+        if _out_retrieval_telemetry is not None:
+            _out_retrieval_telemetry.clear()
+            _out_retrieval_telemetry["retrieved_chunks"] = []
+            _out_retrieval_telemetry["doc_scores"] = {}
+        has_injected_chunks = bool(prompt_is_preformatted or repo is None)
         can_call_mlx = (not self.simulate_gpu_overload) and (self.use_live_mlx or self.is_online())
         if has_injected_chunks and not self.offline_mode and can_call_mlx:
             try:
@@ -578,7 +585,8 @@ class DocBriefSynthesizerMixin:
 
                 ag_res = retriever_inst.retrieve(**retrieve_kwargs)
                 chunks = list(ag_res.chunks)
-                self._last_doc_scores = dict(ag_res.doc_scores)
+                local_doc_scores = dict(ag_res.doc_scores)
+                self._last_doc_scores = dict(local_doc_scores)
             if not chunks:
                 if len(plan.facets) >= 2 or plan.is_acronym_query:
                     chunks = _stratified_doc_search(
@@ -607,6 +615,9 @@ class DocBriefSynthesizerMixin:
         ]
         self._last_retrieved_chunks = list(fresh_chunks)
         self._last_chunks_fed = min(SYNTHESIS_MAX_CHUNKS, len(fresh_chunks))
+        if _out_retrieval_telemetry is not None:
+            _out_retrieval_telemetry["retrieved_chunks"] = list(fresh_chunks)
+            _out_retrieval_telemetry["doc_scores"] = dict(local_doc_scores)
         chunks_by_id = {str(c.chunk_id): c for c in fresh_chunks}
         verified_citations = self._extract_verified_doc_citations(
             fresh_chunks,
@@ -673,6 +684,7 @@ class DocBriefSynthesizerMixin:
             kb.completeness_ratio = (
                 0.0 if kb.sufficiency_verdict == "insufficient" else completeness_ratio
             )
+            kb.retriever_doc_scores = dict(local_doc_scores)
             return kb
 
         slicer = DeterministicSlicer()

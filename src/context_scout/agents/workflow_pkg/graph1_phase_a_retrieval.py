@@ -211,6 +211,7 @@ class Graph1RetrievalMixin:
 
             if not gpu_degraded:
                 try:
+                    call_telemetry: dict[str, Any] = {}
                     with self.gpu_quota_manager.lease(
                         principal,
                         priority=GPUPriorityClass.P0,
@@ -224,16 +225,17 @@ class Graph1RetrievalMixin:
                             pre_retrieved_chunks=pre_chunks,
                             priority=GPUPriorityClass.P0,
                             reranker=self.reranker,
+                            _out_retrieval_telemetry=call_telemetry,
                         )
                     synth_retrieved_chunks = [
                         c
-                        for c in list(
-                            getattr(self.local_client, "_last_retrieved_chunks", None) or []
-                        )
+                        for c in list(call_telemetry.get("retrieved_chunks") or [])
                         if c.tenant_id == principal.tenant_id
                     ]
                     synth_doc_scores = dict(
-                        getattr(self.local_client, "_last_doc_scores", None) or {}
+                        (kb.retriever_doc_scores if kb is not None else None)
+                        or call_telemetry.get("doc_scores")
+                        or {}
                     )
                     if self.local_client._gpu_degraded_reason is not None:
                         gpu_degraded = True
@@ -984,6 +986,7 @@ class Graph1RetrievalMixin:
             "hydrated_slices": hydrated_slices,
             "supporting_doc_citations": supporting_doc_citations,
             "domain_knowledge_brief": domain_knowledge_brief,
+            "retriever_doc_scores": dict(synth_doc_scores),
             "conflicts": conflicts,
             "conflict_doc_chunks": conflict_doc_chunks,
             "s2_trace": s2_trace,
