@@ -41,7 +41,9 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     build_live_mlx_complete_fn,
     extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
+    resolve_multi_doc_mode,
     resolve_retriever_doc_scores,
+    run_bench_workflow_query,
     save_layer_a_retrieval_cache,
     select_disjoint_multihop_dev40,
 )
@@ -570,16 +572,13 @@ def run_multihop_external_eval(
                 cached_entry = cached_layer_a.get(q.question_id)
                 if cached_entry is not None:
                     layer_a_cache_hits += 1
-                    res = workflow.run(
-                        user_prompt=q.question,
-                        principal=eval_p,
-                        domain_id=MULTIHOP_DOMAIN_ID,
-                        pre_retrieved_chunks=list(cached_entry.chunks),
-                    )
-                else:
-                    res = workflow.run(
-                        user_prompt=q.question, principal=eval_p, domain_id=MULTIHOP_DOMAIN_ID
-                    )
+                res = run_bench_workflow_query(
+                    workflow,
+                    user_prompt=q.question,
+                    principal=eval_p,
+                    domain_id=MULTIHOP_DOMAIN_ID,
+                    cached_entry=cached_entry,
+                )
                 doc_scores = resolve_retriever_doc_scores(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
                 )
@@ -588,6 +587,7 @@ def run_multihop_external_eval(
                     res,
                     retriever_doc_scores=doc_scores,
                     prompt_fed_doc_ids=fed_docs,
+                    multi_doc_mode=resolve_multi_doc_mode(res, cached_entry=cached_entry),
                     include_caveats=False,
                 )
                 row_payload = {

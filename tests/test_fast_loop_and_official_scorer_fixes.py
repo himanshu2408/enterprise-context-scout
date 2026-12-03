@@ -26,6 +26,7 @@ from context_scout.evals.enterprise_rag_bench.evaluator import (
 )
 from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     ALIGNED_AGENTIC_MAX_CHUNKS,
+    ALIGNED_AGENTIC_MAX_CHUNKS_TOTAL,
     ALIGNED_AGENTIC_TOP_DOCS,
     DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
     DEFAULT_LORA_ADAPTER_PATH,
@@ -35,7 +36,9 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
     normalize_lora_adapter_path,
+    resolve_multi_doc_mode,
     resolve_retriever_doc_scores,
+    run_bench_workflow_query,
     save_layer_a_retrieval_cache,
     select_disjoint_multihop_dev40,
     select_export_document_ids,
@@ -491,7 +494,7 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert docs_with_scores == ["doc-1", "doc-2"]
 
-    # Verify max_docs_with_scores unlocked to 12 for genuine multi-doc completeness/project queries
+    # multi_doc_mode=True unlocks max_docs=12 for genuine 6-9 gold-doc queries
     assert DEFAULT_EXPORT_DOC_MAX_WITH_SCORES == 12
     nine_doc_scores = {f"doc-{i}": round(0.90 - 0.03 * i, 2) for i in range(1, 10)}
     nine_doc_scores["doc-noise"] = 0.20
@@ -500,12 +503,30 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
         verified_citation_doc_ids=["doc-2"],
         supporting_doc_ids=list(nine_doc_scores),
         retriever_doc_scores=nine_doc_scores,
+        multi_doc_mode=True,
     )
-    assert docs_nine[0] == "doc-2"
-    assert len(docs_nine) == 9
-    assert "doc-noise" not in docs_nine
+    assert docs_nine[0] == "doc-2" and len(docs_nine) == 9 and "doc-noise" not in docs_nine
 
-    # Cap at 12 when 14 docs all clear the calibrated floor
+    # Single-doc mode (multi_doc_mode=False) with verified citations adds ONLY tight ties
+    # (score >= top_score - 0.03, total cap 3), preventing dense-corpus extra_docs blowup!
+    dense_scores = {
+        "doc-1": 0.94,
+        "doc-2": 0.92,
+        "doc-3": 0.915,
+        "doc-4": 0.912,
+        "doc-5": 0.88,
+        "doc-6": 0.85,
+    }
+    docs_focused = select_export_document_ids(
+        abstained=False,
+        verified_citation_doc_ids=["doc-2"],
+        supporting_doc_ids=list(dense_scores),
+        retriever_doc_scores=dense_scores,
+        multi_doc_mode=False,
+    )
+    assert docs_focused == ["doc-2", "doc-1", "doc-3"]
+
+    # Cap at 12 when 14 docs clear floor & verified is empty (or multi_doc_mode=True)
     fourteen_scores = {f"d{i}": round(0.95 - 0.01 * i, 2) for i in range(14)}
     docs_capped_12 = select_export_document_ids(
         abstained=False,
@@ -515,14 +536,21 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert len(docs_capped_12) == 12
 
-    # Without retriever scores, fallback caps at 3 total docs
-    docs_fallback = select_export_document_ids(
+    # Without retriever scores: multi_doc_mode=True caps at 3; focused returns verified only
+    assert select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["doc-2"],
-        supporting_doc_ids=["doc-1", "doc-2", "doc-3", "doc-4", "doc-5"],
+        supporting_doc_ids=["doc-1", "doc-2", "doc-3", "doc-4"],
         retriever_doc_scores=None,
-    )
-    assert docs_fallback == ["doc-2", "doc-1", "doc-3"]
+        multi_doc_mode=True,
+    ) == ["doc-2", "doc-1", "doc-3"]
+    assert select_export_document_ids(
+        abstained=False,
+        verified_citation_doc_ids=["doc-2"],
+        supporting_doc_ids=["doc-1", "doc-2", "doc-3"],
+        retriever_doc_scores=None,
+        multi_doc_mode=False,
+    ) == ["doc-2"]
 
 
 def test_lora_defaults_disabled_alignment_constants_and_agentic_llm_forwarding() -> None:
@@ -532,8 +560,9 @@ def test_lora_defaults_disabled_alignment_constants_and_agentic_llm_forwarding()
     assert normalize_lora_adapter_path("") == ("adapters/none", False)
     assert normalize_lora_adapter_path("adapters/none") == ("adapters/none", False)
     assert normalize_lora_adapter_path("adapters/custom_v2") == ("adapters/custom_v2", True)
-    assert ALIGNED_AGENTIC_TOP_DOCS == 14
-    assert ALIGNED_AGENTIC_MAX_CHUNKS == 28
+    assert ALIGNED_AGENTIC_TOP_DOCS == 20
+    assert ALIGNED_AGENTIC_MAX_CHUNKS == 32
+    assert ALIGNED_AGENTIC_MAX_CHUNKS_TOTAL == 32
 
     # Verify build_agentic_doc_retriever forwards llm_complete_fn when supported
     seen_kwargs: dict[str, Any] = {}
@@ -573,59 +602,11 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
         allowed_scopes=["public_eng", "public_docs"],
         tenant_id=tenant_a,
     )
-    visible_chunk = DocChunkRecord(
-        chunk_id=uuid4(),
-        tenant_id=tenant_a,
-        domain_id="bench_redwood_1k",
-        doc_id="d_visible",
-        doc_title="Retention Policy",
-        source_uri="bench://confluence/d_visible",
-        market_scope=None,
-        published_date=date(2025, 3, 1),
-        authority_weight=1.1,
-        section_heading="TTL",
-        contextual_header="[confluence | 2025-03-01]",
-        verbatim_content="Retention is 90 days.",
-        metadata_json={"k": "v"},
-        allowed_scopes=["public_eng"],
-        embedding=[0.1] * 8,
-        source_type="confluence",
-        chunk_ordinal=0,
+    visible_chunk = _export_fixture_chunk(
+        tenant_a, "d_visible", content="Retention is 90 days.", pub=date(2025, 3, 1)
     )
-    restricted_chunk = DocChunkRecord(
-        chunk_id=uuid4(),
-        tenant_id=tenant_a,
-        domain_id="bench_redwood_1k",
-        doc_id="d_secret",
-        doc_title="Secret",
-        source_uri="bench://slack/d_secret",
-        market_scope=None,
-        published_date=None,
-        authority_weight=1.0,
-        section_heading="Secret",
-        contextual_header="",
-        verbatim_content="Restricted data",
-        metadata_json={},
-        allowed_scopes=["exec_restricted"],
-        embedding=[0.1] * 8,
-    )
-    other_tenant_chunk = DocChunkRecord(
-        chunk_id=uuid4(),
-        tenant_id=tenant_b,
-        domain_id="bench_redwood_1k",
-        doc_id="d_other_tenant",
-        doc_title="Other",
-        source_uri="bench://slack/d_other",
-        market_scope=None,
-        published_date=None,
-        authority_weight=1.0,
-        section_heading="Other",
-        contextual_header="",
-        verbatim_content="Other tenant data",
-        metadata_json={},
-        allowed_scopes=["public_eng"],
-        embedding=[0.1] * 8,
-    )
+    restricted_chunk = _export_fixture_chunk(tenant_a, "d_secret", scopes=["exec_restricted"])
+    other_tenant_chunk = _export_fixture_chunk(tenant_b, "d_other_tenant")
 
     cache_path = tmp_path / "reports" / "layer_a_chunks_1k_dev_fasttag.jsonl"
     save_layer_a_retrieval_cache(
@@ -731,21 +712,57 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
     call_kwargs = fake_wf.run.call_args.kwargs
     assert len(call_kwargs["pre_retrieved_chunks"]) == 1
     assert call_kwargs["pre_retrieved_chunks"][0].doc_id == "d_visible"
+    assert call_kwargs["multi_doc_mode"] is False
 
-    # Seam check: when ImplementationContextPack has only 1 verified citation in
-    # supporting_doc_citations, extract_layer_b_pack_result must still recover confident
-    # multi-doc evidence from retriever_doc_scores (not short-circuit on non-empty supporting)!
-    abstained_m, _ans_m, docs_m, _mode_m = extract_layer_b_pack_result(
-        pack,
-        retriever_doc_scores={
-            "d_visible": 0.91,
-            "d_second_hop": 0.86,
-            "d_third_hop": 0.80,
-            "d_low_noise": 0.19,
-        },
+    # Verify include_caveats=False strips boilerplate caveats & multi_doc_mode gates expansion
+    pack_with_caveat = pack.model_copy(
+        update={
+            "domain_knowledge_brief": pack.domain_knowledge_brief.model_copy(
+                update={"domain_constraints_and_caveats": ["DISTRACTOR_CAVEAT_SHOULD_OMIT"]}
+            )
+            if pack.domain_knowledge_brief is not None
+            else None
+        }
     )
-    assert abstained_m is False
-    assert docs_m == ["d_visible", "d_second_hop", "d_third_hop"]
+    scores_m = {"d_visible": 0.91, "d_second_hop": 0.86, "d_third_hop": 0.80, "d_low_noise": 0.19}
+    abstained_s, ans_s, docs_s, _ = extract_layer_b_pack_result(
+        pack_with_caveat, retriever_doc_scores=scores_m, multi_doc_mode=False
+    )
+    assert abstained_s is False and docs_s == ["d_visible"]
+    assert "DISTRACTOR_CAVEAT_SHOULD_OMIT" not in ans_s
+
+    abstained_m, _ans_m, docs_m, _mode_m = extract_layer_b_pack_result(
+        pack_with_caveat, retriever_doc_scores=scores_m, multi_doc_mode=True
+    )
+    assert abstained_m is False and docs_m == ["d_visible", "d_second_hop", "d_third_hop"]
+
+    # Signature-safe multi_doc_mode forwarding in run_bench_workflow_query
+    seen_mdm: list[bool | None] = []
+
+    def _run_with_mdm(
+        *,
+        user_prompt: str,
+        principal: Any,
+        domain_id: str,
+        pre_retrieved_chunks: Any = None,
+        multi_doc_mode: bool | None = None,
+    ) -> str:
+        seen_mdm.append(multi_doc_mode)
+        return "ok"
+
+    def _run_no_mdm(
+        *, user_prompt: str, principal: Any, domain_id: str, pre_retrieved_chunks: Any = None
+    ) -> str:
+        seen_mdm.append(None)
+        return "ok"
+
+    mdm_entry = CachedLayerAEntry("q1", ["d_visible"], {"d_visible": 0.9}, [visible_chunk], True)
+    for wf_obj in (SimpleNamespace(run=_run_with_mdm), SimpleNamespace(run=_run_no_mdm)):
+        run_bench_workflow_query(
+            wf_obj, user_prompt="q", principal=principal, domain_id="d", cached_entry=mdm_entry
+        )
+    assert seen_mdm == [True, None]
+    assert resolve_multi_doc_mode(pack, cached_entry=mdm_entry) is True
 
     # Extractive fallback brief with 12 mechanical citations must cap via retriever_doc_scores (<=4)
     cits_12 = [
@@ -867,12 +884,11 @@ def test_seam_empty_pre_retrieved_chunks_skips_sql_and_multihop_wires_subquery_e
     assert isinstance(empty_res, InsufficientContextDiagnostic)
     assert sql_calls == []
 
-    # Verify multihop_external_eval forwards embed_fn into build_agentic_doc_retriever
+    # Verify multihop_external_eval forwards embed_fn & routes pre_retrieved_chunks + multi_doc_mode
     mh_src = (
         Path(__file__).resolve().parents[1] / "src/context_scout/evals/multihop_external_eval.py"
     ).read_text(encoding="utf-8")
-    assert "embed_fn=" in mh_src
-    assert "pre_retrieved_chunks=" in mh_src
+    assert "embed_fn=" in mh_src and "run_bench_workflow_query(" in mh_src
 
 
 def test_qualification_cli_fast_loop_flags_no_password_literals_and_fail_closed(
@@ -1014,7 +1030,15 @@ def test_owned_eval_modules_respect_loc_limits() -> None:
             assert loc < 1050, f"hf_runner.py exceeded 1,050 LOC ({loc})"
 
 
-def _export_fixture_chunk(tenant_id: Any, doc_id: str, ordinal: int = 0) -> DocChunkRecord:
+def _export_fixture_chunk(
+    tenant_id: Any,
+    doc_id: str,
+    ordinal: int = 0,
+    *,
+    content: str | None = None,
+    scopes: list[str] | None = None,
+    pub: date | None = None,
+) -> DocChunkRecord:
     return DocChunkRecord(
         chunk_id=uuid4(),
         tenant_id=tenant_id,
@@ -1023,13 +1047,13 @@ def _export_fixture_chunk(tenant_id: Any, doc_id: str, ordinal: int = 0) -> DocC
         doc_title=f"Title {doc_id}",
         source_uri=f"bench://confluence/{doc_id}",
         market_scope=None,
-        published_date=None,
+        published_date=pub,
         authority_weight=1.0,
         section_heading="S",
         contextual_header="",
-        verbatim_content=f"Content for {doc_id}.",
+        verbatim_content=content or f"Content for {doc_id}.",
         metadata_json={},
-        allowed_scopes=["public_eng"],
+        allowed_scopes=scopes or ["public_eng"],
         embedding=[0.1] * 8,
         chunk_ordinal=ordinal,
     )
@@ -1120,7 +1144,6 @@ def test_cold_and_cache_paths_export_identical_document_ids(tmp_path: Path) -> N
     assert cold_kb is not None
     assert "d_unfed" not in cold_kb.retriever_doc_scores
 
-    cit_docs = ["d0"]
     cits = [
         DocCitationSpan(
             chunk_id=str(fed[0].chunk_id),
@@ -1131,16 +1154,6 @@ def test_cold_and_cache_paths_export_identical_document_ids(tmp_path: Path) -> N
             verbatim_quote="Content for d0.",
         )
     ]
-    brief = DomainKnowledgeBrief(
-        brief_title="B",
-        domain_id="bench_redwood_1k",
-        executive_summary="E",
-        core_findings_and_rules=["F"],
-        domain_constraints_and_caveats=["C"],
-        known_risks_and_failure_modes=["R"],
-        verified_citations=cits,
-        synthesis_mode="live_base_gemma4_json",
-    )
     pack = ImplementationContextPack(
         trace_id=str(uuid4()),
         domain_id="bench_redwood_1k",
@@ -1150,37 +1163,37 @@ def test_cold_and_cache_paths_export_identical_document_ids(tmp_path: Path) -> N
         local_tokens_consumed=1,
         pack_token_count=1,
         supporting_doc_citations=cits,
-        domain_knowledge_brief=brief,
+        domain_knowledge_brief=DomainKnowledgeBrief(
+            brief_title="B",
+            domain_id="bench_redwood_1k",
+            executive_summary="E",
+            core_findings_and_rules=["F"],
+            domain_constraints_and_caveats=["C"],
+            known_risks_and_failure_modes=["R"],
+            verified_citations=cits,
+            synthesis_mode="live_base_gemma4_json",
+        ),
         preflight_report=PreFlightValidationReport(
             passed=True, normalized_rrf_score=0.9, citations_verified_100_pct=True
         ),
     )
-    assert cit_docs == ["d0"]
 
     cache_path = tmp_path / "c.jsonl"
     save_layer_a_retrieval_cache(
         {
             "q": CachedLayerAEntry(
-                query_id="q",
-                ranked_doc_ids=list(retrieved.ranked_doc_ids),
-                doc_scores=dict(retrieved.doc_scores),
-                chunks=fed,
+                "q", list(retrieved.ranked_doc_ids), dict(retrieved.doc_scores), fed
             )
         },
         cache_path,
     )
     entry = load_layer_a_retrieval_cache(cache_path, principal=principal)["q"]
-
     cold = extract_layer_b_pack_result(
-        pack,
-        retriever_doc_scores=dict(cold_kb.retriever_doc_scores),
-        prompt_fed_doc_ids=None,
+        pack, retriever_doc_scores=dict(cold_kb.retriever_doc_scores), prompt_fed_doc_ids=None
     )
     warm = extract_layer_b_pack_result(
         pack,
         retriever_doc_scores=entry.doc_scores,
         prompt_fed_doc_ids=[c.doc_id for c in entry.chunks],
     )
-    assert cold[2] == warm[2]
-    assert "d_unfed" not in warm[2]
-    assert warm[2][0] == "d0"
+    assert cold[2] == warm[2] and "d_unfed" not in warm[2] and warm[2][0] == "d0"

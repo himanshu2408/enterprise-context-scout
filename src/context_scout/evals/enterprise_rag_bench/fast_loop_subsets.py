@@ -21,8 +21,9 @@ from context_scout.schemas.contracts import PrincipalContext
 T = TypeVar("T")
 
 DEFAULT_LORA_ADAPTER_PATH = "adapters/none"
-ALIGNED_AGENTIC_TOP_DOCS = 14
-ALIGNED_AGENTIC_MAX_CHUNKS = 28
+ALIGNED_AGENTIC_TOP_DOCS = 20
+ALIGNED_AGENTIC_MAX_CHUNKS = 32
+ALIGNED_AGENTIC_MAX_CHUNKS_TOTAL = ALIGNED_AGENTIC_MAX_CHUNKS
 
 
 class EmptyBenchmarkDomainError(RuntimeError):
@@ -58,6 +59,8 @@ DEFAULT_EXPORT_DOC_RELEVANCE_FLOOR = 0.35
 DEFAULT_EXPORT_DOC_RELATIVE_FLOOR = 0.55
 DEFAULT_EXPORT_DOC_MAX_WITH_SCORES = 12
 DEFAULT_EXPORT_DOC_MAX_FALLBACK = 3
+DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN = 0.03
+DEFAULT_EXPORT_SINGLE_DOC_MAX = 3
 
 _FACT_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -379,12 +382,15 @@ def select_export_document_ids(
     supporting_doc_ids: Sequence[str],
     retriever_doc_scores: Mapping[str, float] | None = None,
     prompt_fed_doc_ids: Sequence[str] | None = None,
+    multi_doc_mode: bool = False,
     relevance_floor: float = DEFAULT_EXPORT_DOC_RELEVANCE_FLOOR,
     relative_floor_ratio: float = DEFAULT_EXPORT_DOC_RELATIVE_FLOOR,
+    single_doc_tie_margin: float = DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN,
+    max_docs_single_cited: int = DEFAULT_EXPORT_SINGLE_DOC_MAX,
     max_docs_with_scores: int = DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
     max_docs_without_scores: int = DEFAULT_EXPORT_DOC_MAX_FALLBACK,
 ) -> list[str]:
-    """Selects non-abstained export document_ids from verified citations + confident evidence."""
+    """Selects non-abstained export document_ids gated on multi_doc_mode & verified citations."""
     if abstained:
         return []
 
@@ -403,8 +409,12 @@ def select_export_document_ids(
         }
         if valid_scores:
             top_score = max(valid_scores.values())
-            threshold = max(relevance_floor, relative_floor_ratio * top_score)
-            cap = max(max_docs_with_scores, len(verified))
+            if verified and not multi_doc_mode:
+                threshold = max(relevance_floor, top_score - single_doc_tie_margin)
+                cap = max(max_docs_single_cited, len(verified))
+            else:
+                threshold = max(relevance_floor, relative_floor_ratio * top_score)
+                cap = max(max_docs_with_scores, len(verified))
             supporting_set = set(supporting)
             candidate_pool = list(dict.fromkeys([*supporting, *prompt_fed, *valid_scores]))
             ranked_candidates = sorted(
@@ -423,6 +433,8 @@ def select_export_document_ids(
             if out:
                 return out
 
+    if verified and not multi_doc_mode:
+        return out
     cap_fallback = max(max_docs_without_scores, len(verified))
     for did in supporting:
         if len(out) >= cap_fallback:
@@ -431,6 +443,56 @@ def select_export_document_ids(
             out.append(did)
             seen.add(did)
     return out
+
+
+def resolve_multi_doc_mode(
+    res: Any,
+    *,
+    cached_entry: CachedLayerAEntry | None = None,
+) -> bool:
+    """Resolves multi_doc_mode from Layer A cache or returned workflow pack/brief."""
+    if cached_entry is not None:
+        return bool(cached_entry.multi_doc_mode)
+    pack_flag = getattr(res, "multi_doc_mode", None)
+    if isinstance(pack_flag, bool):
+        return pack_flag
+    brief_obj = getattr(res, "domain_knowledge_brief", None)
+    if brief_obj is not None:
+        brief_flag = getattr(brief_obj, "multi_doc_mode", None)
+        if isinstance(brief_flag, bool):
+            return brief_flag
+        meta = getattr(brief_obj, "structured_metadata", None)
+        if isinstance(meta, Mapping) and isinstance(meta.get("multi_doc_mode"), bool):
+            return bool(meta["multi_doc_mode"])
+    return False
+
+
+def run_bench_workflow_query(
+    workflow: Any,
+    *,
+    user_prompt: str,
+    principal: PrincipalContext,
+    domain_id: str,
+    cached_entry: CachedLayerAEntry | None = None,
+) -> Any:
+    """Runs workflow.run, forwarding pre_retrieved_chunks and multi_doc_mode safely."""
+    kwargs: dict[str, Any] = {
+        "user_prompt": user_prompt,
+        "principal": principal,
+        "domain_id": domain_id,
+    }
+    if cached_entry is not None:
+        kwargs["pre_retrieved_chunks"] = list(cached_entry.chunks)
+        try:
+            sig = inspect.signature(workflow.run)
+            accepts_mdm = "multi_doc_mode" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_mdm = False
+        if accepts_mdm:
+            kwargs["multi_doc_mode"] = bool(cached_entry.multi_doc_mode)
+    return workflow.run(**kwargs)
 
 
 def resolve_retriever_doc_scores(
@@ -748,7 +810,8 @@ def extract_layer_b_pack_result(
     *,
     retriever_doc_scores: Mapping[str, float] | None = None,
     prompt_fed_doc_ids: Sequence[str] | None = None,
-    include_caveats: bool = True,
+    multi_doc_mode: bool = False,
+    include_caveats: bool = False,
 ) -> tuple[bool, str, list[str], str]:
     """Extracts (abstained, answer_text, document_ids, synthesis_mode) from workflow output."""
     from context_scout.schemas.contracts import (
@@ -798,6 +861,7 @@ def extract_layer_b_pack_result(
             ),
             retriever_doc_scores=retriever_doc_scores,
             prompt_fed_doc_ids=prompt_fed_doc_ids,
+            multi_doc_mode=multi_doc_mode,
         )
         parts = [
             brief_obj.executive_summary,
@@ -815,6 +879,7 @@ def extract_layer_b_pack_result(
             supporting_doc_ids=supporting_doc_ids,
             retriever_doc_scores=retriever_doc_scores,
             prompt_fed_doc_ids=prompt_fed_doc_ids,
+            multi_doc_mode=multi_doc_mode,
         )
         ans_text = " ".join(c.verbatim_quote for c in res.supporting_doc_citations[:4])
     return False, ans_text, doc_ids, synthesis_mode
