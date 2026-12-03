@@ -423,7 +423,7 @@ def evaluate_answers_official_rubric(
                     correct = 1
                     completeness = 1.0
                     doc_recall: float | None = None
-                    extra_docs = 0
+                    extra_docs = len(cand_docs)
                 elif _is_pure_null_abstain_question(q):
                     explicit_insuff = _is_explicit_insufficient_info(cand_ans)
                     correct = 1 if explicit_insuff else 0
@@ -433,7 +433,7 @@ def evaluate_answers_official_rubric(
                 else:
                     correct, completeness, _ = active_judge(q, cand_ans)
                     doc_recall = None
-                    extra_docs = 0 if correct == 1 else len(cand_docs)
+                    extra_docs = len(cand_docs)
             elif abstained:
                 correct = 0
                 completeness = 0.0

@@ -31,7 +31,7 @@ MULTIHOP_CATEGORIES: tuple[str, ...] = (
 )
 DEFAULT_EXPORT_DOC_RELEVANCE_FLOOR = 0.35
 DEFAULT_EXPORT_DOC_RELATIVE_FLOOR = 0.55
-DEFAULT_EXPORT_DOC_MAX_WITH_SCORES = 4
+DEFAULT_EXPORT_DOC_MAX_WITH_SCORES = 12
 DEFAULT_EXPORT_DOC_MAX_FALLBACK = 3
 
 _FACT_STOPWORDS: frozenset[str] = frozenset(
@@ -353,6 +353,7 @@ def select_export_document_ids(
     verified_citation_doc_ids: Sequence[str],
     supporting_doc_ids: Sequence[str],
     retriever_doc_scores: Mapping[str, float] | None = None,
+    prompt_fed_doc_ids: Sequence[str] | None = None,
     relevance_floor: float = DEFAULT_EXPORT_DOC_RELEVANCE_FLOOR,
     relative_floor_ratio: float = DEFAULT_EXPORT_DOC_RELATIVE_FLOOR,
     max_docs_with_scores: int = DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
@@ -364,21 +365,23 @@ def select_export_document_ids(
 
     verified = list(dict.fromkeys(str(d).strip() for d in verified_citation_doc_ids if str(d)))
     supporting = list(dict.fromkeys(str(d).strip() for d in supporting_doc_ids if str(d)))
+    prompt_fed = list(dict.fromkeys(str(d).strip() for d in (prompt_fed_doc_ids or ()) if str(d)))
     out: list[str] = list(verified)
     seen = set(out)
 
     if retriever_doc_scores:
+        allowed_fed = set(supporting) | set(prompt_fed) if prompt_fed else None
         valid_scores = {
             str(did).strip(): float(sc)
             for did, sc in retriever_doc_scores.items()
-            if str(did).strip()
+            if str(did).strip() and (allowed_fed is None or str(did).strip() in allowed_fed)
         }
         if valid_scores:
             top_score = max(valid_scores.values())
             threshold = max(relevance_floor, relative_floor_ratio * top_score)
             cap = max(max_docs_with_scores, len(verified))
             supporting_set = set(supporting)
-            candidate_pool = list(dict.fromkeys([*supporting, *valid_scores]))
+            candidate_pool = list(dict.fromkeys([*supporting, *prompt_fed, *valid_scores]))
             ranked_candidates = sorted(
                 candidate_pool,
                 key=lambda did: (valid_scores.get(did, -1.0), 1 if did in supporting_set else 0),
@@ -403,6 +406,34 @@ def select_export_document_ids(
             out.append(did)
             seen.add(did)
     return out
+
+
+def resolve_retriever_doc_scores(
+    res: Any,
+    *,
+    cached_entry: CachedLayerAEntry | None = None,
+    local_client: Any = None,
+) -> dict[str, float] | None:
+    """Reads retriever_doc_scores from returned pack/brief first, then cache/legacy fallback."""
+    pack_scores = getattr(res, "retriever_doc_scores", None)
+    if isinstance(pack_scores, Mapping) and pack_scores:
+        return {str(k): float(v) for k, v in pack_scores.items() if str(k).strip()}
+
+    brief_obj = getattr(res, "domain_knowledge_brief", None)
+    brief_scores = (
+        getattr(brief_obj, "retriever_doc_scores", None) if brief_obj is not None else None
+    )
+    if isinstance(brief_scores, Mapping) and brief_scores:
+        return {str(k): float(v) for k, v in brief_scores.items() if str(k).strip()}
+
+    if cached_entry is not None and cached_entry.doc_scores:
+        return {str(k): float(v) for k, v in cached_entry.doc_scores.items() if str(k).strip()}
+
+    if brief_obj is not None and local_client is not None:
+        legacy_scores = getattr(local_client, "_last_doc_scores", None)
+        if isinstance(legacy_scores, Mapping) and legacy_scores:
+            return {str(k): float(v) for k, v in legacy_scores.items() if str(k).strip()}
+    return None
 
 
 def build_agentic_doc_retriever(
@@ -658,10 +689,34 @@ def build_bench_workflow(
     return workflow, resolved_lora_path, lora_enabled
 
 
+@dataclass
+class AgenticFailureTracker:
+    """Tracks AgenticRetrievalResult failure counters so silent degradation is surfaced."""
+
+    planner_failures: int = 0
+    gap_failures: int = 0
+    reranker_failures: int = 0
+
+    def record(self, result: Any) -> None:
+        self.planner_failures += int(getattr(result, "planner_failures", 0) or 0)
+        self.gap_failures += int(getattr(result, "gap_failures", 0) or 0)
+        self.reranker_failures += int(getattr(result, "reranker_failures", 0) or 0)
+
+    def to_dict(self) -> dict[str, int]:
+        total = self.planner_failures + self.gap_failures + self.reranker_failures
+        return {
+            "planner_failures": self.planner_failures,
+            "gap_failures": self.gap_failures,
+            "reranker_failures": self.reranker_failures,
+            "total_failures": total,
+        }
+
+
 def extract_layer_b_pack_result(
     res: Any,
     *,
     retriever_doc_scores: Mapping[str, float] | None = None,
+    prompt_fed_doc_ids: Sequence[str] | None = None,
     include_caveats: bool = True,
 ) -> tuple[bool, str, list[str], str]:
     """Extracts (abstained, answer_text, document_ids, synthesis_mode) from workflow output."""
@@ -711,6 +766,7 @@ def extract_layer_b_pack_result(
                 else list(dict.fromkeys([*verified_docs, *supporting_doc_ids]))
             ),
             retriever_doc_scores=retriever_doc_scores,
+            prompt_fed_doc_ids=prompt_fed_doc_ids,
         )
         parts = [
             brief_obj.executive_summary,
@@ -727,6 +783,7 @@ def extract_layer_b_pack_result(
             verified_citation_doc_ids=[],
             supporting_doc_ids=supporting_doc_ids,
             retriever_doc_scores=retriever_doc_scores,
+            prompt_fed_doc_ids=prompt_fed_doc_ids,
         )
         ans_text = " ".join(c.verbatim_quote for c in res.supporting_doc_citations[:4])
     return False, ans_text, doc_ids, synthesis_mode
