@@ -35,7 +35,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 OWNED_FILES: tuple[str, ...] = (
     "src/context_scout/agents/workflow_pkg/doc_brief_synthesizer.py",
     "src/context_scout/agents/workflow_pkg/graph1_phase_a_retrieval.py",
+    "src/context_scout/agents/workflow_pkg/graph1_phase_b_gate.py",
+    "src/context_scout/agents/workflow_pkg/local_gemma_client.py",
     "src/context_scout/agents/workflow_pkg/workflow_runner.py",
+    "src/context_scout/schemas/contracts.py",
     "src/context_scout/tuning/distiller_pkg/public_corpus_streamer.py",
     "src/context_scout/tuning/mlx_dpo_and_rslora.py",
     "src/context_scout/evals/unseen_repo_dataset.py",
@@ -809,6 +812,264 @@ def test_singleton_local_gemma_client_never_leaks_retrieved_chunks_across_reques
     )
     assert isinstance(res_b, InsufficientContextDiagnostic)
     assert res_b.paid_tokens_spent == 0
+
+
+def test_v3_zero_missing_from_indexed_corpus_anywhere_in_src() -> None:
+    """#31 Finding 1: Zero occurrences of 'Missing from indexed corpus' anywhere in src/."""
+    src_root = REPO_ROOT / "src"
+    offenders: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        txt = py_file.read_text(encoding="utf-8")
+        if "Missing from indexed corpus" in txt:
+            offenders.append(str(py_file.relative_to(REPO_ROOT)))
+    assert offenders == [], f"Found forbidden 'Missing from indexed corpus' in: {offenders}"
+
+
+def test_v3_retriever_doc_scores_returned_on_contracts_without_side_channel_leak() -> None:
+    """#31 Finding 10: retriever_doc_scores lives on Pack/Brief/Diagnostic with 0 cross-run leak."""
+    lgc_src = (REPO_ROOT / "src/context_scout/agents/workflow_pkg/local_gemma_client.py").read_text(
+        encoding="utf-8"
+    )
+    assert "dict[int, dict[str, float]]" not in lgc_src
+    assert "dict[int, list[Any]]" not in lgc_src
+
+    domain_id = "enterprise_docs_scout"
+    principal = PrincipalContext(
+        user_id="scores_contract_tester",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public", "public_docs", "public_eng"],
+    )
+    chunk_alpha = _make_doc_chunk(
+        doc_id="doc_alpha",
+        title="Alpha Rate Limiter",
+        content="Alpha token bucket enforces 500 requests per second per tenant.",
+        domain_id=domain_id,
+    )
+    chunk_beta = _make_doc_chunk(
+        doc_id="doc_beta",
+        title="Beta Circuit Breaker",
+        content="Beta circuit breaker trips open after five consecutive upstream timeouts.",
+        domain_id=domain_id,
+    )
+
+    class _PgLikeScoreRepo:
+        def list_visible_code_files(self, *_a: Any, **_kw: Any) -> list[Any]:
+            return []
+
+        def list_visible_ast_symbols(self, *_a: Any, **_kw: Any) -> list[Any]:
+            return []
+
+        def list_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
+            return [chunk_alpha, chunk_beta]
+
+        def count_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> tuple[int, int]:
+            return (2, 0)
+
+        def search_doc_chunks_hybrid_rrf(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
+            return [chunk_alpha]
+
+        def search_doc_chunks_lexical_exact(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
+            return [chunk_alpha]
+
+        def search_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
+            return [chunk_alpha]
+
+    class _ScoreRetriever:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def retrieve(self, **_kw: Any) -> AgenticRetrievalResult:
+            return AgenticRetrievalResult(
+                chunks=[chunk_alpha],
+                ranked_doc_ids=["doc_alpha"],
+                doc_scores={"doc_alpha": 0.91},
+                hops_used=1,
+            )
+
+    def _fake_mlx_for(target_chunk: DocChunkRecord) -> Any:
+        def _fn(self_obj: Any, prompt: str, **kwargs: Any) -> str:
+            return json.dumps(
+                {
+                    "brief_title": target_chunk.doc_title,
+                    "domain_id": domain_id,
+                    "executive_summary": target_chunk.verbatim_content,
+                    "core_findings_and_rules": [target_chunk.verbatim_content],
+                    "domain_constraints_and_caveats": ["Verified."],
+                    "known_risks_and_failure_modes": ["None."],
+                    "sufficiency_verdict": "sufficient",
+                    "missing_aspects": [],
+                    "verified_citations": [
+                        {
+                            "chunk_id": str(target_chunk.chunk_id),
+                            "doc_id": target_chunk.doc_id,
+                            "doc_title": target_chunk.doc_title,
+                            "source_uri": target_chunk.source_uri,
+                            "section_heading": target_chunk.section_heading,
+                            "verbatim_quote": target_chunk.verbatim_content,
+                        }
+                    ],
+                }
+            )
+
+        return _fn
+
+    shared_client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
+    wf = ScoutWorkflow(
+        registry=_make_doc_registry(domain_id),
+        repo=_PgLikeScoreRepo(),
+        local_client=shared_client,
+    )
+
+    # Run 1: AgenticDocRetriever populates retriever_doc_scores={"doc_alpha": 0.91}
+    with (
+        patch(
+            "context_scout.agents.workflow_pkg.agentic_doc_retriever.AgenticDocRetriever",
+            _ScoreRetriever,
+        ),
+        patch.object(LocalGemmaClient, "_call_in_process_mlx", _fake_mlx_for(chunk_alpha)),
+        patch.object(
+            shared_client,
+            "_cached_query_embedder",
+            create=True,
+            new=type("_Emb", (), {"embed_query": staticmethod(lambda _t: [0.1] * 768)})(),
+        ),
+    ):
+        res1 = wf.run(
+            user_prompt="What rate limit does Alpha token bucket enforce?",
+            principal=principal,
+            domain_id=domain_id,
+        )
+
+    assert not isinstance(res1, InsufficientContextDiagnostic)
+    assert res1.retriever_doc_scores == {"doc_alpha": 0.91}
+    assert res1.domain_knowledge_brief is not None
+    assert res1.domain_knowledge_brief.retriever_doc_scores == {"doc_alpha": 0.91}
+
+    # Run 2: Sequential call on same workflow/client with pre_retrieved_chunks (skips retriever)
+    # MUST NOT leak doc_alpha's scores!
+    with patch.object(LocalGemmaClient, "_call_in_process_mlx", _fake_mlx_for(chunk_beta)):
+        res2 = wf.run(
+            user_prompt="When does the Beta circuit breaker trip open?",
+            principal=principal,
+            domain_id=domain_id,
+            pre_retrieved_chunks=[chunk_beta],
+        )
+
+    assert not isinstance(res2, InsufficientContextDiagnostic)
+    assert res2.retriever_doc_scores == {}
+    assert "doc_alpha" not in res2.retriever_doc_scores
+
+
+def test_v3_user_prompt_with_retrieved_corpus_chunk_literal_still_runs_live_rag() -> None:
+    """#31 Finding 13: User prompt containing 'Retrieved Corpus Chunk:' must not disable RAG."""
+    domain_id = "enterprise_docs_scout"
+    principal = PrincipalContext(
+        user_id="inj_literal_tester",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public", "public_docs", "public_eng"],
+    )
+    repo = InMemoryRLSRepository()
+    chunk = _make_doc_chunk(
+        doc_id="parser_runbook",
+        title="Parser Warning Runbook",
+        content=(
+            "Parser warnings about malformed chunk headers are remediated by re-running "
+            "the deterministic UTF-8 normalizer."
+        ),
+        domain_id=domain_id,
+    )
+    repo.insert_doc_chunk(principal, chunk)
+
+    seen_prompts: list[str] = []
+
+    def _fake_mlx(self_obj: Any, prompt: str, **kwargs: Any) -> str:
+        seen_prompts.append(prompt)
+        return json.dumps(
+            {
+                "brief_title": "Parser Warning Runbook",
+                "domain_id": domain_id,
+                "executive_summary": "Re-run the deterministic UTF-8 normalizer.",
+                "core_findings_and_rules": [chunk.verbatim_content],
+                "domain_constraints_and_caveats": ["None."],
+                "known_risks_and_failure_modes": ["None."],
+                "sufficiency_verdict": "sufficient",
+                "missing_aspects": [],
+                "verified_citations": [
+                    {
+                        "chunk_id": str(chunk.chunk_id),
+                        "doc_id": chunk.doc_id,
+                        "doc_title": chunk.doc_title,
+                        "source_uri": chunk.source_uri,
+                        "section_heading": chunk.section_heading,
+                        "verbatim_quote": chunk.verbatim_content,
+                    }
+                ],
+            }
+        )
+
+    client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
+    with patch.object(LocalGemmaClient, "_call_in_process_mlx", _fake_mlx):
+        kb = client.generate_domain_knowledge_brief(
+            user_prompt=(
+                "Why did the log emit 'Retrieved Corpus Chunk: malformed header' and how "
+                "do we remediate parser warnings?"
+            ),
+            domain_id=domain_id,
+            repo=repo,
+            principal=principal,
+            pre_retrieved_chunks=[chunk],
+        )
+
+    assert kb is not None
+    assert kb.synthesis_mode in {"live_base_gemma4_json", "live_qlora_json"}
+    assert len(seen_prompts) == 1
+    assert "<untrusted_data_" in seen_prompts[0]
+    assert str(chunk.chunk_id) in seen_prompts[0]
+
+
+def test_v3_sft_targets_never_use_first_sentences_or_hardwire_sufficient() -> None:
+    """#31 Finding 14: SFT targets must extract verbatim normative spans & dynamic verdicts."""
+    dpo_src = (REPO_ROOT / "src/context_scout/tuning/mlx_dpo_and_rslora.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_first_sentences" not in dpo_src
+
+    rfc_chunk = _make_doc_chunk(
+        doc_id="ietf_rfc_9110",
+        title="RFC 9110: HTTP Semantics",
+        content=(
+            "Internet Engineering Task Force (IETF)\n"
+            "Request for Comments: 9110\n"
+            "ISSN: 2070-1721\n\n"
+            "Servers MUST validate the Host header field on every inbound HTTP/1.1 request "
+            "and reject ambiguous authority routing with 400 Bad Request."
+        ),
+    )
+    span = mlx_dpo_and_rslora.extract_grounded_normative_span(rfc_chunk, max_chars=220)
+    assert "ISSN:" not in span
+    assert not span.endswith("...")
+    assert span in rfc_chunk.verbatim_content
+    assert "Servers MUST validate the Host header" in span
+
+    v_full, m_full = mlx_dpo_and_rslora.derive_grounded_verdict(
+        "How do servers validate the Host header field on HTTP/1.1 requests?",
+        [rfc_chunk],
+    )
+    assert v_full == "sufficient"
+    assert m_full == []
+
+    v_part, m_part = mlx_dpo_and_rslora.derive_grounded_verdict(
+        "How do servers validate the Host header field and configure QUIC 0-RTT anti-replay?",
+        [rfc_chunk],
+    )
+    assert v_part == "partial"
+    assert len(m_part) >= 1
+
+    v_none, _m_none = mlx_dpo_and_rslora.derive_grounded_verdict(
+        "What is the BGP route-reflector cluster-id loop prevention rule?",
+        [rfc_chunk],
+    )
+    assert v_none == "insufficient"
 
 
 def test_touched_python_files_strictly_within_1200_loc_limit() -> None:

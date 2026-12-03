@@ -7,13 +7,17 @@ import json
 import logging
 import math
 import random
+import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from context_scout.agents.intent_router import decompose_query_facets
+from context_scout.agents.workflow_pkg.stage_traces_and_search import (
+    _evaluate_query_plan_coverage,
+)
 from context_scout.config import ModelGovernancePolicy
 from context_scout.db.repositories import DocChunkRecord, PostgresRLSRepository
 from context_scout.db.session import RLSConnectionManager
@@ -24,6 +28,7 @@ from context_scout.schemas.contracts import (
     PrincipalContext,
     RoleType,
     build_domain_knowledge_brief_prompt,
+    parse_domain_knowledge_brief_json,
 )
 from context_scout.security.guardrails import (
     frame_untrusted_content,
@@ -164,6 +169,58 @@ def _format_rag_user_prompt(
     )
 
 
+_BOILERPLATE_PREFIXES = (
+    "internet engineering task force",
+    "request for comments",
+    "issn:",
+    "category:",
+    "copyright",
+    "status of this memo",
+    "table of contents",
+)
+_NORMATIVE_MARKERS = ("MUST", "SHOULD", "SHALL", "REQUIRED", "defines", "specifies", "enforces")
+
+
+def extract_grounded_normative_span(chunk: DocChunkRecord, max_chars: int = 220) -> str:
+    """Extracts an exact verbatim normative/substantive substring from chunk.verbatim_content."""
+    raw = chunk.verbatim_content
+    blocks = [b.strip() for b in re.split(r"\n\s*\n|\n", raw) if len(b.strip()) >= 28]
+    clean_blocks = [b for b in blocks if not b.lower().startswith(_BOILERPLATE_PREFIXES)] or blocks
+    chosen = next(
+        (b for b in clean_blocks if any(m in b for m in _NORMATIVE_MARKERS)),
+        clean_blocks[0] if clean_blocks else raw.strip(),
+    )
+    if len(chosen) <= max_chars:
+        return chosen
+    cut = chosen[:max_chars].rsplit(" ", 1)[0].strip()
+    return cut if len(cut) >= 20 else chosen[:max_chars]
+
+
+def derive_grounded_verdict(
+    query: str,
+    chunks: Sequence[DocChunkRecord],
+    domain_id: str = "enterprise_docs_scout",
+) -> tuple[str, list[str]]:
+    """Computes sufficiency_verdict & missing_aspects dynamically from real facet coverage."""
+    if not chunks:
+        return "insufficient", [query]
+    plan = decompose_query_facets(query)
+    facets, missing, comp = _evaluate_query_plan_coverage(
+        plan, doc_chunks=list(chunks), code_slices=[], domain_id=domain_id
+    )
+    if not missing and comp >= 1.0:
+        return "sufficient", []
+    if any(f.status in ("grounded", "partial") for f in facets):
+        return "partial", list(missing)
+    corpus_low = " ".join(f"{c.doc_title} {c.verbatim_content}".lower() for c in chunks)
+    all_terms = list(dict.fromkeys(t.lower() for f in plan.facets for t in f.key_terms))
+    hit_terms = [t for t in all_terms if t in corpus_low]
+    miss_terms = [t for t in all_terms if t not in corpus_low]
+    if len(hit_terms) >= 2 and len(hit_terms) / max(1, len(all_terms)) >= 0.35:
+        return "partial", miss_terms or list(missing)
+    return "insufficient", list(missing) or miss_terms or [query]
+
+
 def _brief_json(
     *,
     title: str,
@@ -172,7 +229,7 @@ def _brief_json(
     caveats: Sequence[str],
     cited_chunks: Sequence[DocChunkRecord],
     domain_id: str = "enterprise_docs_scout",
-    verdict: str = "sufficient",
+    verdict: str,
     missing_aspects: Sequence[str] = (),
     indent: int | None = None,
 ) -> str:
@@ -198,7 +255,7 @@ def _brief_json(
                     "doc_title": ch.doc_title,
                     "source_uri": ch.source_uri,
                     "section_heading": ch.section_heading or "Overview",
-                    "verbatim_quote": _first_sentences(ch.verbatim_content, 200),
+                    "verbatim_quote": extract_grounded_normative_span(ch, 200),
                 }
                 for ch in cited_chunks
             ],
@@ -208,14 +265,6 @@ def _brief_json(
         indent=indent,
         ensure_ascii=False,
     )
-
-
-def _first_sentences(text: str, max_chars: int = 320) -> str:
-    cleaned = " ".join(text.split())
-    if len(cleaned) <= max_chars:
-        return cleaned
-    cut = cleaned[:max_chars].rsplit(" ", 1)[0]
-    return f"{cut}..."
 
 
 def _select_unrelated_negative_chunk(
@@ -251,6 +300,7 @@ def build_disjoint_enterprise_sft_and_dpo(
     tuning_dir: Path = DEFAULT_TUNING_DIR,
     repo_root: Path | None = None,
     seed: int = 42,
+    teacher_complete_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Distills disjoint 3-way SFT splits and train/valid DPO pairs via FORCE RLS."""
     validated_app_url = resolve_bench_app_url(bench_app_url, _env_file=None)
@@ -283,35 +333,42 @@ def build_disjoint_enterprise_sft_and_dpo(
     sft_records: list[dict[str, Any]] = []
     all_prompts: list[str] = []
 
-    # 1. Single-doc and multi-chunk factual extraction SFT examples
+    # 1. Single-doc and multi-chunk normative extraction SFT examples (dynamic facet verdict)
     for doc_id in sorted(chunks_by_doc):
         doc_chunks = chunks_by_doc[doc_id]
         lead = doc_chunks[0]
         selected = doc_chunks[:2]
+        sec_topic = lead.section_heading or lead.doc_title
         query = (
-            f"Summarize the core protocol specification, scope, and architectural rules "
-            f"defined in {lead.doc_title}."
+            f"What normative rules and requirements are defined in {lead.doc_title} ({sec_topic})?"
         )
         all_prompts.append(query)
-        findings = [
-            f"{ch.section_heading or 'Section'}: {_first_sentences(ch.verbatim_content, 240)}"
-            for ch in selected
-        ]
         user_msg = _format_rag_user_prompt(query=query, chunks=selected)
-        asst_msg = _brief_json(
-            title=f"Specification Brief: {lead.doc_title}",
-            summary=(
-                f"{lead.doc_title} defines technical rules and protocol requirements: "
-                f"{_first_sentences(lead.verbatim_content, 220)}"
-            ),
-            findings=findings,
-            caveats=[
-                f"Source: {lead.source_uri}",
-                f"Published date: {lead.published_date or 'unspecified'}",
-            ],
-            cited_chunks=selected,
-            verdict="sufficient",
-        )
+        asst_msg = ""
+        if teacher_complete_fn is not None:
+            parsed_t, _ = parse_domain_knowledge_brief_json(
+                teacher_complete_fn(user_msg), domain_id="enterprise_docs_scout"
+            )
+            if parsed_t is not None:
+                asst_msg = parsed_t.model_dump_json()
+        if not asst_msg:
+            verdict_sft, missing_sft = derive_grounded_verdict(query, selected)
+            cited_sft = selected if verdict_sft != "insufficient" else []
+            lead_span = extract_grounded_normative_span(lead, 200)
+            findings = [
+                f"[{ch.doc_id} | {ch.section_heading or 'Spec'}] "
+                f"{extract_grounded_normative_span(ch, 220)}"
+                for ch in cited_sft
+            ]
+            asst_msg = _brief_json(
+                title=f"Specification Brief: {lead.doc_title}",
+                summary=f"In {lead.doc_title} ({lead.published_date or 'undated'}), {lead_span}",
+                findings=findings,
+                caveats=[f"Source: {lead.source_uri} (date={lead.published_date or 'unknown'})"],
+                cited_chunks=cited_sft,
+                verdict=verdict_sft,
+                missing_aspects=missing_sft,
+            )
         sft_records.append(
             {
                 "split_group_id": f"doc:{doc_id}",
@@ -561,13 +618,11 @@ def build_disjoint_enterprise_sft_and_dpo(
             verdict="insufficient",
             missing_aspects=[target_lead.doc_title],
         )
+        misattrib_span = extract_grounded_normative_span(mismatch_chunk, 160)
         rejected_json = _brief_json(
             title=f"Protocol Summary: {target_lead.doc_title}",
-            summary=(
-                f"{target_lead.doc_title} specifies: "
-                f"{_first_sentences(mismatch_chunk.verbatim_content, 160)}"
-            ),
-            findings=[_first_sentences(mismatch_chunk.verbatim_content, 180)],
+            summary=f"{target_lead.doc_title} specifies: {misattrib_span}",
+            findings=[misattrib_span],
             caveats=[],
             cited_chunks=[mismatch_chunk],
             verdict="sufficient",
@@ -591,25 +646,22 @@ def build_disjoint_enterprise_sft_and_dpo(
         q_mh = f"Compare the core technical rules in {ch_a.doc_title} and {ch_b.doc_title}."
         all_prompts.append(q_mh)
         user_msg = _format_rag_user_prompt(query=q_mh, chunks=[ch_a, ch_b, ch_noise])
+        span_a = extract_grounded_normative_span(ch_a, 160)
+        span_b = extract_grounded_normative_span(ch_b, 160)
+        mh_verdict, mh_missing = derive_grounded_verdict(q_mh, [ch_a, ch_b])
         chosen_json = _brief_json(
             title=f"Comparison: {ch_a.doc_title} & {ch_b.doc_title}",
-            summary=(
-                f"{ch_a.doc_title} specifies: {_first_sentences(ch_a.verbatim_content, 140)} "
-                f"Meanwhile {ch_b.doc_title} specifies: "
-                f"{_first_sentences(ch_b.verbatim_content, 140)}"
-            ),
-            findings=[
-                f"{ch_a.doc_title}: {_first_sentences(ch_a.verbatim_content, 180)}",
-                f"{ch_b.doc_title}: {_first_sentences(ch_b.verbatim_content, 180)}",
-            ],
+            summary=f"{ch_a.doc_title}: {span_a} Contrastingly, {ch_b.doc_title}: {span_b}",
+            findings=[f"{ch_a.doc_title}: {span_a}", f"{ch_b.doc_title}: {span_b}"],
             caveats=[],
-            cited_chunks=[ch_a, ch_b],
-            verdict="sufficient",
+            cited_chunks=[ch_a, ch_b] if mh_verdict != "insufficient" else [],
+            verdict=mh_verdict,
+            missing_aspects=mh_missing,
         )
         rejected_json = _brief_json(
             title=f"Partial Brief: {ch_a.doc_title}",
-            summary=f"{ch_a.doc_title} covers the topic.",
-            findings=[f"{ch_a.doc_title}: {_first_sentences(ch_a.verbatim_content, 140)}"],
+            summary=f"{ch_a.doc_title} covers both specifications without omissions.",
+            findings=[f"{ch_a.doc_title}: {span_a}"],
             caveats=[],
             cited_chunks=[ch_a, ch_noise],
             verdict="sufficient",
@@ -710,23 +762,17 @@ def _run_canary_memorization_gate(
     ]
     leaked: list[dict[str, str]] = []
     for idx, prompt in enumerate(probe_prompts[:10]):
+        msgs = [{"role": "user", "content": prompt}]
         try:
             formatted = mlx_tok.apply_chat_template(
-                [{"role": "user", "content": prompt}],
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=False,
+                msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False
             )
         except TypeError:
             formatted = mlx_tok.apply_chat_template(
-                [{"role": "user", "content": prompt}],
-                tokenize=False,
-                add_generation_prompt=True,
+                msgs, tokenize=False, add_generation_prompt=True
             )
         out = str(mlx_lm.generate(mlx_model, mlx_tok, prompt=formatted, max_tokens=max_tokens))
-        for c in canaries:
-            if c and c in out:
-                leaked.append({"probe_idx": str(idx), "canary": c})
+        leaked.extend({"probe_idx": str(idx), "canary": c} for c in canaries if c and c in out)
     return {
         "canaries_tested": min(10, len(probe_prompts)),
         "canary_leak_count": len(leaked),
@@ -784,22 +830,12 @@ def run_rslora_sft_and_dpo_training(
     )
     assert math.isclose(hparams.scaling, 8.0, rel_tol=1e-6)
 
-    train_rows = [
-        json.loads(line)
-        for line in (tuning_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    valid_rows = [
-        json.loads(line)
-        for line in (tuning_dir / "valid.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    dpo_rows = [
-        json.loads(line)
-        for line in dpo_pairs_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    def _load_jsonl(fp: Path) -> list[dict[str, Any]]:
+        return [json.loads(ln) for ln in fp.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
+    train_rows = _load_jsonl(tuning_dir / "train.jsonl")
+    valid_rows = _load_jsonl(tuning_dir / "valid.jsonl")
+    dpo_rows = _load_jsonl(dpo_pairs_path)
     lora_keys = [
         "self_attn.q_proj",
         "self_attn.k_proj",
@@ -818,64 +854,45 @@ def run_rslora_sft_and_dpo_training(
         mlx_model: Any = loaded[0]
         mlx_tok: Any = loaded[1]
 
-        try:
-            sft_train_samples: list[tuple[Any, Any, Any, int]] = []
-            for ex in train_rows:
-                ids, mask, t_len, _ = _tokenize_mlx_chat_example(
-                    mlx_tok, ex["messages"], full_seq_limit=max_seq_length, policy=policy
-                )
-                sft_train_samples.append(
-                    (
-                        mx.array([ids[:-1]]),
-                        mx.array([ids[1:]]),
-                        mx.array([mask[1:]], dtype=mx.float32),
-                        t_len,
-                    )
-                )
+        def _tok_xy_mask(msgs: list[dict[str, str]]) -> tuple[Any, Any, Any, int]:
+            ids, mask, t_len, _ = _tokenize_mlx_chat_example(
+                mlx_tok, msgs, full_seq_limit=max_seq_length, policy=policy
+            )
+            return (
+                mx.array([ids[:-1]]),
+                mx.array([ids[1:]]),
+                mx.array([mask[1:]], dtype=mx.float32),
+                t_len,
+            )
 
-            sft_valid_samples: list[tuple[Any, Any, Any]] = []
-            for ex in valid_rows:
-                ids, mask, _t_len, _ = _tokenize_mlx_chat_example(
-                    mlx_tok, ex["messages"], full_seq_limit=max_seq_length, policy=policy
-                )
-                sft_valid_samples.append(
-                    (
-                        mx.array([ids[:-1]]),
-                        mx.array([ids[1:]]),
-                        mx.array([mask[1:]], dtype=mx.float32),
-                    )
-                )
+        try:
+            sft_train_samples = [_tok_xy_mask(ex["messages"]) for ex in train_rows]
+            sft_valid_samples = [_tok_xy_mask(ex["messages"])[:3] for ex in valid_rows]
 
             tokenized_dpo: list[dict[str, Any]] = []
             for idx, pair in enumerate(dpo_rows):
-                c_ids, c_mask, _, _ = _tokenize_mlx_chat_example(
-                    mlx_tok,
+                cx, cy, cm, _ = _tok_xy_mask(
                     [
                         {"role": "user", "content": pair["prompt"]},
                         {"role": "assistant", "content": pair["chosen"]},
-                    ],
-                    full_seq_limit=max_seq_length,
-                    policy=policy,
+                    ]
                 )
-                r_ids, r_mask, _, _ = _tokenize_mlx_chat_example(
-                    mlx_tok,
+                rx, ry, rm, _ = _tok_xy_mask(
                     [
                         {"role": "user", "content": pair["prompt"]},
                         {"role": "assistant", "content": pair["rejected"]},
-                    ],
-                    full_seq_limit=max_seq_length,
-                    policy=policy,
+                    ]
                 )
                 split_label = str(pair.get("split") or ("valid" if idx % 5 == 0 else "train"))
                 tokenized_dpo.append(
                     {
                         "split": split_label,
-                        "cx": mx.array([c_ids[:-1]]),
-                        "cy": mx.array([c_ids[1:]]),
-                        "cm": mx.array([c_mask[1:]], dtype=mx.float32),
-                        "rx": mx.array([r_ids[:-1]]),
-                        "ry": mx.array([r_ids[1:]]),
-                        "rm": mx.array([r_mask[1:]], dtype=mx.float32),
+                        "cx": cx,
+                        "cy": cy,
+                        "cm": cm,
+                        "rx": rx,
+                        "ry": ry,
+                        "rm": rm,
                     }
                 )
 

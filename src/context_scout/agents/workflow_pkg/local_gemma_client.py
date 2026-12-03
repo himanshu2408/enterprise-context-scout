@@ -8,6 +8,7 @@ import re
 import urllib.error
 import urllib.request
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -58,11 +59,11 @@ from context_scout.security.guardrails import (
 
 logger = logging.getLogger(__name__)
 
-_CLIENT_LAST_RETRIEVED_CHUNKS: ContextVar[dict[int, list[Any]] | None] = ContextVar(
-    "context_scout_client_last_retrieved_chunks", default=None
-)
-_CLIENT_LAST_DOC_SCORES: ContextVar[dict[int, dict[str, float]] | None] = ContextVar(
-    "context_scout_client_last_doc_scores", default=None
+_CLIENT_LAST_RETRIEVED_CHUNKS: ContextVar[
+    tuple[weakref.ReferenceType[Any], tuple[Any, ...]] | None
+] = ContextVar("context_scout_client_last_retrieved_chunks", default=None)
+_CLIENT_LAST_DOC_SCORES: ContextVar[tuple[weakref.ReferenceType[Any], dict[str, float]] | None] = (
+    ContextVar("context_scout_client_last_doc_scores", default=None)
 )
 
 
@@ -169,23 +170,25 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
 
     @property
     def _last_retrieved_chunks(self) -> list[Any]:
-        return list((_CLIENT_LAST_RETRIEVED_CHUNKS.get() or {}).get(id(self), ()))
+        entry = _CLIENT_LAST_RETRIEVED_CHUNKS.get()
+        if entry is None or entry[0]() is not self:
+            return []
+        return list(entry[1])
 
     @_last_retrieved_chunks.setter
     def _last_retrieved_chunks(self, value: list[Any]) -> None:
-        cur = dict(_CLIENT_LAST_RETRIEVED_CHUNKS.get() or {})
-        cur[id(self)] = list(value)
-        _CLIENT_LAST_RETRIEVED_CHUNKS.set(cur)
+        _CLIENT_LAST_RETRIEVED_CHUNKS.set((weakref.ref(self), tuple(value)))
 
     @property
     def _last_doc_scores(self) -> dict[str, float]:
-        return dict((_CLIENT_LAST_DOC_SCORES.get() or {}).get(id(self), {}))
+        entry = _CLIENT_LAST_DOC_SCORES.get()
+        if entry is None or entry[0]() is not self:
+            return {}
+        return dict(entry[1])
 
     @_last_doc_scores.setter
     def _last_doc_scores(self, value: dict[str, float]) -> None:
-        cur = dict(_CLIENT_LAST_DOC_SCORES.get() or {})
-        cur[id(self)] = dict(value)
-        _CLIENT_LAST_DOC_SCORES.set(cur)
+        _CLIENT_LAST_DOC_SCORES.set((weakref.ref(self), dict(value)))
 
     def _get_domain_manifest(self, domain_id: str | None) -> DomainPackManifest | None:
         if not domain_id:

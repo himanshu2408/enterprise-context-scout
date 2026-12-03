@@ -126,6 +126,7 @@ class Graph1GateMixin:
         hydrated_slices: list[VerbatimCodeSlice] = g1_state["hydrated_slices"]
         supporting_doc_citations = g1_state["supporting_doc_citations"]
         domain_knowledge_brief: DomainKnowledgeBrief | None = g1_state["domain_knowledge_brief"]
+        retriever_doc_scores: dict[str, float] = dict(g1_state.get("retriever_doc_scores") or {})
         conflicts: list[Any] = g1_state["conflicts"]
         conflict_doc_chunks: list[DocChunkRecord] = g1_state["conflict_doc_chunks"]
         s2_trace: StageExecutionTrace = g1_state["s2_trace"]
@@ -226,6 +227,7 @@ class Graph1GateMixin:
                 paid_tokens_spent=0,
                 query_facets=no_ctx_facets,
                 missing_or_unverified_aspects=[f.facet_query for f in no_ctx_plan.facets],
+                retriever_doc_scores=retriever_doc_scores,
                 stage_confidences=no_ctx_confidences,
                 stage_traces=[s1_trace, s2_trace, s3_trace, s4_empty_trace],
             )
@@ -485,14 +487,6 @@ class Graph1GateMixin:
                     domain_knowledge_brief = domain_knowledge_brief.model_copy(
                         update={"synthesis_mode": "degraded_extractive_reranked"}
                     )
-                if (
-                    pack_missing
-                    and "not found" not in domain_knowledge_brief.executive_summary.lower()
-                ):
-                    domain_knowledge_brief.executive_summary = (
-                        f"{domain_knowledge_brief.executive_summary} | "
-                        f"Missing from indexed corpus: {'; '.join(pack_missing)}"
-                    )
                 pack_synth_mode = (
                     "degraded_extractive_reranked"
                     if gpu_degraded
@@ -633,6 +627,7 @@ class Graph1GateMixin:
             )
             diag.query_facets = pack_facets
             diag.missing_or_unverified_aspects = pack_missing
+            diag.retriever_doc_scores = retriever_doc_scores
             diag.stage_confidences = diag_confidences
             diag.stage_traces = [s1_trace, s2_trace, s3_trace, s4_fail_trace]
             run_ctx["result"] = diag
@@ -757,6 +752,7 @@ class Graph1GateMixin:
                 partial_candidate_files=[],
                 failure_check="kill_switch_exploration_breached",
                 paid_tokens_spent=0,
+                retriever_doc_scores=retriever_doc_scores,
             )
             return
 
@@ -820,6 +816,8 @@ class Graph1GateMixin:
             ast_edges=g1_ast_edges,
             symbols_by_id={s.symbol_id: s for s in visible_symbols},
         )
+        if domain_knowledge_brief is not None and not domain_knowledge_brief.retriever_doc_scores:
+            domain_knowledge_brief.retriever_doc_scores = retriever_doc_scores
         pack = ImplementationContextPack(
             trace_id=active_trace_id,
             domain_id=domain_id,
@@ -835,6 +833,7 @@ class Graph1GateMixin:
             query_facets=pack_facets,
             missing_or_unverified_aspects=pack_missing,
             completeness_ratio=pack_completeness,
+            retriever_doc_scores=retriever_doc_scores,
             synthesis_mode=pack_synth_mode,
             graph_executed="graph_1_swe_grep",
             complexity_tier=complexity_tier,
