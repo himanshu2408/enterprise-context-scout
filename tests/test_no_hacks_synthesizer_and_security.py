@@ -94,14 +94,60 @@ def _make_doc_registry(domain_id: str = "enterprise_docs_scout") -> DomainRegist
     return reg
 
 
-def test_bug_a_abstention_with_empty_citations_not_hijacked_to_extractive_fallback() -> None:
-    """Bug A (qst_0481, mh_0291): LLM insufficient verdict with [] citations must abstain at $0."""
-    domain_id = "enterprise_docs_scout"
-    principal = PrincipalContext(
-        user_id="bug_a_tester",
+def _principal(user_id: str) -> PrincipalContext:
+    return PrincipalContext(
+        user_id=user_id,
         role=RoleType.ENGINEER,
         allowed_scopes=["public", "public_docs", "public_eng"],
     )
+
+
+def _cit_dict(
+    chunk: DocChunkRecord,
+    quote: str | None = None,
+    *,
+    chunk_id_override: str | None = None,
+    doc_id_override: str | None = None,
+) -> dict[str, str]:
+    return {
+        "chunk_id": chunk_id_override or str(chunk.chunk_id),
+        "doc_id": doc_id_override or chunk.doc_id,
+        "doc_title": chunk.doc_title,
+        "source_uri": chunk.source_uri,
+        "section_heading": chunk.section_heading,
+        "verbatim_quote": chunk.verbatim_content if quote is None else quote,
+    }
+
+
+def _brief_json(
+    *,
+    domain_id: str = "enterprise_docs_scout",
+    title: str = "Brief",
+    summary: str,
+    rules: list[str],
+    verdict: str = "sufficient",
+    missing: list[str] | None = None,
+    citations: list[dict[str, str]] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "brief_title": title,
+            "domain_id": domain_id,
+            "executive_summary": summary,
+            "core_findings_and_rules": rules,
+            "domain_constraints_and_caveats": ["Scoped."],
+            "known_risks_and_failure_modes": ["None."],
+            "sufficiency_verdict": verdict,
+            "missing_aspects": missing or [],
+            "verified_citations": citations or [],
+        }
+    )
+
+
+def test_bug_a_abstention_with_empty_citations_not_hijacked_to_extractive_fallback() -> None:
+    """Bug A (qst_0481, mh_0291): LLM insufficient verdict with [] citations must abstain at $0."""
+    domain_id = "enterprise_docs_scout"
+    principal = _principal("bug_a_tester")
     repo = InMemoryRLSRepository()
     decoy_chunk = _make_doc_chunk(
         doc_id="fin_gl_overview",
@@ -114,31 +160,21 @@ def test_bug_a_abstention_with_empty_citations_not_hijacked_to_extractive_fallba
     )
     repo.insert_doc_chunk(principal, decoy_chunk)
 
-    abstain_json = json.dumps(
-        {
-            "brief_title": "Insufficient Evidence for GL Mapping Table",
-            "domain_id": domain_id,
-            "executive_summary": (
-                "The retrieved documents state that Finance owns GL tag mapping, "
-                "but the specific GL code mapping table requested is absent."
-            ),
-            "core_findings_and_rules": [
-                "No specific GL code mapping table is present in the indexed corpus."
-            ],
-            "domain_constraints_and_caveats": ["Abstaining due to missing mapping table."],
-            "known_risks_and_failure_modes": ["Cannot fabricate missing GL codes."],
-            "sufficiency_verdict": "insufficient",
-            "missing_aspects": ["Complete GL code mapping table"],
-            "verified_citations": [],
-        }
+    abstain_json = _brief_json(
+        domain_id=domain_id,
+        title="Insufficient Evidence for GL Mapping Table",
+        summary=(
+            "The retrieved documents state that Finance owns GL tag mapping, "
+            "but the specific GL code mapping table requested is absent."
+        ),
+        rules=["No specific GL code mapping table is present in the indexed corpus."],
+        verdict="insufficient",
+        missing=["Complete GL code mapping table"],
+        citations=[],
     )
 
     client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
-    wf = ScoutWorkflow(
-        registry=_make_doc_registry(domain_id),
-        repo=repo,
-        local_client=client,
-    )
+    wf = ScoutWorkflow(registry=_make_doc_registry(domain_id), repo=repo, local_client=client)
     with patch.object(LocalGemmaClient, "_call_in_process_mlx", return_value=abstain_json):
         kb = client.generate_domain_knowledge_brief(
             user_prompt="Provide the complete Finance GL code mapping table for department tags.",
@@ -168,11 +204,7 @@ def test_bug_a_abstention_with_empty_citations_not_hijacked_to_extractive_fallba
 def test_fail_closed_citations_never_keep_ungrounded_or_substitute_extractive() -> None:
     """Synthesizer must drop ungrounded citations and never force completeness_ratio=1.0."""
     domain_id = "enterprise_docs_scout"
-    principal = PrincipalContext(
-        user_id="cit_gate_tester",
-        role=RoleType.ENGINEER,
-        allowed_scopes=["public", "public_docs", "public_eng"],
-    )
+    principal = _principal("cit_gate_tester")
     repo = InMemoryRLSRepository()
     real_chunk = _make_doc_chunk(
         doc_id="traffic_escrow_spec",
@@ -187,27 +219,21 @@ def test_fail_closed_citations_never_keep_ungrounded_or_substitute_extractive() 
     client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
 
     # 1. Insufficient verdict with hallucinated citation must clear verified_citations to []
-    ungrounded_insufficient = json.dumps(
-        {
-            "brief_title": "Insufficient",
-            "domain_id": domain_id,
-            "executive_summary": "Topic not covered in corpus.",
-            "core_findings_and_rules": ["Not covered."],
-            "domain_constraints_and_caveats": ["None."],
-            "known_risks_and_failure_modes": ["None."],
-            "sufficiency_verdict": "insufficient",
-            "missing_aspects": ["quantum photonic router"],
-            "verified_citations": [
-                {
-                    "chunk_id": "00000000-0000-0000-0000-000000000999",
-                    "doc_id": "ghost_doc",
-                    "doc_title": "Ghost",
-                    "source_uri": "https://ghost.invalid",
-                    "section_heading": "Ghost",
-                    "verbatim_quote": "Completely fabricated quote.",
-                }
-            ],
-        }
+    ungrounded_insufficient = _brief_json(
+        domain_id=domain_id,
+        title="Insufficient",
+        summary="Topic not covered in corpus.",
+        rules=["Not covered."],
+        verdict="insufficient",
+        missing=["quantum photonic router"],
+        citations=[
+            _cit_dict(
+                real_chunk,
+                "Completely fabricated quote.",
+                chunk_id_override="00000000-0000-0000-0000-000000000999",
+                doc_id_override="ghost_doc",
+            )
+        ],
     )
     with patch.object(
         LocalGemmaClient, "_call_in_process_mlx", return_value=ungrounded_insufficient
@@ -223,28 +249,21 @@ def test_fail_closed_citations_never_keep_ungrounded_or_substitute_extractive() 
     assert kb_insuff.sufficiency_verdict == "insufficient"
     assert kb_insuff.verified_citations == []
 
-    # 2. Sufficient verdict with ONLY ungrounded citations must NOT substitute extractive citations
-    ungrounded_sufficient = json.dumps(
-        {
-            "brief_title": "Hallucinated Answer",
-            "domain_id": domain_id,
-            "executive_summary": "The release blocker is SmokeRewind.",
-            "core_findings_and_rules": ["SmokeRewind blocks traffic."],
-            "domain_constraints_and_caveats": ["None."],
-            "known_risks_and_failure_modes": ["None."],
-            "sufficiency_verdict": "sufficient",
-            "missing_aspects": [],
-            "verified_citations": [
-                {
-                    "chunk_id": str(real_chunk.chunk_id),
-                    "doc_id": real_chunk.doc_id,
-                    "doc_title": real_chunk.doc_title,
-                    "source_uri": real_chunk.source_uri,
-                    "section_heading": "Specification",
-                    "verbatim_quote": "SmokeRewind blocks ninety nine percent of packets.",
-                }
-            ],
-        }
+    # 2. Sufficient verdict with ONLY unknown chunk_ids must NOT substitute extractive citations
+    ungrounded_sufficient = _brief_json(
+        domain_id=domain_id,
+        title="Hallucinated Answer",
+        summary="The release blocker is SmokeRewind.",
+        rules=["SmokeRewind blocks traffic."],
+        verdict="sufficient",
+        citations=[
+            _cit_dict(
+                real_chunk,
+                "SmokeRewind blocks ninety nine percent of packets.",
+                chunk_id_override="00000000-0000-0000-0000-000000000888",
+                doc_id_override="hallucinated_doc",
+            )
+        ],
     )
     with patch.object(LocalGemmaClient, "_call_in_process_mlx", return_value=ungrounded_sufficient):
         kb_ungrounded = client.generate_domain_knowledge_brief(
@@ -259,33 +278,13 @@ def test_fail_closed_citations_never_keep_ungrounded_or_substitute_extractive() 
     assert kb_ungrounded.verified_citations == []
 
     # 3. Grounded semantic paraphrase with zero lexical facet hits must NOT fake completeness=1.0
-    paraphrase_grounded = json.dumps(
-        {
-            "brief_title": "TrafficEscrow Mechanism",
-            "domain_id": domain_id,
-            "executive_summary": "TrafficEscrow prevents unverified builds from taking live load.",
-            "core_findings_and_rules": [
-                "TrafficEscrow holds back full production user routing until automated smoke "
-                "canary metrics remain green for thirty minutes."
-            ],
-            "domain_constraints_and_caveats": ["Requires 30-minute green window."],
-            "known_risks_and_failure_modes": ["Premature promotion if disabled."],
-            "sufficiency_verdict": "sufficient",
-            "missing_aspects": [],
-            "verified_citations": [
-                {
-                    "chunk_id": str(real_chunk.chunk_id),
-                    "doc_id": real_chunk.doc_id,
-                    "doc_title": real_chunk.doc_title,
-                    "source_uri": real_chunk.source_uri,
-                    "section_heading": "Specification",
-                    "verbatim_quote": (
-                        "TrafficEscrow holds back full production user routing until automated "
-                        "smoke canary metrics remain green for thirty minutes."
-                    ),
-                }
-            ],
-        }
+    paraphrase_grounded = _brief_json(
+        domain_id=domain_id,
+        title="TrafficEscrow Mechanism",
+        summary="TrafficEscrow prevents unverified builds from taking live load.",
+        rules=[real_chunk.verbatim_content],
+        verdict="sufficient",
+        citations=[_cit_dict(real_chunk)],
     )
     with patch.object(LocalGemmaClient, "_call_in_process_mlx", return_value=paraphrase_grounded):
         kb_para = client.generate_domain_knowledge_brief(
@@ -303,11 +302,7 @@ def test_fail_closed_citations_never_keep_ungrounded_or_substitute_extractive() 
 def test_bug_c_no_missing_from_indexed_corpus_banner_in_executive_summary() -> None:
     """Bug C (qst_0440, mh_0487): executive_summary must never append missing-aspect banners."""
     domain_id = "enterprise_docs_scout"
-    principal = PrincipalContext(
-        user_id="bug_c_tester",
-        role=RoleType.ENGINEER,
-        allowed_scopes=["public", "public_docs", "public_eng"],
-    )
+    principal = _principal("bug_c_tester")
     repo = InMemoryRLSRepository()
     chunk = _make_doc_chunk(
         doc_id="audit_export_sop",
@@ -323,32 +318,14 @@ def test_bug_c_no_missing_from_indexed_corpus_banner_in_executive_summary() -> N
     clean_summary = (
         "Audit log exports stream signed JSONL batches every 15 minutes using KMS encryption."
     )
-    llm_json = json.dumps(
-        {
-            "brief_title": "Audit Log Export SOP",
-            "domain_id": domain_id,
-            "executive_summary": clean_summary,
-            "core_findings_and_rules": [
-                "Signed JSONL batches stream every 15 minutes with KMS envelope encryption."
-            ],
-            "domain_constraints_and_caveats": ["Tenant S3 bucket required."],
-            "known_risks_and_failure_modes": ["KMS key revocation halts export."],
-            "sufficiency_verdict": "sufficient",
-            "missing_aspects": ["hipaa baa addendum retention schedule"],
-            "verified_citations": [
-                {
-                    "chunk_id": str(chunk.chunk_id),
-                    "doc_id": chunk.doc_id,
-                    "doc_title": chunk.doc_title,
-                    "source_uri": chunk.source_uri,
-                    "section_heading": "Specification",
-                    "verbatim_quote": (
-                        "Customer-managed audit log exports stream signed JSONL batches every "
-                        "15 minutes to the tenant S3 bucket using KMS envelope encryption."
-                    ),
-                }
-            ],
-        }
+    llm_json = _brief_json(
+        domain_id=domain_id,
+        title="Audit Log Export SOP",
+        summary=clean_summary,
+        rules=["Signed JSONL batches stream every 15 minutes with KMS envelope encryption."],
+        verdict="sufficient",
+        missing=["hipaa baa addendum retention schedule"],
+        citations=[_cit_dict(chunk)],
     )
 
     client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
@@ -374,11 +351,7 @@ def test_bug_c_no_missing_from_indexed_corpus_banner_in_executive_summary() -> N
 def test_temporal_supersession_bias_removed_and_capacity_raised() -> None:
     """Verifies neutral temporal guidance, 14-doc/28-chunk retrieval, and 24-chunk formatting."""
     domain_id = "enterprise_docs_scout"
-    principal = PrincipalContext(
-        user_id="temporal_tester",
-        role=RoleType.ENGINEER,
-        allowed_scopes=["public", "public_docs", "public_eng"],
-    )
+    principal = _principal("temporal_tester")
     chunks = [
         _make_doc_chunk(
             doc_id=f"doc_{idx:02d}",
@@ -410,45 +383,25 @@ def test_temporal_supersession_bias_removed_and_capacity_raised() -> None:
     captured_retriever_kwargs: dict[str, Any] = {}
     captured_prompts: list[str] = []
 
-    class _PgLikeRepo:
-        def search_doc_chunks_hybrid_rrf(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
-            return chunks[:4]
-
+    class _PgLikeRepo(InMemoryRLSRepository):
         def search_doc_chunks_lexical_exact(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
             return chunks[:4]
 
-        def list_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
-            return chunks
-
-        def search_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
-            return chunks
+    pg_repo = _PgLikeRepo()
+    for ch in chunks:
+        pg_repo.insert_doc_chunk(principal, ch)
 
     class _SpyAgenticRetriever:
-        def __init__(
-            self,
-            repo: Any,
-            reranker: Any = None,
-            embed_fn: Any = None,
-            max_hops: int = 3,
-            llm_complete_fn: Any = None,
-        ) -> None:
-            captured_retriever_kwargs["init_llm_complete_fn"] = llm_complete_fn
-            captured_retriever_kwargs["max_hops"] = max_hops
+        def __init__(self, repo: Any, **kw: Any) -> None:
+            _ = repo
+            captured_retriever_kwargs["init_llm_complete_fn"] = kw.get("llm_complete_fn")
+            captured_retriever_kwargs["max_hops"] = kw.get("max_hops", 3)
 
-        def retrieve(
-            self,
-            *,
-            principal: PrincipalContext,
-            domain_id: str,
-            query: str,
-            top_docs: int = 14,
-            max_chunks_total: int = 28,
-            llm_complete_fn: Any = None,
-        ) -> AgenticRetrievalResult:
-            captured_retriever_kwargs["top_docs"] = top_docs
-            captured_retriever_kwargs["max_chunks_total"] = max_chunks_total
-            if llm_complete_fn is not None:
-                captured_retriever_kwargs["retrieve_llm_complete_fn"] = llm_complete_fn
+        def retrieve(self, **kw: Any) -> AgenticRetrievalResult:
+            captured_retriever_kwargs["top_docs"] = kw.get("top_docs", 14)
+            captured_retriever_kwargs["max_chunks_total"] = kw.get("max_chunks_total", 28)
+            if kw.get("llm_complete_fn") is not None:
+                captured_retriever_kwargs["retrieve_llm_complete_fn"] = kw["llm_complete_fn"]
             return AgenticRetrievalResult(
                 chunks=chunks,
                 ranked_doc_ids=[f"doc_{idx:02d}" for idx in range(14)],
@@ -460,27 +413,12 @@ def test_temporal_supersession_bias_removed_and_capacity_raised() -> None:
 
     def _fake_mlx(self_obj: Any, prompt: str, **kwargs: Any) -> str:
         captured_prompts.append(prompt)
-        return json.dumps(
-            {
-                "brief_title": "Timeline Summary",
-                "domain_id": domain_id,
-                "executive_summary": "Milestones span 2024 through 2026.",
-                "core_findings_and_rules": [first_chunk.verbatim_content],
-                "domain_constraints_and_caveats": ["Dates preserved."],
-                "known_risks_and_failure_modes": ["None."],
-                "sufficiency_verdict": "sufficient",
-                "missing_aspects": [],
-                "verified_citations": [
-                    {
-                        "chunk_id": str(first_chunk.chunk_id),
-                        "doc_id": first_chunk.doc_id,
-                        "doc_title": first_chunk.doc_title,
-                        "source_uri": first_chunk.source_uri,
-                        "section_heading": first_chunk.section_heading,
-                        "verbatim_quote": first_chunk.verbatim_content,
-                    }
-                ],
-            }
+        return _brief_json(
+            domain_id=domain_id,
+            title="Timeline Summary",
+            summary="Milestones span 2024 through 2026.",
+            rules=[first_chunk.verbatim_content],
+            citations=[_cit_dict(first_chunk)],
         )
 
     client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
@@ -494,7 +432,7 @@ def test_temporal_supersession_bias_removed_and_capacity_raised() -> None:
         kb = client.generate_domain_knowledge_brief(
             user_prompt="Compare the timeline dates across all architecture decisions.",
             domain_id=domain_id,
-            repo=_PgLikeRepo(),
+            repo=pg_repo,
             principal=principal,
             embed_fn=lambda _q: [0.1] * 768,
         )
@@ -514,11 +452,7 @@ def test_temporal_supersession_bias_removed_and_capacity_raised() -> None:
 def test_workflow_runner_bypasses_redundant_db_passes_on_pre_retrieved_chunks() -> None:
     """workflow.run(pre_retrieved_chunks=...) must skip redundant Stage-1/Pillar-3 SQL passes."""
     domain_id = "enterprise_docs_scout"
-    principal = PrincipalContext(
-        user_id="fastloop_tester",
-        role=RoleType.ENGINEER,
-        allowed_scopes=["public", "public_docs", "public_eng"],
-    )
+    principal = _principal("fastloop_tester")
     chunk = _make_doc_chunk(
         doc_id="fastloop_doc_1",
         title="Fast Loop Caching Guide",
@@ -527,19 +461,7 @@ def test_workflow_runner_bypasses_redundant_db_passes_on_pre_retrieved_chunks() 
     )
     calibrated_sql_calls: list[str] = []
 
-    class _CountingDocRepo:
-        def list_visible_code_files(self, *_a: Any, **_kw: Any) -> list[Any]:
-            return []
-
-        def list_visible_ast_symbols(self, *_a: Any, **_kw: Any) -> list[Any]:
-            return []
-
-        def list_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
-            return [chunk]
-
-        def count_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> tuple[int, int]:
-            return (1, 0)
-
+    class _CountingDocRepo(InMemoryRLSRepository):
         def search_visible_doc_chunks_calibrated(
             self, _p: PrincipalContext, _d: str, query_text: str = "", **_kw: Any
         ) -> tuple[list[DocChunkRecord], list[Any]]:
@@ -550,38 +472,23 @@ def test_workflow_runner_bypasses_redundant_db_passes_on_pre_retrieved_chunks() 
             calibrated_sql_calls.append("uncalibrated")
             return [chunk]
 
+    counting_repo = _CountingDocRepo()
+    counting_repo.insert_doc_chunk(principal, chunk)
     llm_calls: list[str] = []
 
     def _fake_mlx(self_obj: Any, prompt: str, **kwargs: Any) -> str:
         llm_calls.append(prompt)
-        return json.dumps(
-            {
-                "brief_title": "Fast Loop Guide",
-                "domain_id": domain_id,
-                "executive_summary": "Gear 2 reuses Layer A retrieved chunks directly.",
-                "core_findings_and_rules": [chunk.verbatim_content],
-                "domain_constraints_and_caveats": ["Zero mocks."],
-                "known_risks_and_failure_modes": ["None."],
-                "sufficiency_verdict": "sufficient",
-                "missing_aspects": [],
-                "verified_citations": [
-                    {
-                        "chunk_id": str(chunk.chunk_id),
-                        "doc_id": chunk.doc_id,
-                        "doc_title": chunk.doc_title,
-                        "source_uri": chunk.source_uri,
-                        "section_heading": chunk.section_heading,
-                        "verbatim_quote": chunk.verbatim_content,
-                    }
-                ],
-            }
+        return _brief_json(
+            domain_id=domain_id,
+            title="Fast Loop Guide",
+            summary="Gear 2 reuses Layer A retrieved chunks directly.",
+            rules=[chunk.verbatim_content],
+            citations=[_cit_dict(chunk)],
         )
 
     client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
     wf = ScoutWorkflow(
-        registry=_make_doc_registry(domain_id),
-        repo=_CountingDocRepo(),
-        local_client=client,
+        registry=_make_doc_registry(domain_id), repo=counting_repo, local_client=client
     )
     with patch.object(LocalGemmaClient, "_call_in_process_mlx", _fake_mlx):
         res = wf.run(
@@ -644,41 +551,23 @@ def test_mlx_dpo_no_strawman_decoys_dynamic_disjointness_and_frozen_sha() -> Non
     )
 
     # Dynamic disjointness verification must fail closed on unverified or overlapping proofs
+    clean_proof: dict[str, Any] = {
+        "disjoint_verified": True,
+        "doc_sha256_overlap_enterprise_rag": 0,
+        "doc_sha256_overlap_multihop_rag": 0,
+        "question_sha256_overlap_enterprise_rag": 0,
+        "question_sha256_overlap_multihop_rag": 0,
+        "canary_leak_count": 0,
+    }
     with pytest.raises(RuntimeError, match="disjointness"):
         mlx_dpo_and_rslora.verify_disjointness_audit_result(
-            {
-                "disjoint_verified": False,
-                "doc_sha256_overlap_enterprise_rag": 0,
-                "doc_sha256_overlap_multihop_rag": 0,
-                "question_sha256_overlap_enterprise_rag": 0,
-                "question_sha256_overlap_multihop_rag": 0,
-                "canary_leak_count": 0,
-            }
+            {**clean_proof, "disjoint_verified": False}
         )
     with pytest.raises(RuntimeError, match="disjointness"):
         mlx_dpo_and_rslora.verify_disjointness_audit_result(
-            {
-                "disjoint_verified": True,
-                "doc_sha256_overlap_enterprise_rag": 1,
-                "doc_sha256_overlap_multihop_rag": 0,
-                "question_sha256_overlap_enterprise_rag": 0,
-                "question_sha256_overlap_multihop_rag": 0,
-                "canary_leak_count": 0,
-            }
+            {**clean_proof, "doc_sha256_overlap_enterprise_rag": 1}
         )
-    assert (
-        mlx_dpo_and_rslora.verify_disjointness_audit_result(
-            {
-                "disjoint_verified": True,
-                "doc_sha256_overlap_enterprise_rag": 0,
-                "doc_sha256_overlap_multihop_rag": 0,
-                "question_sha256_overlap_enterprise_rag": 0,
-                "question_sha256_overlap_multihop_rag": 0,
-                "canary_leak_count": 0,
-            }
-        )
-        is True
-    )
+    assert mlx_dpo_and_rslora.verify_disjointness_audit_result(clean_proof) is True
 
     # Verify full validation-split DPO summary helper computes exact ln(2) at zero margin
     # (when policy == SFT reference) and aggregates over all validation pairs rather than last pair
@@ -753,34 +642,36 @@ def test_singleton_local_gemma_client_never_leaks_retrieved_chunks_across_reques
 
     reg = DomainRegistry(REPO_ROOT / "domains")
     reg.load_all()
-    reg.register(
-        DomainPackManifest(
-            domain_id="doc_domain_a",
-            display_name="Doc Domain A",
-            base_model_id="google/gemma-4-26B-A4B-it",
-            lora_adapter_id="adapter_doc_a",
-            lora_adapter_path="adapters/none",
-            lora_enabled=False,
-            mcp_read_tools_allowed=["list_visible_doc_chunks"],
-            authority_rules=AuthorityRules(primary_truth_source="document"),
-            output_contract="DomainKnowledgeBrief",
-            default_scopes=["public", "public_docs", "public_eng"],
+    for did, src_kind, tool, contract, scopes in (
+        (
+            "doc_domain_a",
+            "document",
+            "list_visible_doc_chunks",
+            "DomainKnowledgeBrief",
+            ["public", "public_docs", "public_eng"],
+        ),
+        (
+            "code_domain_b",
+            "code",
+            "list_visible_code_files",
+            "ImplementationContextPack",
+            ["public_eng"],
+        ),
+    ):
+        reg.register(
+            DomainPackManifest(
+                domain_id=did,
+                display_name=did,
+                base_model_id="google/gemma-4-26B-A4B-it",
+                lora_adapter_id=f"adapter_{did}",
+                lora_adapter_path="adapters/none",
+                lora_enabled=False,
+                mcp_read_tools_allowed=[tool],
+                authority_rules=AuthorityRules(primary_truth_source=src_kind),  # type: ignore[arg-type]
+                output_contract=contract,  # type: ignore[arg-type]
+                default_scopes=scopes,
+            )
         )
-    )
-    reg.register(
-        DomainPackManifest(
-            domain_id="code_domain_b",
-            display_name="Code Domain B",
-            base_model_id="google/gemma-4-26B-A4B-it",
-            lora_adapter_id="adapter_code_b",
-            lora_adapter_path="adapters/none",
-            lora_enabled=False,
-            mcp_read_tools_allowed=["list_visible_code_files"],
-            authority_rules=AuthorityRules(primary_truth_source="code"),
-            output_contract="ImplementationContextPack",
-            default_scopes=["public_eng"],
-        )
-    )
 
     shared_client = LocalGemmaClient(offline_mode=True, use_live_mlx=False)
     wf = ScoutWorkflow(registry=reg, repo=repo, local_client=shared_client)
@@ -852,27 +743,13 @@ def test_v3_retriever_doc_scores_returned_on_contracts_without_side_channel_leak
         domain_id=domain_id,
     )
 
-    class _PgLikeScoreRepo:
-        def list_visible_code_files(self, *_a: Any, **_kw: Any) -> list[Any]:
-            return []
-
-        def list_visible_ast_symbols(self, *_a: Any, **_kw: Any) -> list[Any]:
-            return []
-
-        def list_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
-            return [chunk_alpha, chunk_beta]
-
-        def count_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> tuple[int, int]:
-            return (2, 0)
-
-        def search_doc_chunks_hybrid_rrf(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
-            return [chunk_alpha]
-
+    class _PgLikeScoreRepo(InMemoryRLSRepository):
         def search_doc_chunks_lexical_exact(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
             return [chunk_alpha]
 
-        def search_visible_doc_chunks(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
-            return [chunk_alpha]
+    score_repo = _PgLikeScoreRepo()
+    score_repo.insert_doc_chunk(principal, chunk_alpha)
+    score_repo.insert_doc_chunk(principal, chunk_beta)
 
     class _ScoreRetriever:
         def __init__(self, *_a: Any, **_kw: Any) -> None:
@@ -888,36 +765,19 @@ def test_v3_retriever_doc_scores_returned_on_contracts_without_side_channel_leak
 
     def _fake_mlx_for(target_chunk: DocChunkRecord) -> Any:
         def _fn(self_obj: Any, prompt: str, **kwargs: Any) -> str:
-            return json.dumps(
-                {
-                    "brief_title": target_chunk.doc_title,
-                    "domain_id": domain_id,
-                    "executive_summary": target_chunk.verbatim_content,
-                    "core_findings_and_rules": [target_chunk.verbatim_content],
-                    "domain_constraints_and_caveats": ["Verified."],
-                    "known_risks_and_failure_modes": ["None."],
-                    "sufficiency_verdict": "sufficient",
-                    "missing_aspects": [],
-                    "verified_citations": [
-                        {
-                            "chunk_id": str(target_chunk.chunk_id),
-                            "doc_id": target_chunk.doc_id,
-                            "doc_title": target_chunk.doc_title,
-                            "source_uri": target_chunk.source_uri,
-                            "section_heading": target_chunk.section_heading,
-                            "verbatim_quote": target_chunk.verbatim_content,
-                        }
-                    ],
-                }
+            return _brief_json(
+                domain_id=domain_id,
+                title=target_chunk.doc_title,
+                summary=target_chunk.verbatim_content,
+                rules=[target_chunk.verbatim_content],
+                citations=[_cit_dict(target_chunk)],
             )
 
         return _fn
 
     shared_client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
     wf = ScoutWorkflow(
-        registry=_make_doc_registry(domain_id),
-        repo=_PgLikeScoreRepo(),
-        local_client=shared_client,
+        registry=_make_doc_registry(domain_id), repo=score_repo, local_client=shared_client
     )
 
     # Run 1: AgenticDocRetriever populates retriever_doc_scores={"doc_alpha": 0.91}
@@ -984,27 +844,12 @@ def test_v3_user_prompt_with_retrieved_corpus_chunk_literal_still_runs_live_rag(
 
     def _fake_mlx(self_obj: Any, prompt: str, **kwargs: Any) -> str:
         seen_prompts.append(prompt)
-        return json.dumps(
-            {
-                "brief_title": "Parser Warning Runbook",
-                "domain_id": domain_id,
-                "executive_summary": "Re-run the deterministic UTF-8 normalizer.",
-                "core_findings_and_rules": [chunk.verbatim_content],
-                "domain_constraints_and_caveats": ["None."],
-                "known_risks_and_failure_modes": ["None."],
-                "sufficiency_verdict": "sufficient",
-                "missing_aspects": [],
-                "verified_citations": [
-                    {
-                        "chunk_id": str(chunk.chunk_id),
-                        "doc_id": chunk.doc_id,
-                        "doc_title": chunk.doc_title,
-                        "source_uri": chunk.source_uri,
-                        "section_heading": chunk.section_heading,
-                        "verbatim_quote": chunk.verbatim_content,
-                    }
-                ],
-            }
+        return _brief_json(
+            domain_id=domain_id,
+            title="Parser Warning Runbook",
+            summary="Re-run the deterministic UTF-8 normalizer.",
+            rules=[chunk.verbatim_content],
+            citations=[_cit_dict(chunk)],
         )
 
     client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
@@ -1157,6 +1002,185 @@ def test_v4_resolve_bench_app_url_rejects_fallback_and_main_db_real_pg17(
     with psycopg.connect(resolved_bench, connect_timeout=5) as bench_conn:
         ok_row = bench_conn.execute("SELECT 1;").fetchone()
     assert ok_row == (1,)
+
+
+def test_v5_bucket_b_reanchors_cited_chunk_id_without_uncited_substitution() -> None:
+    """#79 #1: Valid cited chunk_id with quote drift re-anchors strictly to cited chunk(s)."""
+    from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
+
+    domain_id = "enterprise_docs_scout"
+    principal = _principal("bucket_b_tester")
+    repo = InMemoryRLSRepository()
+    cited_chunk = _make_doc_chunk(
+        doc_id="redwood_sla_doc",
+        title="Enterprise Tier P1 Incident SLA",
+        content=(
+            "Enterprise tier P1 incident response SLA is strictly 15 minutes 24x7 with "
+            "dedicated pager escalation."
+        ),
+        domain_id=domain_id,
+    )
+    uncited_chunk = _make_doc_chunk(
+        doc_id="other_customer_doc",
+        title="Standard Tier Business Hours",
+        content=(
+            "Standard tier support hours run Monday through Friday during local business hours."
+        ),
+        domain_id=domain_id,
+    )
+    repo.insert_doc_chunk(principal, cited_chunk)
+    repo.insert_doc_chunk(principal, uncited_chunk)
+
+    drifted_quote_json = _brief_json(
+        domain_id=domain_id,
+        title="Enterprise P1 SLA",
+        summary="Enterprise P1 response SLA is 15 minutes 24x7.",
+        rules=["P1 response SLA is 15 minutes 24x7."],
+        verdict="sufficient",
+        citations=[
+            _cit_dict(cited_chunk, "Enterprise P1 response SLA is 15 mins (24/7)..."),
+            _cit_dict(cited_chunk, "Duplicate drifted ref to same chunk..."),
+        ],
+    )
+    client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
+    with patch.object(LocalGemmaClient, "_call_in_process_mlx", return_value=drifted_quote_json):
+        kb = client.generate_domain_knowledge_brief(
+            user_prompt="What is the Enterprise tier P1 incident response SLA?",
+            domain_id=domain_id,
+            repo=repo,
+            principal=principal,
+            pre_retrieved_chunks=[cited_chunk, uncited_chunk],
+        )
+    assert kb is not None
+    assert kb.sufficiency_verdict == "sufficient"
+    assert [c.doc_id for c in kb.verified_citations] == ["redwood_sla_doc"]
+    assert (
+        DeterministicSlicer()
+        .verify_doc_citation(kb.verified_citations[0], cited_chunk.verbatim_content)
+        .is_valid
+    )
+
+    partial_drifted_json = _brief_json(
+        domain_id=domain_id,
+        title="Partial SLA",
+        summary="Enterprise P1 SLA is 15 minutes; P4 SLA is absent.",
+        rules=["P1 response SLA is 15 minutes 24x7."],
+        verdict="partial",
+        missing=["P4 incident SLA"],
+        citations=[_cit_dict(cited_chunk, "P1 SLA is 15m 24/7...")],
+    )
+    with patch.object(LocalGemmaClient, "_call_in_process_mlx", return_value=partial_drifted_json):
+        kb_part = client.generate_domain_knowledge_brief(
+            user_prompt="What are the Enterprise P1 and P4 incident response SLAs?",
+            domain_id=domain_id,
+            repo=repo,
+            principal=principal,
+            pre_retrieved_chunks=[cited_chunk, uncited_chunk],
+        )
+    assert kb_part is not None
+    assert kb_part.sufficiency_verdict == "partial"
+    assert [c.doc_id for c in kb_part.verified_citations] == ["redwood_sla_doc"]
+
+
+def test_v5_bucket_c_multi_doc_mode_gates_top5_focus_and_anti_blending_prompt() -> None:
+    """#79 #2: multi_doc_mode=False caps prompt to top 5 docs (<=12 chunks); True keeps wide 24."""
+    domain_id = "enterprise_docs_scout"
+    principal = _principal("bucket_c_tester")
+    repo = InMemoryRLSRepository()
+    chunks_24 = [
+        _make_doc_chunk(
+            doc_id=f"doc_{idx:02d}",
+            title=f"Customer Runbook {idx:02d}",
+            content=f"Customer {idx:02d} enforces retention threshold {idx + 10} days in prod.",
+            domain_id=domain_id,
+            ordinal=ord_i,
+        )
+        for idx in range(12)
+        for ord_i in range(2)
+    ]
+    for ch in chunks_24:
+        repo.insert_doc_chunk(principal, ch)
+
+    captured_prompts: list[str] = []
+    lead = chunks_24[0]
+
+    def _spy_mlx(self_obj: Any, prompt: str, **kwargs: Any) -> str:
+        captured_prompts.append(prompt)
+        return _brief_json(
+            domain_id=domain_id,
+            title=lead.doc_title,
+            summary=lead.verbatim_content,
+            rules=[lead.verbatim_content],
+            citations=[_cit_dict(lead)],
+        )
+
+    client = LocalGemmaClient(offline_mode=False, use_live_mlx=True)
+    wf = ScoutWorkflow(registry=_make_doc_registry(domain_id), repo=repo, local_client=client)
+    with patch.object(LocalGemmaClient, "_call_in_process_mlx", _spy_mlx):
+        res_single = wf.run(
+            user_prompt="What retention threshold does Customer 00 enforce in prod?",
+            principal=principal,
+            domain_id=domain_id,
+            pre_retrieved_chunks=chunks_24,
+            multi_doc_mode=False,
+        )
+        res_multi = wf.run(
+            user_prompt="Compare retention thresholds across all customer runbooks.",
+            principal=principal,
+            domain_id=domain_id,
+            pre_retrieved_chunks=chunks_24,
+            multi_doc_mode=True,
+        )
+
+    assert not isinstance(res_single, InsufficientContextDiagnostic)
+    assert not isinstance(res_multi, InsufficientContextDiagnostic)
+    p_single, p_multi = captured_prompts[0], captured_prompts[1]
+    for idx in range(5):
+        assert f"doc_id=doc_{idx:02d}" in p_single
+    for idx in range(5, 12):
+        assert f"doc_id=doc_{idx:02d}" not in p_single
+    assert "do not blend numbers, SLAs, or policies from unrelated customers" in p_single
+    for idx in range(12):
+        assert f"doc_id=doc_{idx:02d}" in p_multi
+
+    # Live AgenticDocRetriever returning multi_doc_mode=False must default to top-5 doc focus!
+    class _HybridLiveRepo(InMemoryRLSRepository):
+        def search_doc_chunks_lexical_exact(self, *_a: Any, **_kw: Any) -> list[DocChunkRecord]:
+            return chunks_24[:4]
+
+    class _SingleTopicRetriever:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def retrieve(self, **_kw: Any) -> AgenticRetrievalResult:
+            return AgenticRetrievalResult(
+                chunks=chunks_24,
+                ranked_doc_ids=[f"doc_{idx:02d}" for idx in range(12)],
+                doc_scores={f"doc_{idx:02d}": 0.9 - idx * 0.02 for idx in range(12)},
+                hops_used=1,
+                multi_doc_mode=False,
+            )
+
+    live_repo = _HybridLiveRepo()
+    for ch in chunks_24:
+        live_repo.insert_doc_chunk(principal, ch)
+    with (
+        patch(
+            "context_scout.agents.workflow_pkg.agentic_doc_retriever.AgenticDocRetriever",
+            _SingleTopicRetriever,
+        ),
+        patch.object(LocalGemmaClient, "_call_in_process_mlx", _spy_mlx),
+    ):
+        kb_live = client.generate_domain_knowledge_brief(
+            user_prompt="What retention threshold does Customer 00 enforce in prod?",
+            domain_id=domain_id,
+            repo=live_repo,
+            principal=principal,
+            embed_fn=lambda _q: [0.1] * 768,
+        )
+    assert kb_live is not None
+    assert "doc_id=doc_04" in captured_prompts[2]
+    assert "doc_id=doc_05" not in captured_prompts[2]
 
 
 def test_touched_python_files_strictly_within_1200_loc_limit() -> None:

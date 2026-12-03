@@ -375,6 +375,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
         graph_mode: Literal["auto", "graph_1", "graph_2"] = "auto",
         _force_gpu_degraded: bool = False,
         pre_retrieved_chunks: list[DocChunkRecord] | None = None,
+        multi_doc_mode: bool | None = None,
     ) -> ImplementationContextPack | InsufficientContextDiagnostic:
         """Executes the unified 3-Graph Scout Workflow DAG with OpenTelemetry instrumentation."""
         domain_id = _resolve_default_domain(domain_id, role="code")
@@ -412,6 +413,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
                     graph_mode=graph_mode,
                     force_gpu_degraded=_force_gpu_degraded,
                     pre_retrieved_chunks=pre_retrieved_chunks,
+                    multi_doc_mode=multi_doc_mode,
                 )
             except ModelUnavailableError as e:
                 logger.warning(
@@ -449,6 +451,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
         graph_mode: Literal["auto", "graph_1", "graph_2"] = "auto",
         force_gpu_degraded: bool = False,
         pre_retrieved_chunks: list[DocChunkRecord] | None = None,
+        multi_doc_mode: bool | None = None,
     ) -> ImplementationContextPack | InsufficientContextDiagnostic:
         """Executes the unified 3-Graph ADK Workflow (Graph 0 -> Graph 1 / Graph 2)."""
         effective_doc_chunks = (
@@ -465,6 +468,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             "normalized_rrf_score": normalized_rrf_score,
             "doc_chunks": effective_doc_chunks,
             "pre_retrieved_already_ranked": pre_retrieved_chunks is not None,
+            "multi_doc_mode": multi_doc_mode,
             "supporting_doc_citations": supporting_doc_citations,
             "max_bounce_backs": max_bounce_backs,
             "on_stage_event": on_stage_event,
