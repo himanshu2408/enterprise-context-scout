@@ -61,6 +61,9 @@ DEFAULT_EXPORT_DOC_MAX_WITH_SCORES = 12
 DEFAULT_EXPORT_DOC_MAX_FALLBACK = 3
 DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN = 0.03
 DEFAULT_EXPORT_SINGLE_DOC_MAX = 3
+DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR = 0.70
+DEFAULT_EXPORT_MULTI_DOC_TIE_MARGIN = 0.08
+DEFAULT_EXPORT_MULTI_DOC_CITED_MAX = 6
 
 _FACT_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -387,6 +390,9 @@ def select_export_document_ids(
     relative_floor_ratio: float = DEFAULT_EXPORT_DOC_RELATIVE_FLOOR,
     single_doc_tie_margin: float = DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN,
     max_docs_single_cited: int = DEFAULT_EXPORT_SINGLE_DOC_MAX,
+    multi_doc_cited_floor: float = DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR,
+    multi_doc_tie_margin: float = DEFAULT_EXPORT_MULTI_DOC_TIE_MARGIN,
+    max_docs_multi_cited: int = DEFAULT_EXPORT_MULTI_DOC_CITED_MAX,
     max_docs_with_scores: int = DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
     max_docs_without_scores: int = DEFAULT_EXPORT_DOC_MAX_FALLBACK,
 ) -> list[str]:
@@ -397,7 +403,7 @@ def select_export_document_ids(
     verified = list(dict.fromkeys(str(d).strip() for d in verified_citation_doc_ids if str(d)))
     supporting = list(dict.fromkeys(str(d).strip() for d in supporting_doc_ids if str(d)))
     prompt_fed = list(dict.fromkeys(str(d).strip() for d in (prompt_fed_doc_ids or ()) if str(d)))
-    out: list[str] = list(verified)
+    out: list[str] = list(verified[:max_docs_with_scores])
     seen = set(out)
 
     if retriever_doc_scores:
@@ -411,10 +417,13 @@ def select_export_document_ids(
             top_score = max(valid_scores.values())
             if verified and not multi_doc_mode:
                 threshold = max(relevance_floor, top_score - single_doc_tie_margin)
-                cap = max(max_docs_single_cited, len(verified))
+                cap = max(max_docs_single_cited, len(out))
+            elif verified and multi_doc_mode:
+                threshold = max(multi_doc_cited_floor, top_score - multi_doc_tie_margin)
+                cap = min(max_docs_with_scores, max(max_docs_multi_cited, len(out)))
             else:
                 threshold = max(relevance_floor, relative_floor_ratio * top_score)
-                cap = max(max_docs_with_scores, len(verified))
+                cap = max(max_docs_with_scores, len(out))
             supporting_set = set(supporting)
             candidate_pool = list(dict.fromkeys([*supporting, *prompt_fed, *valid_scores]))
             ranked_candidates = sorted(
@@ -435,7 +444,7 @@ def select_export_document_ids(
 
     if verified and not multi_doc_mode:
         return out
-    cap_fallback = max(max_docs_without_scores, len(verified))
+    cap_fallback = max(max_docs_without_scores, len(out))
     for did in supporting:
         if len(out) >= cap_fallback:
             break
@@ -443,6 +452,75 @@ def select_export_document_ids(
             out.append(did)
             seen.add(did)
     return out
+
+
+def resolve_prompt_fed_doc_ids(
+    cached_entry: CachedLayerAEntry | None,
+    *,
+    multi_doc_mode: bool,
+) -> list[str] | None:
+    """Returns distinct doc_ids actually fed into synthesis (top 5 single-doc, top 10 multi-doc)."""
+    if cached_entry is None:
+        return None
+    max_docs = 10 if multi_doc_mode else 5
+    out: list[str] = []
+    seen: set[str] = set()
+    for chk in cached_entry.chunks:
+        did = str(getattr(chk, "doc_id", "") or "").strip()
+        if did and did not in seen:
+            if len(out) >= max_docs:
+                break
+            seen.add(did)
+            out.append(did)
+    return out
+
+
+def resolve_erb_layer_a_cache_path(
+    reports_dir: Path,
+    scale: str,
+    split: str,
+    subset: str,
+    run_tag: str | None,
+    layer_a_cache_tag: str | None = None,
+) -> Path:
+    """Resolves ERB Layer A cache JSONL path, supporting cross-run --layer-a-cache-tag reuse."""
+    subset_suffix = f"_{subset}" if subset != "full" else ""
+    effective_tag = layer_a_cache_tag if layer_a_cache_tag is not None else run_tag
+    tag_suffix = f"_{effective_tag}" if effective_tag else ""
+    primary = reports_dir / f"layer_a_chunks_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl"
+    fallback = reports_dir / f"layer_a_chunks_{scale}_{split}{tag_suffix}.jsonl"
+    if primary.is_file():
+        return primary
+    if fallback.is_file():
+        return fallback
+    if layer_a_cache_tag is not None:
+        raise FileNotFoundError(
+            f"Explicit layer_a_cache_tag={layer_a_cache_tag!r} missing at {primary} or {fallback}"
+        )
+    return primary
+
+
+def resolve_multihop_layer_a_cache_paths(
+    reports_dir: Path,
+    *,
+    tag: str,
+    subset: str,
+    layer_a_cache_tag: str | None = None,
+) -> tuple[Path, Path]:
+    """Resolves (chunks_jsonl, report_json) for MultiHopRAG Layer A cache reuse."""
+    if layer_a_cache_tag is None:
+        return (
+            reports_dir / f"multihop_{tag}_layer_a_chunks.jsonl",
+            reports_dir / f"multihop_{tag}_layer_a.json",
+        )
+    for cand_tag in (layer_a_cache_tag, f"{layer_a_cache_tag}_{subset}"):
+        chunks_p = reports_dir / f"multihop_{cand_tag}_layer_a_chunks.jsonl"
+        report_p = reports_dir / f"multihop_{cand_tag}_layer_a.json"
+        if chunks_p.is_file():
+            return chunks_p, report_p
+    raise FileNotFoundError(
+        f"Explicit layer_a_cache_tag={layer_a_cache_tag!r} missing under {reports_dir}"
+    )
 
 
 def resolve_multi_doc_mode(

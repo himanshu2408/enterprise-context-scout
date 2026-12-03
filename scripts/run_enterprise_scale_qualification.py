@@ -168,6 +168,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Streamlined Gear 2: reuse cached Layer A chunks/doc_scores in Layer B synthesis",
     )
     parser.add_argument(
+        "--layer-a-cache-tag",
+        default=None,
+        help="Optional existing Layer A cache tag to reuse (e.g. 'pr91_v5') when running Gear 2",
+    )
+    parser.add_argument(
         "--use-agentic-retriever",
         action="store_true",
         help="Use AgenticDocRetriever (top_docs=14, max_chunks_total=28) in Layer A",
@@ -311,7 +316,8 @@ def main(argv: list[str] | None = None) -> int:
             max_queries=args.max_layer_b_queries,
             run_tag=args.run_tag,
             lora_adapter_path=args.lora_adapter_path,
-            reuse_layer_a_cache=args.reuse_layer_a_cache,
+            reuse_layer_a_cache=args.reuse_layer_a_cache or bool(args.layer_a_cache_tag),
+            layer_a_cache_tag=args.layer_a_cache_tag,
         )
     if args.stage == "eval-multihop":
         out["multihop"] = run_multihop_external_eval(
@@ -322,7 +328,8 @@ def main(argv: list[str] | None = None) -> int:
             subset=mh_subset,
             use_agentic_retriever=args.use_agentic_retriever or args.agentic_llm,
             use_agentic_llm=args.agentic_llm,
-            reuse_layer_a_cache=args.reuse_layer_a_cache,
+            reuse_layer_a_cache=args.reuse_layer_a_cache or bool(args.layer_a_cache_tag),
+            layer_a_cache_tag=args.layer_a_cache_tag,
             run_layer_b=not args.layer_a_only,
             lora_adapter_path=args.lora_adapter_path,
         )

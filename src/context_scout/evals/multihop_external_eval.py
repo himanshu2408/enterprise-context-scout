@@ -42,6 +42,8 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
     resolve_multi_doc_mode,
+    resolve_multihop_layer_a_cache_paths,
+    resolve_prompt_fed_doc_ids,
     resolve_retriever_doc_scores,
     run_bench_workflow_query,
     save_layer_a_retrieval_cache,
@@ -362,6 +364,7 @@ def run_multihop_external_eval(
     use_agentic_llm: bool = False,
     llm_complete_fn: Callable[[str, int], str] | None = None,
     reuse_layer_a_cache: bool = False,
+    layer_a_cache_tag: str | None = None,
     run_layer_b: bool = True,
     lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
 ) -> dict[str, Any]:
@@ -422,17 +425,24 @@ def run_multihop_external_eval(
     adapter = PostgresScoutGraphAdapter(mgr, settings)
     reports_dir = cache_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
-    layer_a_cache_path = reports_dir / f"multihop_{tag}_layer_a_chunks.jsonl"
-    layer_a_report_path = reports_dir / f"multihop_{tag}_layer_a.json"
+    effective_reuse = reuse_layer_a_cache or layer_a_cache_tag is not None
+    layer_a_cache_path, layer_a_report_path = resolve_multihop_layer_a_cache_paths(
+        reports_dir, tag=tag, subset=subset, layer_a_cache_tag=layer_a_cache_tag
+    )
     layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
 
     if (
-        reuse_layer_a_cache
-        and not use_agentic_retriever
+        effective_reuse
+        and (not use_agentic_retriever or layer_a_cache_tag is not None)
         and layer_a_cache_path.is_file()
         and layer_a_report_path.is_file()
     ):
         layer_a_payload = json.loads(layer_a_report_path.read_text(encoding="utf-8"))
+    elif effective_reuse and layer_a_cache_tag is not None and layer_a_cache_path.is_file():
+        layer_a_payload = {
+            "reused_cache_tag": layer_a_cache_tag,
+            "cache_path": str(layer_a_cache_path),
+        }
     else:
         assert_domain_has_visible_chunks(mgr, eval_p, MULTIHOP_DOMAIN_ID)
         q_sub_cache_path = cache_dir / "subquery_vecs_multihop.json"
@@ -548,7 +558,7 @@ def run_multihop_external_eval(
         lora_adapter_path=lora_adapter_path,
     )
     cached_layer_a: dict[str, CachedLayerAEntry] = {}
-    if reuse_layer_a_cache:
+    if effective_reuse:
         cached_layer_a = layer_a_cache_entries or load_layer_a_retrieval_cache(
             layer_a_cache_path, principal=eval_p
         )
@@ -582,12 +592,13 @@ def run_multihop_external_eval(
                 doc_scores = resolve_retriever_doc_scores(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
                 )
-                fed_docs = [c.doc_id for c in cached_entry.chunks] if cached_entry else None
+                md_mode = resolve_multi_doc_mode(res, cached_entry=cached_entry)
+                fed_docs = resolve_prompt_fed_doc_ids(cached_entry, multi_doc_mode=md_mode)
                 abstained, ans_text, doc_ids, synthesis_mode = extract_layer_b_pack_result(
                     res,
                     retriever_doc_scores=doc_scores,
                     prompt_fed_doc_ids=fed_docs,
-                    multi_doc_mode=resolve_multi_doc_mode(res, cached_entry=cached_entry),
+                    multi_doc_mode=md_mode,
                     include_caveats=False,
                 )
                 row_payload = {
@@ -620,7 +631,8 @@ def run_multihop_external_eval(
         "official_eval": official_rep["overall"],
         "lora_adapter_path": resolved_lora_path,
         "lora_enabled": lora_enabled,
-        "reuse_layer_a_cache": reuse_layer_a_cache,
+        "reuse_layer_a_cache": effective_reuse,
+        "layer_a_cache_tag": layer_a_cache_tag,
         "layer_a_cache_hits": layer_a_cache_hits,
         "qlora_syntheses": qlora_count,
     }

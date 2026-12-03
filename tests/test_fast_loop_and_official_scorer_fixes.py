@@ -494,29 +494,29 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert docs_with_scores == ["doc-1", "doc-2"]
 
-    # multi_doc_mode=True unlocks max_docs=12 for genuine 6-9 gold-doc queries
+    # multi_doc_mode=True supplements uncited docs only within max(0.70, top_score - 0.08) up to 6,
+    # while preserving >6 (up to 12) distinct docs when the LLM genuinely cites them!
     assert DEFAULT_EXPORT_DOC_MAX_WITH_SCORES == 12
-    nine_doc_scores = {f"doc-{i}": round(0.90 - 0.03 * i, 2) for i in range(1, 10)}
+    nine_doc_scores = {f"doc-{i}": round(0.95 - 0.01 * i, 2) for i in range(1, 10)}
     nine_doc_scores["doc-noise"] = 0.20
-    docs_nine = select_export_document_ids(
+    docs_multi_supp = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["doc-2"],
         supporting_doc_ids=list(nine_doc_scores),
         retriever_doc_scores=nine_doc_scores,
         multi_doc_mode=True,
     )
-    assert docs_nine[0] == "doc-2" and len(docs_nine) == 9 and "doc-noise" not in docs_nine
+    assert docs_multi_supp[0] == "doc-2" and len(docs_multi_supp) == 6
+    docs_eight_cited = select_export_document_ids(
+        abstained=False,
+        verified_citation_doc_ids=[f"doc-{i}" for i in range(1, 9)],
+        supporting_doc_ids=list(nine_doc_scores),
+        retriever_doc_scores=nine_doc_scores,
+        multi_doc_mode=True,
+    )
+    assert len(docs_eight_cited) == 8 and "doc-noise" not in docs_eight_cited
 
-    # Single-doc mode (multi_doc_mode=False) with verified citations adds ONLY tight ties
-    # (score >= top_score - 0.03, total cap 3), preventing dense-corpus extra_docs blowup!
-    dense_scores = {
-        "doc-1": 0.94,
-        "doc-2": 0.92,
-        "doc-3": 0.915,
-        "doc-4": 0.912,
-        "doc-5": 0.88,
-        "doc-6": 0.85,
-    }
+    dense_scores = {"doc-1": 0.94, "doc-2": 0.92, "doc-3": 0.915, "doc-4": 0.912, "doc-5": 0.88}
     docs_focused = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["doc-2"],
@@ -526,7 +526,6 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert docs_focused == ["doc-2", "doc-1", "doc-3"]
 
-    # Cap at 12 when 14 docs clear floor & verified is empty (or multi_doc_mode=True)
     fourteen_scores = {f"d{i}": round(0.95 - 0.01 * i, 2) for i in range(14)}
     docs_capped_12 = select_export_document_ids(
         abstained=False,
@@ -536,7 +535,6 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert len(docs_capped_12) == 12
 
-    # Without retriever scores: multi_doc_mode=True caps at 3; focused returns verified only
     assert select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["doc-2"],
@@ -734,7 +732,7 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
     abstained_m, _ans_m, docs_m, _mode_m = extract_layer_b_pack_result(
         pack_with_caveat, retriever_doc_scores=scores_m, multi_doc_mode=True
     )
-    assert abstained_m is False and docs_m == ["d_visible", "d_second_hop", "d_third_hop"]
+    assert abstained_m is False and docs_m == ["d_visible", "d_second_hop"]
 
     # Signature-safe multi_doc_mode forwarding in run_bench_workflow_query
     seen_mdm: list[bool | None] = []

@@ -47,7 +47,9 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     build_live_mlx_complete_fn,
     extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
+    resolve_erb_layer_a_cache_path,
     resolve_multi_doc_mode,
+    resolve_prompt_fed_doc_ids,
     resolve_retriever_doc_scores,
     run_bench_workflow_query,
     save_layer_a_retrieval_cache,
@@ -880,6 +882,7 @@ def run_layer_b_live_eval(
     run_tag: str | None = None,
     lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
     reuse_layer_a_cache: bool = False,
+    layer_a_cache_tag: str | None = None,
 ) -> dict[str, Any]:
     """Runs sequential Layer B live MLX synthesis & answer-fact completeness scoring."""
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
@@ -927,21 +930,18 @@ def run_layer_b_live_eval(
     tag_suffix = f"_{run_tag}" if run_tag else ""
     gen_path = reports_dir / f"layer_b_generations_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl"
     cached_layer_a: dict[str, CachedLayerAEntry] = {}
-    if reuse_layer_a_cache:
-        primary_cache = (
-            reports_dir / f"layer_a_chunks_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl"
+    effective_reuse = reuse_layer_a_cache or layer_a_cache_tag is not None
+    if effective_reuse:
+        cache_p = resolve_erb_layer_a_cache_path(
+            reports_dir, scale, split, subset, run_tag, layer_a_cache_tag
         )
-        fallback_cache = reports_dir / f"layer_a_chunks_{scale}_{split}{tag_suffix}.jsonl"
-        cache_to_load = primary_cache if primary_cache.is_file() else fallback_cache
-        cached_layer_a = load_layer_a_retrieval_cache(cache_to_load, principal=eval_p)
-    done_ids: set[str] = set()
-    rows_out: list[dict[str, Any]] = []
-    if gen_path.is_file():
-        for line in gen_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                done_ids.add(str(rec["query_id"]))
-                rows_out.append(rec)
+        cached_layer_a = load_layer_a_retrieval_cache(cache_p, principal=eval_p)
+    rows_out = (
+        [json.loads(ln) for ln in gen_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if gen_path.is_file()
+        else []
+    )
+    done_ids = {str(r["query_id"]) for r in rows_out}
 
     layer_a_cache_hits = 0
     try:
@@ -962,12 +962,13 @@ def run_layer_b_live_eval(
                 doc_scores = resolve_retriever_doc_scores(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
                 )
-                fed_docs = [c.doc_id for c in cached_entry.chunks] if cached_entry else None
+                md_mode = resolve_multi_doc_mode(res, cached_entry=cached_entry)
+                fed_docs = resolve_prompt_fed_doc_ids(cached_entry, multi_doc_mode=md_mode)
                 abstained, ans_text, cited_doc_ids, synthesis_mode = extract_layer_b_pack_result(
                     res,
                     retriever_doc_scores=doc_scores,
                     prompt_fed_doc_ids=fed_docs,
-                    multi_doc_mode=resolve_multi_doc_mode(res, cached_entry=cached_entry),
+                    multi_doc_mode=md_mode,
                     include_caveats=False,
                 )
                 if q.expected_abstain:
@@ -1012,7 +1013,8 @@ def run_layer_b_live_eval(
         "subset": subset,
         "lora_adapter_path": resolved_lora_path,
         "lora_enabled": lora_enabled,
-        "reuse_layer_a_cache": reuse_layer_a_cache,
+        "reuse_layer_a_cache": effective_reuse,
+        "layer_a_cache_tag": layer_a_cache_tag,
         "layer_a_cache_hits": layer_a_cache_hits,
         "queries_evaluated": len(rows_out),
         "live_mlx_syntheses": sum(1 for r in rows_out if r.get("synthesis_mode") in live_modes),

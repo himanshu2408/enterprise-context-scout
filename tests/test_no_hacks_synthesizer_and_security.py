@@ -1140,8 +1140,12 @@ def test_v5_bucket_c_multi_doc_mode_gates_top5_focus_and_anti_blending_prompt() 
     for idx in range(5, 12):
         assert f"doc_id=doc_{idx:02d}" not in p_single
     assert "do not blend numbers, SLAs, or policies from unrelated customers" in p_single
-    for idx in range(12):
+    assert "In `executive_summary`, state the direct answer in the very first 1-2" in p_single
+    for idx in range(10):
         assert f"doc_id=doc_{idx:02d}" in p_multi
+    for idx in range(10, 12):
+        assert f"doc_id=doc_{idx:02d}" not in p_multi
+    assert p_multi.count("Retrieved Corpus Chunk (chunk_id=") == 18
 
     # Live AgenticDocRetriever returning multi_doc_mode=False must default to top-5 doc focus!
     class _HybridLiveRepo(InMemoryRLSRepository):

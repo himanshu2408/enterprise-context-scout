@@ -541,4 +541,74 @@ def test_cold_vs_cached_multi_doc_mode_parity_seam() -> None:
         multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=cached_entry),
     )
     assert cold_out[2] == warm_out[2]
-    assert len(cold_out[2]) == 6
+    assert len(cold_out[2]) == 5
+
+
+def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) -> None:
+    """#93: --layer-a-cache-tag resolves cross-run caches and fails closed if missing."""
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+        CachedLayerAEntry,
+        resolve_erb_layer_a_cache_path,
+        resolve_multihop_layer_a_cache_paths,
+        resolve_prompt_fed_doc_ids,
+    )
+
+    reports = tmp_path / "reports"
+    reports.mkdir(parents=True)
+    erb_v5 = reports / "layer_a_chunks_512k_dev_dev50_pr91_v5.jsonl"
+    erb_v5.write_text("", encoding="utf-8")
+    resolved_erb = resolve_erb_layer_a_cache_path(
+        reports, "512k", "dev", "dev50", "pr91_v6", "pr91_v5"
+    )
+    assert resolved_erb == erb_v5
+    with pytest.raises(FileNotFoundError, match="missing_tag"):
+        resolve_erb_layer_a_cache_path(reports, "512k", "dev", "dev50", "pr91_v6", "missing_tag")
+
+    mh_reports = tmp_path / "mh_reports"
+    mh_reports.mkdir(parents=True)
+    mh_chunks = mh_reports / "multihop_pr91_v5_dev40_layer_a_chunks.jsonl"
+    mh_json = mh_reports / "multihop_pr91_v5_dev40_layer_a.json"
+    mh_chunks.write_text("", encoding="utf-8")
+    mh_json.write_text("{}", encoding="utf-8")
+    assert resolve_multihop_layer_a_cache_paths(
+        mh_reports, tag="pr91_v6_dev40", subset="dev40", layer_a_cache_tag="pr91_v5"
+    ) == (mh_chunks, mh_json)
+    assert resolve_multihop_layer_a_cache_paths(
+        mh_reports, tag="pr91_v6_dev40", subset="dev40", layer_a_cache_tag="pr91_v5_dev40"
+    ) == (mh_chunks, mh_json)
+    with pytest.raises(FileNotFoundError, match="missing_mh"):
+        resolve_multihop_layer_a_cache_paths(
+            mh_reports, tag="pr91_v6_dev40", subset="dev40", layer_a_cache_tag="missing_mh"
+        )
+
+    tid = uuid4()
+    twelve_chunks = [
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=tid,
+            domain_id="bench_redwood_1k",
+            doc_id=f"d{i:02d}",
+            doc_title=f"Doc {i}",
+            source_uri=f"bench://confluence/d{i:02d}",
+            market_scope=None,
+            published_date=date(2025, 2, 11),
+            authority_weight=1.0,
+            section_heading="S",
+            contextual_header=f"[confluence | d{i:02d}]",
+            verbatim_content=f"Body {i}",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=[0.1] * 8,
+            source_type="confluence",
+            chunk_ordinal=0,
+        )
+        for i in range(12)
+    ]
+    entry = CachedLayerAEntry("q", [c.doc_id for c in twelve_chunks], {}, twelve_chunks, False)
+    assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=False) == [
+        f"d{i:02d}" for i in range(5)
+    ]
+    assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=True) == [
+        f"d{i:02d}" for i in range(10)
+    ]
+    assert resolve_prompt_fed_doc_ids(None, multi_doc_mode=True) is None
