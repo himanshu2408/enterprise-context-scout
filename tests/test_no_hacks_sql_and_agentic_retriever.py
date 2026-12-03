@@ -1079,3 +1079,107 @@ def test_v4_no_gin_phrase_recheck_or_grammatical_cap_phrase_leak() -> None:
     assert "@@ phraseto_tsquery" not in tools_sql_src
     assert "dc.fts_doc @@ plainto_tsquery('english', %s)" in tools_sql_src
     assert "ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))" in tools_sql_src
+
+
+def test_v5_gap_check_512_tokens_unclosed_thought_and_null_doc_window(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Regression (#78): 512-token gap check, unclosed thought strip & null doc_id handling."""
+    from context_scout.agents.workflow_pkg.agentic_doc_tools import (
+        analyze_gaps_with_llm,
+        invoke_llm_json,
+    )
+
+    sample_chunk = DocChunkRecord(
+        chunk_id=uuid4(),
+        tenant_id=uuid4(),
+        domain_id="d_v5",
+        doc_id="doc-pooled-1",
+        doc_title="SDK Auth Tickets",
+        source_uri="jira://SDK-10",
+        market_scope=None,
+        published_date=date(2025, 7, 1),
+        authority_weight=1.0,
+        section_heading="Overview",
+        contextual_header="[jira | SDK Auth Tickets]",
+        verbatim_content="Initial SDK bug triage references follow-up ticket.",
+        metadata_json={},
+        allowed_scopes=["public_eng"],
+        embedding=_unit_vec(768, 0),
+        source_type="jira",
+        chunk_ordinal=3,
+    )
+    seen_calls: list[tuple[str, int]] = []
+
+    def _unclosed_channel_llm(prompt: str, max_tokens: int) -> str:
+        seen_calls.append((prompt, max_tokens))
+        return (
+            '<|channel>thought\nSnippet [1] has metadata {"tier": 1}. Need ticket details.\n'
+            '{"sufficient": false, "multi_doc_set_query": false, "missing_info": "ticket body", '
+            '"follow_ups": ['
+            '{"tool": "doc_window", "doc_id": null, "center_ordinal": 0}, '
+            '{"tool": "doc_window", "doc_id": "", "center_ordinal": 0}, '
+            '{"tool": "hybrid", "query": "SDK-10 root cause"}'
+            "]}"
+        )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        dec1, g_fail1, inj1 = analyze_gaps_with_llm(
+            query="What caused SDK-10?",
+            ranked_docs=["doc-pooled-1"],
+            cur_top_map={"doc-pooled-1": sample_chunk},
+            valid_pool_doc_ids=frozenset({"doc-pooled-1"}),
+            available_source_types=("jira",),
+            domain_id="d_v5",
+            prior_queries=("What caused SDK-10?",),
+            hop_index=1,
+            llm_complete_fn=_unclosed_channel_llm,
+        )
+    assert len(seen_calls) == 1
+    sent_prompt, sent_max_tokens = seen_calls[0]
+    assert sent_max_tokens == 512 and '"doc_id": null' not in sent_prompt
+    assert g_fail1 == 0 and not dec1.parse_failed and inj1 == 0
+    assert len(dec1.follow_ups) == 1 and dec1.follow_ups[0].query == "SDK-10 root cause"
+    assert "unpooled doc_id" not in caplog.text
+
+    obj_tag, fail_tag = invoke_llm_json(
+        lambda _p, _m: '<thought>Checking completeness...\n{"sufficient": true, "follow_ups": []}',
+        "prompt",
+        512,
+        stage_label="hop1_gap_check",
+    )
+    assert not fail_tag and obj_tag == {"sufficient": True, "follow_ups": []}
+
+    obj_trunc, fail_trunc = invoke_llm_json(
+        lambda _p, _m: "<|channel>thought\nStill thinking without emitting JSON at all",
+        "prompt",
+        512,
+        stage_label="hop1_gap_check",
+    )
+    assert fail_trunc and obj_trunc is None
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        dec2, g_fail2, inj2 = analyze_gaps_with_llm(
+            query="What caused SDK-10?",
+            ranked_docs=["doc-pooled-1"],
+            cur_top_map={"doc-pooled-1": sample_chunk},
+            valid_pool_doc_ids=frozenset({"doc-pooled-1"}),
+            available_source_types=("jira",),
+            domain_id="d_v5",
+            prior_queries=("What caused SDK-10?",),
+            hop_index=1,
+            llm_complete_fn=lambda _p, _m: json.dumps(
+                {
+                    "sufficient": False,
+                    "follow_ups": [
+                        {"tool": "doc_window", "doc_id": "evil-unpooled-doc", "center_ordinal": 0},
+                        {"tool": "doc_window", "doc_id": "doc-pooled-1", "center_ordinal": 4},
+                    ],
+                }
+            ),
+        )
+    assert g_fail2 == 0 and inj2 == 1
+    assert [f.doc_id for f in dec2.follow_ups] == ["doc-pooled-1"]
+    assert "evil-unpooled-doc" in caplog.text
