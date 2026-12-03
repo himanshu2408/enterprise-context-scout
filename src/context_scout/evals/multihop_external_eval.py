@@ -35,6 +35,7 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     DEFAULT_LORA_ADAPTER_PATH,
     AgenticFailureTracker,
     CachedLayerAEntry,
+    assert_domain_has_visible_chunks,
     build_agentic_doc_retriever,
     build_bench_workflow,
     build_live_mlx_complete_fn,
@@ -431,6 +432,7 @@ def run_multihop_external_eval(
     ):
         layer_a_payload = json.loads(layer_a_report_path.read_text(encoding="utf-8"))
     else:
+        assert_domain_has_visible_chunks(mgr, eval_p, MULTIHOP_DOMAIN_ID)
         q_sub_cache_path = cache_dir / "subquery_vecs_multihop.json"
         cached_subvecs: dict[str, list[float]] = (
             json.loads(q_sub_cache_path.read_text(encoding="utf-8"))

@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from context_scout.config import ScoutSettings
 from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
@@ -29,8 +30,9 @@ from context_scout.evals.multihop_external_eval import (
     run_multihop_external_eval,
 )
 
-_DEFAULT_UNCONFIGURED_ADMIN_URL = "postgresql://postgres@127.0.0.1:5432/context_scout"
-_DEFAULT_UNCONFIGURED_APP_URL = "postgresql://scout_app_user@127.0.0.1:5432/context_scout"
+
+class BenchmarkDatabaseConfigError(RuntimeError):
+    """Raised when benchmark DB configuration is missing or targets the main daily-driver DB."""
 
 
 def _read_dotenv_var(env_file: Path, key: str) -> str:
@@ -45,32 +47,56 @@ def _read_dotenv_var(env_file: Path, key: str) -> str:
     return ""
 
 
+def _db_identity(url: str) -> tuple[int, str]:
+    parsed = urlparse(url.strip())
+    port = parsed.port if parsed.port is not None else 5432
+    db_name = parsed.path.lstrip("/").strip()
+    return port, db_name
+
+
+def _main_db_identities(env_file: Path | None) -> set[tuple[int, str]]:
+    """Reads main daily-driver DB (port, db_name) identities dynamically from ScoutSettings."""
+    if env_file is not None and env_file.is_file():
+        settings = ScoutSettings(_env_file=env_file)  # type: ignore[call-arg]
+    else:
+        settings = ScoutSettings(_env_file=None)  # type: ignore[call-arg]
+    identities: set[tuple[int, str]] = set()
+    for raw_url in (settings.db_app_url, settings.db_admin_url):
+        if raw_url and raw_url.strip():
+            identities.add(_db_identity(raw_url))
+    return identities
+
+
 def resolve_bench_db_url(
     explicit_url: str | None,
     *,
     env_var: str,
-    fallback_env_var: str,
-    settings_attr: str,
-    default_unconfigured: str,
     cli_flag: str,
     env_file: Path | None = Path(".env"),
 ) -> str:
-    """Resolves benchmark DB URL from CLI, env, .env, or ScoutSettings; fails closed if unset."""
+    """Resolves isolated bench DB URL from CLI or SCOUT_BENCH_DB_* only; fails closed otherwise."""
     candidate = (
         (explicit_url or "").strip()
         or os.environ.get(env_var, "").strip()
         or (_read_dotenv_var(env_file, env_var) if env_file is not None else "")
-        or os.environ.get(fallback_env_var, "").strip()
     )
-    if not candidate and env_file is not None and env_file.is_file():
-        settings = ScoutSettings(_env_file=env_file)  # type: ignore[call-arg]
-        val = str(getattr(settings, settings_attr, "") or "").strip()
-        if val and val != default_unconfigured:
-            candidate = val
     if not candidate:
-        raise RuntimeError(
-            f"Benchmark database URL is unset; configure {env_var} (or {fallback_env_var}) "
-            f"in the environment/.env or pass {cli_flag}."
+        raise BenchmarkDatabaseConfigError(
+            f"Benchmark database URL is unset; configure {env_var} in the environment/.env "
+            f"or pass {cli_flag}. Falling back to SCOUT_DB_* is forbidden."
+        )
+    cand_port, cand_db = _db_identity(candidate)
+    main_ids = _main_db_identities(env_file)
+    if (cand_port, cand_db) in main_ids:
+        raise BenchmarkDatabaseConfigError(
+            f"Refusing to target main daily-driver database (port={cand_port}, db={cand_db!r}) "
+            f"matched from ScoutSettings; configure an isolated benchmark database via "
+            f"{env_var} or {cli_flag}."
+        )
+    if not cand_db or "bench" not in cand_db.lower():
+        raise BenchmarkDatabaseConfigError(
+            f"Refusing non-benchmark database name {cand_db!r} for {env_var}; "
+            "expected an isolated benchmark database name containing 'bench'."
         )
     return candidate
 
@@ -225,9 +251,6 @@ def main(argv: list[str] | None = None) -> int:
         resolve_bench_db_url(
             args.bench_admin_url,
             env_var="SCOUT_BENCH_DB_ADMIN_URL",
-            fallback_env_var="SCOUT_DB_ADMIN_URL",
-            settings_attr="db_admin_url",
-            default_unconfigured=_DEFAULT_UNCONFIGURED_ADMIN_URL,
             cli_flag="--bench-admin-url",
         )
         if needs_admin
@@ -237,9 +260,6 @@ def main(argv: list[str] | None = None) -> int:
         resolve_bench_db_url(
             args.bench_app_url,
             env_var="SCOUT_BENCH_DB_APP_URL",
-            fallback_env_var="SCOUT_DB_APP_URL",
-            settings_attr="db_app_url",
-            default_unconfigured=_DEFAULT_UNCONFIGURED_APP_URL,
             cli_flag="--bench-app-url",
         )
         if needs_app
