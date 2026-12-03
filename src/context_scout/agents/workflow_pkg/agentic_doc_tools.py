@@ -26,21 +26,34 @@ logger = logging.getLogger(__name__)
 _GRAMMATICAL_FUNCTION_WORDS: frozenset[str] = frozenset(
     {
         "a",
+        "about",
+        "across",
+        "after",
+        "against",
+        "among",
         "an",
         "and",
         "are",
+        "around",
         "as",
         "at",
         "be",
         "been",
+        "before",
+        "behind",
+        "below",
         "being",
+        "between",
+        "beyond",
         "but",
         "by",
         "can",
         "could",
+        "despite",
         "did",
         "do",
         "does",
+        "during",
         "for",
         "from",
         "had",
@@ -60,8 +73,10 @@ _GRAMMATICAL_FUNCTION_WORDS: frozenset[str] = frozenset(
         "or",
         "our",
         "out",
+        "over",
         "shall",
         "should",
+        "since",
         "so",
         "some",
         "such",
@@ -76,8 +91,15 @@ _GRAMMATICAL_FUNCTION_WORDS: frozenset[str] = frozenset(
         "they",
         "this",
         "those",
+        "through",
+        "throughout",
         "to",
+        "toward",
+        "towards",
+        "under",
+        "until",
         "up",
+        "upon",
         "was",
         "we",
         "were",
@@ -85,12 +107,15 @@ _GRAMMATICAL_FUNCTION_WORDS: frozenset[str] = frozenset(
         "when",
         "where",
         "which",
+        "while",
         "who",
         "whom",
         "whose",
         "why",
         "will",
         "with",
+        "within",
+        "without",
         "would",
         "you",
         "your",
@@ -293,9 +318,20 @@ def build_syntactic_query_probes(query: str) -> QueryProbePlan:
     q = " ".join(query.split()).strip()
     phrases = list(_QUOTED_RE.findall(q))
     cap_phrases = re.findall(r"\b([A-Z][A-Za-z0-9]{1,}(?:\s+[A-Z][A-Za-z0-9]{1,})+)\b", q)
-    for cp in cap_phrases[:3]:
-        if cp not in phrases:
-            phrases.append(cp)
+    added_cap = 0
+    for raw_cp in cap_phrases:
+        cp_words = raw_cp.split()
+        while cp_words and cp_words[0].lower() in _GRAMMATICAL_FUNCTION_WORDS:
+            cp_words.pop(0)
+        while cp_words and cp_words[-1].lower() in _GRAMMATICAL_FUNCTION_WORDS:
+            cp_words.pop()
+        if len(cp_words) >= 2:
+            cp = " ".join(cp_words)
+            if cp not in phrases:
+                phrases.append(cp)
+                added_cap += 1
+                if added_cap >= 3:
+                    break
 
     tokens = extract_grammatical_content_tokens(q)
     identifiers = [

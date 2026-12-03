@@ -985,10 +985,24 @@ def test_pg17_ranked_fts_beats_heap_order_and_enforces_structured_filters_under_
             gold_row = next(item for item in pool if item[0].chunk_id == gold_target.chunk_id)
             assert gold_row[2] == 1
 
+            quoted_pool = repo.fetch_agentic_candidate_pool(
+                conn,
+                domain_id,
+                q_vec,
+                ['"ZephyrQuorum Consensus"'],
+                vec_limit=10,
+                per_probe_limit=10,
+            )
+            quoted_gold = next(
+                item for item in quoted_pool if item[0].chunk_id == gold_target.chunk_id
+            )
+            assert quoted_gold[2] == 1
+
             lex_top = repo.search_doc_chunks_lexical_exact(
                 conn,
                 domain_id,
                 ["zephyrquorum"],
+                phrase_queries=["Consensus Specification"],
                 top_k=5,
             )
             assert lex_top[0].chunk_id == gold_target.chunk_id
@@ -1034,3 +1048,34 @@ def test_pg17_ranked_fts_beats_heap_order_and_enforces_structured_filters_under_
             adm.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (domain_id,))
             adm.execute("DELETE FROM domain_packs WHERE domain_id = %s;", (domain_id,))
             adm.commit()
+
+
+def test_v4_no_gin_phrase_recheck_or_grammatical_cap_phrase_leak() -> None:
+    """Regression (#62): no '<->' GIN TOAST rechecks and no sentence-initial preposition phrases."""
+    from context_scout.agents.workflow_pkg.agentic_doc_tools import build_syntactic_query_probes
+
+    q = (
+        "Across Redwood's Go, Python, and TypeScript SDKs, which SDK has the highest number "
+        "of customer-reported auth-related bug reports, and what are the corresponding "
+        "support ticket IDs?"
+    )
+    plan = build_syntactic_query_probes(q)
+    assert "Across Redwood" not in plan.phrase_queries
+    assert '"Across Redwood"' not in plan.websearch_probes
+    assert "TypeScript SDKs" in plan.phrase_queries
+    assert '"TypeScript SDKs"' in plan.websearch_probes
+
+    gateway_plan = build_syntactic_query_probes(
+        "During Redwood Gateway failover, what did Control Plane report?"
+    )
+    assert "During Redwood Gateway" not in gateway_plan.phrase_queries
+    assert "Redwood Gateway" in gateway_plan.phrase_queries
+    assert "Control Plane" in gateway_plan.phrase_queries
+
+    tools_sql_src = (REPO_ROOT / "src/context_scout/db/repos/pg_doc_agentic_tools.py").read_text(
+        encoding="utf-8"
+    )
+    assert "@@ websearch_to_tsquery" not in tools_sql_src
+    assert "@@ phraseto_tsquery" not in tools_sql_src
+    assert "dc.fts_doc @@ plainto_tsquery('english', %s)" in tools_sql_src
+    assert "ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))" in tools_sql_src
