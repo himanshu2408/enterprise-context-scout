@@ -449,6 +449,27 @@ class TestUnseenRepoBenchmarkSuiteAndStats:
         assert pos_res["verified"] is True
         assert pos_res["adapters_present"] is True
 
+        # Partial presence (code adapter verified on disk, doc adapter quarantined/absent):
+        # allow_base_open_weights=True still audits code_st SHA-256 and serves base_open_weights.
+        doc_st.unlink()
+        partial_res = verify_frozen_adapter_integrity(
+            tmp_path, expected_code_sha256=code_sha, allow_base_open_weights=True
+        )
+        assert partial_res["verified"] is True
+        assert partial_res["serving_mode"] == "base_open_weights"
+        assert partial_res["adapters_present"] is False
+        assert partial_res["code_adapter_sha256"] == code_sha
+        assert partial_res["doc_adapter_sha256"] is None
+        with pytest.raises(FileNotFoundError):
+            verify_frozen_adapter_integrity(
+                tmp_path, expected_code_sha256=code_sha, allow_base_open_weights=False
+            )
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            verify_frozen_adapter_integrity(
+                tmp_path, expected_code_sha256="0" * 64, allow_base_open_weights=True
+            )
+        save_safetensors_numpy(real_tensors, str(doc_st))
+
         # Tamper check on temporary copy
         with pytest.raises(ValueError, match="SHA-256 mismatch"):
             verify_frozen_adapter_integrity(

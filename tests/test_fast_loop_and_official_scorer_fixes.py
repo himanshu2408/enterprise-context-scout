@@ -688,6 +688,7 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
             domain_constraints_and_caveats=["None."],
             known_risks_and_failure_modes=["None."],
             verified_citations=[cit],
+            synthesis_mode="live_base_gemma4_json",
         ),
         preflight_report=PreFlightValidationReport(
             passed=True, normalized_rrf_score=0.91, citations_verified_100_pct=True
@@ -714,8 +715,56 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
     assert summary["lora_enabled"] is False
     assert summary["layer_a_cache_hits"] == 1
     call_kwargs = fake_wf.run.call_args.kwargs
-    assert len(call_kwargs["doc_chunks"]) == 1
-    assert call_kwargs["doc_chunks"][0].doc_id == "d_visible"
+    assert len(call_kwargs["pre_retrieved_chunks"]) == 1
+    assert call_kwargs["pre_retrieved_chunks"][0].doc_id == "d_visible"
+
+    # Seam check: when ImplementationContextPack has only 1 verified citation in
+    # supporting_doc_citations, extract_layer_b_pack_result must still recover confident
+    # multi-doc evidence from retriever_doc_scores (not short-circuit on non-empty supporting)!
+    abstained_m, _ans_m, docs_m, _mode_m = extract_layer_b_pack_result(
+        pack,
+        retriever_doc_scores={
+            "d_visible": 0.91,
+            "d_second_hop": 0.86,
+            "d_third_hop": 0.80,
+            "d_low_noise": 0.19,
+        },
+    )
+    assert abstained_m is False
+    assert docs_m == ["d_visible", "d_second_hop", "d_third_hop"]
+
+    # Extractive fallback brief with 12 mechanical citations must cap via retriever_doc_scores (<=4)
+    cits_12 = [
+        DocCitationSpan(
+            chunk_id=str(uuid4()),
+            doc_id=f"d_ext_{i}",
+            doc_title=f"Doc {i}",
+            source_uri=f"bench://doc/{i}",
+            section_heading="Main",
+            verbatim_quote="Retention is 90 days.",
+        )
+        for i in range(12)
+    ]
+    extractive_pack = pack.model_copy(
+        update={
+            "supporting_doc_citations": cits_12,
+            "domain_knowledge_brief": pack.domain_knowledge_brief.model_copy(
+                update={
+                    "verified_citations": cits_12,
+                    "synthesis_mode": "deterministic_extractive_fallback",
+                }
+            )
+            if pack.domain_knowledge_brief is not None
+            else None,
+        }
+    )
+    scores_12 = {f"d_ext_{i}": round(0.95 - 0.05 * i, 2) for i in range(12)}
+    abstained_ext, _ans_ext, docs_ext, mode_ext = extract_layer_b_pack_result(
+        extractive_pack, retriever_doc_scores=scores_12
+    )
+    assert abstained_ext is False
+    assert mode_ext == "deterministic_extractive_fallback"
+    assert docs_ext == ["d_ext_0", "d_ext_1", "d_ext_2", "d_ext_3"]
 
     # Also verify extract_layer_b_pack_result abstention contract directly
     abstained, ans, docs, mode = extract_layer_b_pack_result(
@@ -727,6 +776,88 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
         )
     )
     assert abstained is True and ans == "" and docs == [] and mode == "abstained"
+
+
+def test_seam_empty_pre_retrieved_chunks_skips_sql_and_multihop_wires_subquery_embed(
+    tmp_path: Path,
+) -> None:
+    """Empty pre_retrieved_chunks=[] skips SQL; multihop_external_eval wires embed_fn & cache."""
+    from context_scout.agents.domain_registry import DomainRegistry
+    from context_scout.agents.scout_workflow import LocalGemmaClient, ScoutWorkflow
+    from context_scout.schemas.contracts import AuthorityRules, DomainPackManifest
+
+    tenant_id = hf_runner.BENCH_TENANT_ID
+    principal = PrincipalContext(
+        user_id="seam_u",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng", "public_docs"],
+        tenant_id=tenant_id,
+    )
+    sql_calls: list[str] = []
+
+    class _NoSqlRepo:
+        def list_visible_code_files(self, *args: Any, **kwargs: Any) -> list[Any]:
+            return []
+
+        def resolve_branch_overlay(self, *args: Any, **kwargs: Any) -> tuple[None, list[Any]]:
+            return None, []
+
+        def count_visible_doc_chunks(self, *args: Any, **kwargs: Any) -> tuple[int, int]:
+            sql_calls.append("count")
+            return 10, 0
+
+        def search_visible_doc_chunks_calibrated(self, *args: Any, **kwargs: Any) -> Any:
+            sql_calls.append("search_calibrated")
+            raise AssertionError("Should not run calibrated SQL when pre_retrieved_chunks=[]")
+
+        def search_visible_doc_chunks(self, *args: Any, **kwargs: Any) -> Any:
+            sql_calls.append("search_visible")
+            raise AssertionError("Should not run fallback SQL when pre_retrieved_chunks=[]")
+
+        def search_doc_chunks_hybrid_rrf(self, *args: Any, **kwargs: Any) -> Any:
+            sql_calls.append("hybrid_rrf")
+            raise AssertionError("Should not run hybrid_rrf when pre_retrieved_chunks=[]")
+
+        def search_doc_chunks_lexical_exact(self, *args: Any, **kwargs: Any) -> Any:
+            sql_calls.append("lexical_exact")
+            raise AssertionError("Should not run lexical_exact when pre_retrieved_chunks=[]")
+
+    reg = DomainRegistry(Path("domains"))
+    reg.load_all()
+    reg.register(
+        DomainPackManifest(
+            domain_id="bench_seam_doc",
+            display_name="Seam Doc",
+            base_model_id="google/gemma-4-26B-A4B-it",
+            lora_adapter_id="adapter_seam",
+            lora_adapter_path="adapters/none",
+            lora_enabled=False,
+            mcp_read_tools_allowed=["list_visible_doc_chunks"],
+            authority_rules=AuthorityRules(primary_truth_source="document"),
+            output_contract="DomainKnowledgeBrief",
+            default_scopes=["public_eng", "public_docs"],
+        )
+    )
+    wf = ScoutWorkflow(
+        registry=reg,
+        repo=_NoSqlRepo(),
+        local_client=LocalGemmaClient(offline_mode=True, use_live_mlx=False),
+    )
+    empty_res = wf.run(
+        user_prompt="What is the missing migration window?",
+        principal=principal,
+        domain_id="bench_seam_doc",
+        pre_retrieved_chunks=[],
+    )
+    assert isinstance(empty_res, InsufficientContextDiagnostic)
+    assert sql_calls == []
+
+    # Verify multihop_external_eval forwards embed_fn into build_agentic_doc_retriever
+    mh_src = (
+        Path(__file__).resolve().parents[1] / "src/context_scout/evals/multihop_external_eval.py"
+    ).read_text(encoding="utf-8")
+    assert "embed_fn=" in mh_src
+    assert "pre_retrieved_chunks=" in mh_src
 
 
 def test_qualification_cli_fast_loop_flags_and_dev50_test_guard(tmp_path: Path) -> None:

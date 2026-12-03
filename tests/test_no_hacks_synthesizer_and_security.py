@@ -693,6 +693,124 @@ def test_mlx_dpo_no_strawman_decoys_dynamic_disjointness_and_frozen_sha() -> Non
     assert math.isclose(mixed_summary["val_dpo_preference_accuracy"], 0.5, rel_tol=1e-6)
 
 
+def test_singleton_local_gemma_client_never_leaks_retrieved_chunks_across_requests() -> None:
+    """SEV-0 regression: shared LocalGemmaClient singleton must never bleed retrieved chunks."""
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from context_scout.db.schema import CodeFileRecord
+    from context_scout.schemas.contracts import AuthorityRules, DomainPackManifest
+
+    tenant_a = uuid4()
+    tenant_b = uuid4()
+    principal_a = PrincipalContext(
+        user_id="tenant_a_doc_user",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public", "public_docs", "public_eng"],
+        tenant_id=tenant_a,
+    )
+    principal_b = PrincipalContext(
+        user_id="tenant_b_code_user",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public", "public_eng"],
+        tenant_id=tenant_b,
+    )
+
+    repo = InMemoryRLSRepository()
+    doc_chunk_a = _make_doc_chunk(
+        doc_id="tenant_a_keepalive_doc",
+        title="HTTP Pool Keepalive Session Tokens",
+        content=(
+            "Configure HTTP pool keepalive limits and session tokens via "
+            "KeepalivePoolConfig(max_keepalive_connections=20, keepalive_expiry=15.0)."
+        ),
+        domain_id="doc_domain_a",
+    )
+    doc_chunk_a = replace(doc_chunk_a, tenant_id=tenant_a)
+    repo.insert_doc_chunk(principal_a, doc_chunk_a)
+
+    code_file_b = CodeFileRecord(
+        file_id=uuid4(),
+        tenant_id=tenant_b,
+        domain_id="code_domain_b",
+        repo_name="http_pool_lib",
+        file_path="pool/config.py",
+        git_commit_sha="a" * 40,
+        git_blob_sha="b" * 40,
+        language="python",
+        allowed_scopes=["public_eng"],
+        raw_content=(
+            "class PoolLimits:\n"
+            "    def configure_keepalive(self, max_keepalive: int = 10) -> int:\n"
+            "        return max_keepalive\n"
+        ),
+        line_count=3,
+    )
+    repo.insert_code_file(principal_b, code_file_b)
+
+    reg = DomainRegistry(REPO_ROOT / "domains")
+    reg.load_all()
+    reg.register(
+        DomainPackManifest(
+            domain_id="doc_domain_a",
+            display_name="Doc Domain A",
+            base_model_id="google/gemma-4-26B-A4B-it",
+            lora_adapter_id="adapter_doc_a",
+            lora_adapter_path="adapters/none",
+            lora_enabled=False,
+            mcp_read_tools_allowed=["list_visible_doc_chunks"],
+            authority_rules=AuthorityRules(primary_truth_source="document"),
+            output_contract="DomainKnowledgeBrief",
+            default_scopes=["public", "public_docs", "public_eng"],
+        )
+    )
+    reg.register(
+        DomainPackManifest(
+            domain_id="code_domain_b",
+            display_name="Code Domain B",
+            base_model_id="google/gemma-4-26B-A4B-it",
+            lora_adapter_id="adapter_code_b",
+            lora_adapter_path="adapters/none",
+            lora_enabled=False,
+            mcp_read_tools_allowed=["list_visible_code_files"],
+            authority_rules=AuthorityRules(primary_truth_source="code"),
+            output_contract="ImplementationContextPack",
+            default_scopes=["public_eng"],
+        )
+    )
+
+    shared_client = LocalGemmaClient(offline_mode=True, use_live_mlx=False)
+    wf = ScoutWorkflow(registry=reg, repo=repo, local_client=shared_client)
+
+    # Populate shared_client._last_retrieved_chunks in the active context (simulating prior doc req)
+    kb_a = shared_client.generate_domain_knowledge_brief(
+        user_prompt="How do we configure HTTP pool keepalive limits and session tokens?",
+        domain_id="doc_domain_a",
+        repo=repo,
+        principal=principal_a,
+    )
+    assert kb_a is not None
+    assert len(shared_client._last_retrieved_chunks) == 1
+    res_a = wf.run(
+        user_prompt="How do we configure HTTP pool keepalive limits and session tokens?",
+        principal=principal_a,
+        domain_id="doc_domain_a",
+    )
+    assert not isinstance(res_a, InsufficientContextDiagnostic)
+
+    # Request 2 (Tenant B code domain, >=8-term decoy query): must NOT read Tenant A's chunks!
+    res_b = wf.run(
+        user_prompt=(
+            "How does the photovoltaic solar inverter aquarium controller configure "
+            "HTTP pool keepalive limits and session tokens?"
+        ),
+        principal=principal_b,
+        domain_id="code_domain_b",
+    )
+    assert isinstance(res_b, InsufficientContextDiagnostic)
+    assert res_b.paid_tokens_spent == 0
+
+
 def test_touched_python_files_strictly_within_1200_loc_limit() -> None:
     """Every owned Python module and test file must remain <= 1,200 LOC."""
     for rel_path in OWNED_FILES:

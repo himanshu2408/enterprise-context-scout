@@ -672,6 +672,17 @@ def test_pg17_ranked_fts_beats_heap_order_and_enforces_structured_filters_under_
                 top_k=5,
             )
             assert lex_date_excluded == []
+
+            # 3. 3-way Hybrid RRF preserves disjunctive title_ranked & acronym recall (>= 0.80)
+            rrf_hits = repo.search_doc_chunks_hybrid_rrf(
+                conn=conn,
+                domain_id=domain_id,
+                query_text="What is ZephyrQuorum in relational and transactional consensus?",
+                query_embedding=q_vec,
+                top_k=5,
+            )
+            assert rrf_hits and rrf_hits[0].item_id == gold_target.chunk_id
+            assert rrf_hits[0].normalized_rrf_score >= 0.80
     finally:
         with psycopg.connect(settings.db_admin_url) as adm:
             adm.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (domain_id,))

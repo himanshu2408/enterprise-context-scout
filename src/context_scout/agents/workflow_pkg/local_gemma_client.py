@@ -10,6 +10,7 @@ import urllib.request
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
@@ -56,6 +57,13 @@ from context_scout.security.guardrails import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CLIENT_LAST_RETRIEVED_CHUNKS: ContextVar[dict[int, list[Any]] | None] = ContextVar(
+    "context_scout_client_last_retrieved_chunks", default=None
+)
+_CLIENT_LAST_DOC_SCORES: ContextVar[dict[int, dict[str, float]] | None] = ContextVar(
+    "context_scout_client_last_doc_scores", default=None
+)
 
 
 class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
@@ -158,6 +166,26 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         else:
             cur[id(self)] = value
         _CLIENT_GPU_DEGRADED.set(cur)
+
+    @property
+    def _last_retrieved_chunks(self) -> list[Any]:
+        return list((_CLIENT_LAST_RETRIEVED_CHUNKS.get() or {}).get(id(self), ()))
+
+    @_last_retrieved_chunks.setter
+    def _last_retrieved_chunks(self, value: list[Any]) -> None:
+        cur = dict(_CLIENT_LAST_RETRIEVED_CHUNKS.get() or {})
+        cur[id(self)] = list(value)
+        _CLIENT_LAST_RETRIEVED_CHUNKS.set(cur)
+
+    @property
+    def _last_doc_scores(self) -> dict[str, float]:
+        return dict((_CLIENT_LAST_DOC_SCORES.get() or {}).get(id(self), {}))
+
+    @_last_doc_scores.setter
+    def _last_doc_scores(self, value: dict[str, float]) -> None:
+        cur = dict(_CLIENT_LAST_DOC_SCORES.get() or {})
+        cur[id(self)] = dict(value)
+        _CLIENT_LAST_DOC_SCORES.set(cur)
 
     def _get_domain_manifest(self, domain_id: str | None) -> DomainPackManifest | None:
         if not domain_id:

@@ -470,7 +470,7 @@ class DocBriefSynthesizerMixin:
         if domain_plugin is not None and hasattr(domain_plugin, "expand_query_plan"):
             plan = domain_plugin.expand_query_plan(plan)
 
-        if pre_retrieved_chunks:
+        if pre_retrieved_chunks is not None:
             chunks = list(pre_retrieved_chunks)
         else:
             raw_underlying = getattr(bound_repo, "_repo", bound_repo)
@@ -725,8 +725,10 @@ class DocBriefSynthesizerMixin:
                 )
                 + (
                     "\n\nAdditional Grounding Rules:\n"
-                    "- Keep any <thought> reasoning concise (<= 150 words) so the JSON output is "
-                    "never truncated.\n"
+                    "- Keep any <thought> reasoning concise (<= 150 words) and keep each "
+                    "`verified_citations[].verbatim_quote` to an exact 1-2 sentence substring "
+                    "(<= 300 chars) copied verbatim from its chunk so the JSON output is never "
+                    "truncated.\n"
                     "- Include `sufficiency_verdict` ('sufficient' | 'partial' | 'insufficient') "
                     "and `missing_aspects` (list of missing sub-topics).\n"
                     "- Answer the user's question directly and thoroughly ONLY from the chunks "
@@ -744,7 +746,8 @@ class DocBriefSynthesizerMixin:
                     "core question, or `'partial'` when the chunks genuinely answer the core "
                     "subject or majority of facets while leaving minor sub-details uncovered "
                     "(listing those in `missing_aspects`).\n"
-                    "- Set `sufficiency_verdict` to `'insufficient'` with empty `citation_ids: []` "
+                    "- Set `sufficiency_verdict` to `'insufficient'` with empty "
+                    "`verified_citations: []` "
                     "when the chunks are off-topic, discuss a DIFFERENT entity/metric/timeframe "
                     "than asked, or fail to address the core subject.\n"
                 )
@@ -776,7 +779,7 @@ class DocBriefSynthesizerMixin:
                     repaired_raw = self._call_in_process_mlx(
                         repair_prompt,
                         domain_id=domain_id,
-                        max_tokens=1536,
+                        max_tokens=2560,
                         principal=active_principal,
                     )
                     return _parse_gemma4_domain_knowledge_brief(

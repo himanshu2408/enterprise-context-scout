@@ -183,8 +183,11 @@ class Graph1RetrievalMixin:
             )
             return _rerank_doc_pool(searched)
 
+        synth_retrieved_chunks: list[DocChunkRecord] = []
+        synth_doc_scores: dict[str, float] = {}
+
         def _synth_domain_brief(target_doc_domain: str) -> DomainKnowledgeBrief | None:
-            nonlocal gpu_degraded
+            nonlocal gpu_degraded, synth_retrieved_chunks, synth_doc_scores
             pre_chunks: list[DocChunkRecord] | None = None
             is_live_synthesis = not self.local_client.offline_mode and (
                 self.local_client.use_live_mlx or self.local_client.is_online()
@@ -222,6 +225,16 @@ class Graph1RetrievalMixin:
                             priority=GPUPriorityClass.P0,
                             reranker=self.reranker,
                         )
+                    synth_retrieved_chunks = [
+                        c
+                        for c in list(
+                            getattr(self.local_client, "_last_retrieved_chunks", None) or []
+                        )
+                        if c.tenant_id == principal.tenant_id
+                    ]
+                    synth_doc_scores = dict(
+                        getattr(self.local_client, "_last_doc_scores", None) or {}
+                    )
                     if self.local_client._gpu_degraded_reason is not None:
                         gpu_degraded = True
                     if kb is not None and gpu_degraded:
@@ -525,10 +538,8 @@ class Graph1RetrievalMixin:
                         chunks_by_id=chunks_by_id,
                     )
 
-        if not reranked_s1_docs:
-            last_ret = list(getattr(self.local_client, "_last_retrieved_chunks", None) or [])
-            if last_ret:
-                reranked_s1_docs = last_ret
+        if not reranked_s1_docs and synth_retrieved_chunks:
+            reranked_s1_docs = list(synth_retrieved_chunks)
 
         stage2_hits: list[CalibratedRankedSearchHit] = []
         if supporting_doc_citations or is_doc_domain:
@@ -542,12 +553,9 @@ class Graph1RetrievalMixin:
                 and reranked_s1_docs
                 and bool(run_ctx.get("bypass_redundant_doc_sql"))
             ):
-                last_doc_scores: dict[str, float] = dict(
-                    getattr(self.local_client, "_last_doc_scores", None) or {}
-                )
                 for idx, chk in enumerate(reranked_s1_docs[:12]):
                     raw_sc = float(
-                        last_doc_scores.get(chk.doc_id, 0.78 if supporting_doc_citations else 0.0)
+                        synth_doc_scores.get(chk.doc_id, 0.78 if supporting_doc_citations else 0.0)
                     )
                     cal_sc = round(
                         min(

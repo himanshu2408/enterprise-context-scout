@@ -91,40 +91,47 @@ def verify_frozen_adapter_integrity(
     research_domain_id = research_spec["domain_id"]
     code_adapter = repo_root / code_spec["adapter_rel_path"] / "adapters.safetensors"
     doc_adapter = repo_root / research_spec["adapter_rel_path"] / "adapters.safetensors"
-    if not code_adapter.exists() and not doc_adapter.exists():
+
+    target_code_sha = expected_code_sha256 or FROZEN_CODE_ADAPTER_SHA256
+    target_doc_sha = expected_doc_sha256 or FROZEN_DOC_ADAPTER_SHA256
+    code_sha: str | None = None
+    doc_sha: str | None = None
+
+    if code_adapter.exists():
+        ok, err = audit_safetensors_adapter_weights(code_adapter)
+        if not ok:
+            raise ValueError(err or f"Invalid adapter weights at {code_adapter}")
+        code_sha = hashlib.sha256(code_adapter.read_bytes()).hexdigest()
+        if code_sha != target_code_sha:
+            raise ValueError(
+                f"Frozen adapter SHA-256 mismatch for {code_domain_id}: "
+                f"{code_sha} != {target_code_sha}"
+            )
+
+    if doc_adapter.exists():
+        ok, err = audit_safetensors_adapter_weights(doc_adapter)
+        if not ok:
+            raise ValueError(err or f"Invalid adapter weights at {doc_adapter}")
+        doc_sha = hashlib.sha256(doc_adapter.read_bytes()).hexdigest()
+        if doc_sha != target_doc_sha:
+            raise ValueError(
+                f"Frozen adapter SHA-256 mismatch for {research_domain_id}: "
+                f"{doc_sha} != {target_doc_sha}"
+            )
+
+    if code_sha is None or doc_sha is None:
         if allow_base_open_weights:
             return {
                 "verified": True,
                 "serving_mode": "base_open_weights",
                 "adapters_present": False,
-                "code_adapter_sha256": None,
-                "doc_adapter_sha256": None,
+                "code_adapter_sha256": code_sha,
+                "doc_adapter_sha256": doc_sha,
                 code_domain_id: True,
                 research_domain_id: True,
             }
         raise FileNotFoundError("Frozen QLoRA adapter safetensors not found under domains/.")
 
-    if not code_adapter.exists() or not doc_adapter.exists():
-        raise FileNotFoundError("Frozen QLoRA adapter safetensors not found under domains/.")
-
-    for st_path in (code_adapter, doc_adapter):
-        ok, err = audit_safetensors_adapter_weights(st_path)
-        if not ok:
-            raise ValueError(err or f"Invalid adapter weights at {st_path}")
-
-    target_code_sha = expected_code_sha256 or FROZEN_CODE_ADAPTER_SHA256
-    target_doc_sha = expected_doc_sha256 or FROZEN_DOC_ADAPTER_SHA256
-    code_sha = hashlib.sha256(code_adapter.read_bytes()).hexdigest()
-    doc_sha = hashlib.sha256(doc_adapter.read_bytes()).hexdigest()
-    if code_sha != target_code_sha:
-        raise ValueError(
-            f"Frozen adapter SHA-256 mismatch for {code_domain_id}: {code_sha} != {target_code_sha}"
-        )
-    if doc_sha != target_doc_sha:
-        raise ValueError(
-            f"Frozen adapter SHA-256 mismatch for {research_domain_id}: "
-            f"{doc_sha} != {target_doc_sha}"
-        )
     return {
         "verified": True,
         "serving_mode": "qlora_adapter",

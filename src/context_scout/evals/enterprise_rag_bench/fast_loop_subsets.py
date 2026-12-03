@@ -377,11 +377,11 @@ def select_export_document_ids(
             top_score = max(valid_scores.values())
             threshold = max(relevance_floor, relative_floor_ratio * top_score)
             cap = max(max_docs_with_scores, len(verified))
-            # Prefer docs actually fed into the synthesis pack, ordered by calibrated score.
-            candidate_pool = supporting or list(valid_scores)
+            supporting_set = set(supporting)
+            candidate_pool = list(dict.fromkeys([*supporting, *valid_scores]))
             ranked_candidates = sorted(
                 candidate_pool,
-                key=lambda did: valid_scores.get(did, -1.0),
+                key=lambda did: (valid_scores.get(did, -1.0), 1 if did in supporting_set else 0),
                 reverse=True,
             )
             for did in ranked_candidates:
@@ -701,10 +701,15 @@ def extract_layer_b_pack_result(
             or (vc.doc_id if vc.doc_id in known_doc_ids else "")
             for vc in brief_obj.verified_citations
         ]
+        is_live_llm_brief = synthesis_mode in {"live_base_gemma4_json", "live_qlora_json"}
         doc_ids = select_export_document_ids(
             abstained=False,
-            verified_citation_doc_ids=verified_docs,
-            supporting_doc_ids=supporting_doc_ids,
+            verified_citation_doc_ids=verified_docs if is_live_llm_brief else [],
+            supporting_doc_ids=(
+                supporting_doc_ids
+                if is_live_llm_brief
+                else list(dict.fromkeys([*verified_docs, *supporting_doc_ids]))
+            ),
             retriever_doc_scores=retriever_doc_scores,
         )
         parts = [

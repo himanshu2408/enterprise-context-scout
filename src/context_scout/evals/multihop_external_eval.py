@@ -415,74 +415,117 @@ def run_multihop_external_eval(
     reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
     settings = ScoutSettings(db_app_url=bench_app_url)
     adapter = PostgresScoutGraphAdapter(mgr, settings)
-    layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
-    active_llm_fn = llm_complete_fn
-    agentic_fn = None
-    if use_agentic_retriever:
-        if use_agentic_llm and active_llm_fn is None:
-            active_llm_fn = build_live_mlx_complete_fn(
-                domain_id=MULTIHOP_DOMAIN_ID, principal=eval_p
-            )
-        ag_ret = build_agentic_doc_retriever(
-            repo=adapter,
-            reranker=reranker,
-            max_hops=3,
-            llm_complete_fn=active_llm_fn,
-        )
-
-        def _ag_fn(case: BenchQueryCase) -> tuple[list[str], float, int]:
-            r = ag_ret.retrieve(
-                principal=eval_p,
-                domain_id=MULTIHOP_DOMAIN_ID,
-                query=case.query,
-                query_embedding=list(case.query_embedding),
-                top_docs=ALIGNED_AGENTIC_TOP_DOCS,
-                max_chunks_total=ALIGNED_AGENTIC_MAX_CHUNKS,
-            )
-            leaks = sum(
-                1
-                for ch in r.chunks
-                if ch.tenant_id != eval_p.tenant_id
-                or not set(ch.allowed_scopes).intersection(eval_p.allowed_scopes)
-                or ch.doc_id in case.forbidden_doc_ids
-            )
-            layer_a_cache_entries[case.query_id] = CachedLayerAEntry(
-                query_id=case.query_id,
-                ranked_doc_ids=list(r.ranked_doc_ids),
-                doc_scores=dict(r.doc_scores),
-                chunks=list(r.chunks),
-            )
-            return r.ranked_doc_ids, (max(r.doc_scores.values()) if r.doc_scores else 0.0), leaks
-
-        agentic_fn = _ag_fn
-
-    layer_a_overall, layer_a_by_cat = evaluate_layer_a_with_breakdown(
-        conn_mgr=mgr,
-        pg_repo=pg_repo,
-        principal=eval_p,
-        domain_id=MULTIHOP_DOMAIN_ID,
-        cases=cases,
-        reranker=reranker,
-        agentic_retrieve_fn=agentic_fn,
-    )
     reports_dir = cache_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     layer_a_cache_path = reports_dir / f"multihop_{tag}_layer_a_chunks.jsonl"
-    if layer_a_cache_entries:
-        save_layer_a_retrieval_cache(layer_a_cache_entries, layer_a_cache_path)
+    layer_a_report_path = reports_dir / f"multihop_{tag}_layer_a.json"
+    layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
 
-    layer_a_payload = {
-        "tag": tag,
-        "subset": subset,
-        "use_agentic_retriever": use_agentic_retriever,
-        "use_agentic_llm": use_agentic_llm or llm_complete_fn is not None,
-        "layer_a_cache_path": str(layer_a_cache_path) if layer_a_cache_entries else None,
-        "overall": layer_a_overall.__dict__,
-        "by_category": {k: v.__dict__ for k, v in layer_a_by_cat.items()},
-    }
-    (reports_dir / f"multihop_{tag}_layer_a.json").write_text(
-        json.dumps(layer_a_payload, indent=2), encoding="utf-8"
-    )
+    if (
+        reuse_layer_a_cache
+        and not use_agentic_retriever
+        and layer_a_cache_path.is_file()
+        and layer_a_report_path.is_file()
+    ):
+        layer_a_payload = json.loads(layer_a_report_path.read_text(encoding="utf-8"))
+    else:
+        q_sub_cache_path = cache_dir / "subquery_vecs_multihop.json"
+        cached_subvecs: dict[str, list[float]] = (
+            json.loads(q_sub_cache_path.read_text(encoding="utf-8"))
+            if q_sub_cache_path.is_file()
+            else {}
+        )
+        sub_embedder: LocalSemanticEmbedder | None = None
+        sub_dirty = False
+
+        def _subquery_embed_fn(text: str) -> list[float]:
+            nonlocal sub_embedder, sub_dirty
+            hit_vec = cached_subvecs.get(text)
+            if hit_vec is not None:
+                return hit_vec
+            if sub_embedder is None:
+                sub_embedder = LocalSemanticEmbedder(model_id="google/embeddinggemma-2")
+            vec = list(sub_embedder.embed_batch([text], is_query=True, batch_size=1)[0])
+            cached_subvecs[text] = vec
+            sub_dirty = True
+            return vec
+
+        active_llm_fn = llm_complete_fn
+        agentic_fn = None
+        if use_agentic_retriever:
+            if use_agentic_llm and active_llm_fn is None:
+                active_llm_fn = build_live_mlx_complete_fn(
+                    domain_id=MULTIHOP_DOMAIN_ID, principal=eval_p
+                )
+            ag_ret = build_agentic_doc_retriever(
+                repo=adapter,
+                reranker=reranker,
+                embed_fn=_subquery_embed_fn,
+                max_hops=3,
+                llm_complete_fn=active_llm_fn,
+            )
+
+            def _ag_fn(case: BenchQueryCase) -> tuple[list[str], float, int]:
+                r = ag_ret.retrieve(
+                    principal=eval_p,
+                    domain_id=MULTIHOP_DOMAIN_ID,
+                    query=case.query,
+                    query_embedding=list(case.query_embedding),
+                    top_docs=ALIGNED_AGENTIC_TOP_DOCS,
+                    max_chunks_total=ALIGNED_AGENTIC_MAX_CHUNKS,
+                )
+                leaks = sum(
+                    1
+                    for ch in r.chunks
+                    if ch.tenant_id != eval_p.tenant_id
+                    or not set(ch.allowed_scopes).intersection(eval_p.allowed_scopes)
+                    or ch.doc_id in case.forbidden_doc_ids
+                )
+                layer_a_cache_entries[case.query_id] = CachedLayerAEntry(
+                    query_id=case.query_id,
+                    ranked_doc_ids=list(r.ranked_doc_ids),
+                    doc_scores=dict(r.doc_scores),
+                    chunks=list(r.chunks),
+                )
+                return (
+                    r.ranked_doc_ids,
+                    (max(r.doc_scores.values()) if r.doc_scores else 0.0),
+                    leaks,
+                )
+
+            agentic_fn = _ag_fn
+
+        try:
+            layer_a_overall, layer_a_by_cat = evaluate_layer_a_with_breakdown(
+                conn_mgr=mgr,
+                pg_repo=pg_repo,
+                principal=eval_p,
+                domain_id=MULTIHOP_DOMAIN_ID,
+                cases=cases,
+                reranker=reranker,
+                subquery_embed_fn=_subquery_embed_fn,
+                agentic_retrieve_fn=agentic_fn,
+            )
+        finally:
+            if sub_dirty:
+                q_sub_cache_path.write_text(json.dumps(cached_subvecs), encoding="utf-8")
+            if sub_embedder is not None:
+                sub_embedder = None
+            release_accelerator_memory()
+
+        if layer_a_cache_entries:
+            save_layer_a_retrieval_cache(layer_a_cache_entries, layer_a_cache_path)
+
+        layer_a_payload = {
+            "tag": tag,
+            "subset": subset,
+            "use_agentic_retriever": use_agentic_retriever,
+            "use_agentic_llm": use_agentic_llm or llm_complete_fn is not None,
+            "layer_a_cache_path": str(layer_a_cache_path) if layer_a_cache_entries else None,
+            "overall": layer_a_overall.__dict__,
+            "by_category": {k: v.__dict__ for k, v in layer_a_by_cat.items()},
+        }
+        layer_a_report_path.write_text(json.dumps(layer_a_payload, indent=2), encoding="utf-8")
     if not run_layer_b:
         release_accelerator_memory()
         return {"layer_a": layer_a_payload, "subset": subset}
@@ -517,22 +560,25 @@ def run_multihop_external_eval(
                     ans_rows.append(done_rows[q.question_id])
                     continue
                 cached_entry = cached_layer_a.get(q.question_id)
-                if cached_entry is not None and cached_entry.chunks:
+                if cached_entry is not None:
                     layer_a_cache_hits += 1
                     res = workflow.run(
                         user_prompt=q.question,
                         principal=eval_p,
                         domain_id=MULTIHOP_DOMAIN_ID,
-                        doc_chunks=list(cached_entry.chunks),
+                        pre_retrieved_chunks=list(cached_entry.chunks),
                     )
                 else:
                     res = workflow.run(
                         user_prompt=q.question, principal=eval_p, domain_id=MULTIHOP_DOMAIN_ID
                     )
+                live_scores = dict(getattr(workflow.local_client, "_last_doc_scores", None) or {})
                 abstained, ans_text, doc_ids, synthesis_mode = extract_layer_b_pack_result(
                     res,
                     retriever_doc_scores=(
-                        cached_entry.doc_scores if cached_entry is not None else None
+                        cached_entry.doc_scores
+                        if cached_entry is not None
+                        else (live_scores or None)
                     ),
                     include_caveats=False,
                 )

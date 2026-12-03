@@ -414,6 +414,7 @@ class _PgDocChunksSearchMixin:
         else:
             inferred_markets, inferred_alias_str, market_tokens_set = [], "", set()
         non_market_tokens = [t for t in content_tokens if t not in market_tokens_set]
+        non_market_or = " OR ".join(non_market_tokens) if non_market_tokens else or_query
         market_only_query = bool(inferred_markets and not non_market_tokens)
 
         unique_tokens = list(dict.fromkeys(content_tokens))
@@ -439,20 +440,32 @@ class _PgDocChunksSearchMixin:
         )
         if is_disjunctive_query:
             fts_tier2_q = or_query
-        elif len(spec_tokens) >= 2:
+        elif len(spec_tokens) >= 3:
+            fts_tier2_q = (
+                f"{spec_tokens[0]} {spec_tokens[1]} OR "
+                f"{spec_tokens[0]} {spec_tokens[2]} OR "
+                f"{spec_tokens[1]} {spec_tokens[2]}"
+            )
+        elif len(spec_tokens) == 2:
             fts_tier2_q = f"{spec_tokens[0]} {spec_tokens[1]}"
         else:
             fts_tier2_q = fts_tier1_q
 
         if is_disjunctive_query or market_only_query:
             fts_tier3_q = or_query
-        elif len(spec_tokens) >= 3:
-            fts_tier3_q = f"{spec_tokens[0]} {spec_tokens[2]}"
+        elif len(spec_tokens) >= 4:
+            fts_tier3_q = (
+                f"{spec_tokens[0]} {spec_tokens[3]} OR "
+                f"{spec_tokens[1]} {spec_tokens[3]} OR "
+                f"{unique_tokens[0]} {spec_tokens[0]}"
+            )
+        elif len(unique_tokens) >= 2:
+            fts_tier3_q = f"{unique_tokens[0]} {spec_tokens[0]}"
         else:
             fts_tier3_q = fts_tier2_q
 
-        fts_rank_ref_q = fts_tier2_q
-        title_ref_q = " ".join(non_market_tokens[:4]) if non_market_tokens else fts_tier2_q
+        fts_rank_ref_q = or_query
+        title_ref_q = non_market_or
 
         fts_market_clause = (
             """
@@ -505,13 +518,17 @@ class _PgDocChunksSearchMixin:
             fts_pool AS (
                 (
                     SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND fts_doc @@ websearch_to_tsquery('english', %s)
+                    FROM (
+                        SELECT chunk_id, fts_doc, authority_weight
+                        FROM doc_chunks
+                        WHERE domain_id = %s
+                          AND (%s::text IS NULL OR market_scope = %s)
+                          AND authority_weight > 0.0
+                          AND (%s OR NOT is_stale)
+                          AND NOT is_low_signal
+                          AND fts_doc @@ websearch_to_tsquery('english', %s)
+                        LIMIT 600
+                    ) _b1
                     ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
                              * authority_weight DESC,
                              chunk_id ASC
@@ -520,13 +537,17 @@ class _PgDocChunksSearchMixin:
                 UNION
                 (
                     SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND fts_doc @@ websearch_to_tsquery('english', %s)
+                    FROM (
+                        SELECT chunk_id, fts_doc, authority_weight
+                        FROM doc_chunks
+                        WHERE domain_id = %s
+                          AND (%s::text IS NULL OR market_scope = %s)
+                          AND authority_weight > 0.0
+                          AND (%s OR NOT is_stale)
+                          AND NOT is_low_signal
+                          AND fts_doc @@ websearch_to_tsquery('english', %s)
+                        LIMIT 600
+                    ) _b2
                     ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
                              * authority_weight DESC,
                              chunk_id ASC
@@ -535,16 +556,20 @@ class _PgDocChunksSearchMixin:
                 UNION
                 (
                     SELECT chunk_id
-                    FROM doc_chunks
-                    WHERE domain_id = %s
-                      AND (%s::text IS NULL OR market_scope = %s)
-                      AND authority_weight > 0.0
-                      AND (%s OR NOT is_stale)
-                      AND NOT is_low_signal
-                      AND (
-                          fts_doc @@ websearch_to_tsquery('english', %s)
-                          {fts_market_clause}
-                      )
+                    FROM (
+                        SELECT chunk_id, fts_doc, authority_weight
+                        FROM doc_chunks
+                        WHERE domain_id = %s
+                          AND (%s::text IS NULL OR market_scope = %s)
+                          AND authority_weight > 0.0
+                          AND (%s OR NOT is_stale)
+                          AND NOT is_low_signal
+                          AND (
+                              fts_doc @@ websearch_to_tsquery('english', %s)
+                              {fts_market_clause}
+                          )
+                        LIMIT 600
+                    ) _b3
                     ORDER BY ts_rank_cd(fts_doc, websearch_to_tsquery('english', %s))
                              * authority_weight DESC,
                              chunk_id ASC

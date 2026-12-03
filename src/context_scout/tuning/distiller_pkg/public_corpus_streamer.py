@@ -338,15 +338,18 @@ def ingest_public_training_corpus(
         default_scopes=["public", "public_docs"],
     )
 
-    mgr = RLSConnectionManager(validated_app_url, use_pool=False, pool_role=PoolRole.INGESTION)
+    mgr = RLSConnectionManager(validated_app_url, pool_role=PoolRole.INGESTION)
     pg_repo = PostgresRLSRepository()
-    with mgr.scoped_transaction(ingest_principal, enable_hnsw_iterative_scan=False) as conn:
-        pg_repo.upsert_domain_pack(conn, train_manifest, tenant_id=TENANT_TRAIN_ID)
-        existing_rows = conn.execute(
-            "SELECT COUNT(DISTINCT doc_id), COUNT(*) FROM doc_chunks "
-            "WHERE tenant_id = %s AND domain_id = %s;",
-            (TENANT_TRAIN_ID, TRAIN_DOMAIN_ID),
-        ).fetchone()
+    try:
+        with mgr.scoped_transaction(ingest_principal, enable_hnsw_iterative_scan=False) as conn:
+            pg_repo.upsert_domain_pack(conn, train_manifest, tenant_id=TENANT_TRAIN_ID)
+            existing_rows = conn.execute(
+                "SELECT COUNT(DISTINCT doc_id), COUNT(*) FROM doc_chunks "
+                "WHERE tenant_id = %s AND domain_id = %s;",
+                (TENANT_TRAIN_ID, TRAIN_DOMAIN_ID),
+            ).fetchone()
+    finally:
+        mgr.close()
 
     existing_docs = int(str(existing_rows[0])) if existing_rows and existing_rows[0] else 0
     existing_chunks = int(str(existing_rows[1])) if existing_rows and existing_rows[1] else 0
