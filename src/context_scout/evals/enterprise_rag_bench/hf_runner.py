@@ -41,6 +41,7 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     DEFAULT_LORA_ADAPTER_PATH,
     AgenticFailureTracker,
     CachedLayerAEntry,
+    assert_domain_has_visible_chunks,
     build_agentic_doc_retriever,
     build_bench_workflow,
     build_live_mlx_complete_fn,
@@ -581,6 +582,17 @@ def run_oracle_and_layer_a(
             "for 1k/50k or '--scale 512k --split test'."
         )
 
+    domain_id = f"bench_redwood_{scale}"
+    mgr = RLSConnectionManager(bench_app_url, use_pool=False)
+    pg_repo = PostgresRLSRepository()
+    eval_principal = PrincipalContext(
+        user_id="bench_eval",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng", "public_docs"],
+        tenant_id=BENCH_TENANT_ID,
+    )
+    assert_domain_has_visible_chunks(mgr, eval_principal, domain_id)
+
     q_parquet, _ = download_enterprise_rag_bench(cache_dir)
     questions, manifest = load_and_lock_questions(
         q_parquet, cache_dir / "split_manifest_30_70.json"
@@ -656,16 +668,6 @@ def run_oracle_and_layer_a(
         )
         for n in acl_negatives
     ]
-
-    domain_id = f"bench_redwood_{scale}"
-    mgr = RLSConnectionManager(bench_app_url, use_pool=False)
-    pg_repo = PostgresRLSRepository()
-    eval_principal = PrincipalContext(
-        user_id="bench_eval",
-        role=RoleType.ENGINEER,
-        allowed_scopes=["public_eng", "public_docs"],
-        tenant_id=BENCH_TENANT_ID,
-    )
 
     if run_oracle:
         pos_vecs = [c.query_embedding for c in cases if not c.expected_abstain][:50]
@@ -1001,15 +1003,7 @@ def run_layer_b_live_eval(
         release_accelerator_memory()
 
     n = max(1, len(rows_out))
-    overall_score = round(
-        sum(float(r["answer_correct"]) * float(r["completeness"]) for r in rows_out) / n, 6
-    )
-    live_mlx_count = sum(
-        1
-        for r in rows_out
-        if str(r.get("synthesis_mode", "")) in {"live_base_gemma4_json", "live_qlora_json"}
-    )
-    qlora_count = sum(1 for r in rows_out if str(r.get("synthesis_mode", "")) == "live_qlora_json")
+    live_modes = {"live_base_gemma4_json", "live_qlora_json"}
     summary = {
         "scale": scale,
         "split": split,
@@ -1019,9 +1013,11 @@ def run_layer_b_live_eval(
         "reuse_layer_a_cache": reuse_layer_a_cache,
         "layer_a_cache_hits": layer_a_cache_hits,
         "queries_evaluated": len(rows_out),
-        "live_mlx_syntheses": live_mlx_count,
-        "qlora_syntheses": qlora_count,
-        "overall_score": overall_score,
+        "live_mlx_syntheses": sum(1 for r in rows_out if r.get("synthesis_mode") in live_modes),
+        "qlora_syntheses": sum(1 for r in rows_out if r.get("synthesis_mode") == "live_qlora_json"),
+        "overall_score": round(
+            sum(float(r["answer_correct"]) * float(r["completeness"]) for r in rows_out) / n, 6
+        ),
         "answer_correctness": round(sum(int(r["answer_correct"]) for r in rows_out) / n, 6),
         "answer_completeness": round(sum(float(r["completeness"]) for r in rows_out) / n, 6),
     }

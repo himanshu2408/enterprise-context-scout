@@ -888,7 +888,7 @@ def test_qualification_cli_fast_loop_flags_no_password_literals_and_fail_closed(
     assert "scout_app_pw" not in cli_src
     assert not re.search(r"postgresql://[^:\s]+:[^@\s]+@", cli_src)
 
-    # Fail-closed when env vars and .env are unset
+    # Fail-closed when env vars and .env are unset (and never falls back to SCOUT_DB_*)
     for k in (
         "SCOUT_BENCH_DB_ADMIN_URL",
         "SCOUT_BENCH_DB_APP_URL",
@@ -896,13 +896,10 @@ def test_qualification_cli_fast_loop_flags_no_password_literals_and_fail_closed(
         "SCOUT_DB_APP_URL",
     ):
         monkeypatch.delenv(k, raising=False)
-    with pytest.raises(RuntimeError, match="SCOUT_BENCH_DB_APP_URL"):
+    with pytest.raises(cli.BenchmarkDatabaseConfigError, match="SCOUT_BENCH_DB_APP_URL"):
         cli.resolve_bench_db_url(
             None,
             env_var="SCOUT_BENCH_DB_APP_URL",
-            fallback_env_var="SCOUT_DB_APP_URL",
-            settings_attr="db_app_url",
-            default_unconfigured=cli._DEFAULT_UNCONFIGURED_APP_URL,
             cli_flag="--bench-app-url",
             env_file=tmp_path / "nonexistent.env",
         )

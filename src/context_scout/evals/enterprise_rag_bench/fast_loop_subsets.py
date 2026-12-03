@@ -23,6 +23,31 @@ T = TypeVar("T")
 DEFAULT_LORA_ADAPTER_PATH = "adapters/none"
 ALIGNED_AGENTIC_TOP_DOCS = 14
 ALIGNED_AGENTIC_MAX_CHUNKS = 28
+
+
+class EmptyBenchmarkDomainError(RuntimeError):
+    """Raised when a benchmark domain has 0 visible chunks for the evaluation principal."""
+
+
+def assert_domain_has_visible_chunks(
+    conn_mgr: Any,
+    principal: PrincipalContext,
+    domain_id: str,
+) -> None:
+    """Fails closed before Layer A evaluation when the target domain has 0 visible chunks."""
+    with conn_mgr.scoped_transaction(principal) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM doc_chunks WHERE domain_id = %s LIMIT 1;",
+            (domain_id,),
+        ).fetchone()
+    if row is None:
+        raise EmptyBenchmarkDomainError(
+            f"Benchmark domain {domain_id!r} has 0 visible chunks for principal "
+            f"{principal.user_id!r} (tenant={principal.tenant_id}); refusing to emit "
+            "a Layer A report against an empty or wrong database."
+        )
+
+
 MULTIHOP_CATEGORIES: tuple[str, ...] = (
     "inference_query",
     "comparison_query",
