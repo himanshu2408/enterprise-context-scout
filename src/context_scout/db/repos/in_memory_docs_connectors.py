@@ -607,6 +607,34 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
                     out.append(c)
         return out
 
+    def fetch_full_documents_by_ids(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        doc_ids: list[str] | tuple[str, ...],
+        *,
+        max_chunks_per_doc: int = 24,
+        include_stale: bool = False,
+    ) -> dict[str, list[DocChunkRecord]]:
+        """In-memory mirror of PG17 full-document chunk hydration under scope isolation."""
+        clean_ids = [s for s in dict.fromkeys(str(d or "").strip() for d in doc_ids) if s]
+        if not clean_ids:
+            return {}
+        cap = max(1, min(int(max_chunks_per_doc), 64))
+        visible = self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale)
+        by_doc: dict[str, list[DocChunkRecord]] = {}
+        for d in visible:
+            if d.doc_id in clean_ids:
+                by_doc.setdefault(d.doc_id, []).append(d)
+        out: dict[str, list[DocChunkRecord]] = {}
+        for did in clean_ids:
+            cands = by_doc.get(did, [])
+            if not cands:
+                continue
+            cands.sort(key=lambda c: (c.chunk_ordinal, str(c.chunk_id)))
+            out[did] = cands[:cap]
+        return out
+
     def search_doc_chunks_lexical_exact(
         self,
         principal: PrincipalContext,

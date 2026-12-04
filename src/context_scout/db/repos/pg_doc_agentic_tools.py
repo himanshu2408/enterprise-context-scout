@@ -225,6 +225,46 @@ class _PgDocAgenticToolsMixin:
             out.extend(cands)
         return out
 
+    def fetch_full_documents_by_ids(
+        self,
+        conn: Connection[tuple[object, ...]],
+        domain_id: str,
+        doc_ids: Sequence[str],
+        *,
+        max_chunks_per_doc: int = 24,
+        include_stale: bool = False,
+    ) -> dict[str, list[DocChunkRecord]]:
+        """Fetches ordered chunks [0..max_chunks_per_doc-1] for each doc_id in one query."""
+        clean_ids = [s for s in dict.fromkeys(str(d or "").strip() for d in doc_ids) if s]
+        if not clean_ids:
+            return {}
+        cap = max(1, min(int(max_chunks_per_doc), 64))
+        sql = f"""
+            SELECT {_DOC_CHUNK_SELECT_COLS}
+            FROM (
+                SELECT dc.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY dc.doc_id
+                           ORDER BY dc.chunk_ordinal ASC, dc.chunk_id ASC
+                       ) AS _doc_rn
+                FROM doc_chunks dc
+                WHERE dc.domain_id = %s
+                  AND dc.doc_id = ANY(%s::text[])
+                  AND (%s OR NOT dc.is_stale)
+            ) dc
+            WHERE dc._doc_rn <= %s
+            ORDER BY dc.doc_id ASC, dc.chunk_ordinal ASC, dc.chunk_id ASC;
+        """
+        rows = conn.execute(
+            sql,
+            (domain_id, clean_ids, bool(include_stale), cap),
+        ).fetchall()
+        by_doc: dict[str, list[DocChunkRecord]] = defaultdict(list)
+        for r in rows:
+            rec = _row_to_full_doc_chunk(r)
+            by_doc[rec.doc_id].append(rec)
+        return {did: by_doc[did] for did in clean_ids if did in by_doc}
+
     def search_doc_chunks_lexical_exact(
         self,
         conn: Connection[tuple[object, ...]],

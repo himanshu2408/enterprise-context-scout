@@ -226,6 +226,36 @@ class AgenticDocRetriever:
         fts_rank_by_id: dict[UUID, int],
     ) -> list[DocChunkRecord]:
         discovered: list[DocChunkRecord] = []
+        if action.tool == "read_full_doc" and action.doc_id:
+            known_doc_ids = {c.doc_id for c in chunk_pool.values()}
+            if action.doc_id not in known_doc_ids:
+                logger.warning(
+                    "Ignored read_full_doc request for doc_id=%r absent from candidate pool.",
+                    action.doc_id,
+                )
+                return []
+            if hasattr(self.repo, "fetch_full_documents_by_ids"):
+                by_doc = self.repo.fetch_full_documents_by_ids(
+                    principal,
+                    domain_id,
+                    [action.doc_id],
+                    max_chunks_per_doc=24,
+                )
+                for wc in by_doc.get(action.doc_id, ()):
+                    chunk_pool[wc.chunk_id] = wc
+                    discovered.append(wc)
+            elif hasattr(self.repo, "fetch_doc_chunk_windows"):
+                for wc in self.repo.fetch_doc_chunk_windows(
+                    principal,
+                    domain_id,
+                    [(action.doc_id, 0)],
+                    window_radius=12,
+                    max_chunks_per_doc=24,
+                ):
+                    chunk_pool[wc.chunk_id] = wc
+                    discovered.append(wc)
+            return discovered
+
         if action.tool == "doc_window" and action.doc_id:
             known_doc_ids = {c.doc_id for c in chunk_pool.values()}
             if action.doc_id not in known_doc_ids:
@@ -699,7 +729,7 @@ class AgenticDocRetriever:
                 prior_seen_docs = set(cur_docs[: max(10, top_docs)])
                 unscored_hop_chunks: list[DocChunkRecord] = []
                 for action in decision.follow_ups[:3]:
-                    label = action.query or f"window:{action.doc_id}"
+                    label = action.query or f"{action.tool}:{action.doc_id}"
                     cross_refs_followed.append(label)
                     if action.query:
                         prior_queries.append(action.query)
@@ -795,7 +825,7 @@ class AgenticDocRetriever:
                 doc_top_chunk[ch.doc_id] = ch
 
         cap_docs = max(1, int(top_docs))
-        ranked_docs = sorted(doc_scores_all.keys(), key=lambda d: doc_scores_all[d], reverse=True)[
+        ranked_docs = sorted(doc_scores_all, key=lambda d: doc_scores_all[d], reverse=True)[
             :cap_docs
         ]
 

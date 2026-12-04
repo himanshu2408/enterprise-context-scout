@@ -916,6 +916,29 @@ class PostgresScoutGraphAdapter:
                 include_stale=include_stale,
             )
 
+    def fetch_full_documents_by_ids(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        doc_ids: Sequence[str],
+        *,
+        max_chunks_per_doc: int = 24,
+        include_stale: bool = False,
+    ) -> dict[str, list[DocChunkRecord]]:
+        """Fetches ordered chunks for each doc_id under Forced RLS."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            self._apply_query_statement_timeout(conn)
+            return repo.fetch_full_documents_by_ids(
+                conn=conn,
+                domain_id=domain_id,
+                doc_ids=doc_ids,
+                max_chunks_per_doc=max_chunks_per_doc,
+                include_stale=include_stale,
+            )
+
     def search_doc_chunks_lexical_exact(
         self,
         principal: PrincipalContext,

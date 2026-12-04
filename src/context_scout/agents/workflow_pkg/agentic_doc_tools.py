@@ -153,6 +153,11 @@ _HUMAN_DATE_RE = re.compile(
     r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+(\d{1,2}),?\s+(20\d{2}|19\d{2})\b",
     re.IGNORECASE,
 )
+_DMY_DATE_RE = re.compile(
+    r"\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|"
+    r"November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+(20\d{2}|19\d{2})\b",
+    re.IGNORECASE,
+)
 _CLOSED_THOUGHT_CHANNEL_RE = re.compile(r"<\|channel>thought.*?<channel\|>", re.DOTALL)
 _CLOSED_ALT_THOUGHT_RE = re.compile(
     r"<\|?thought\|?>.*?<\|?(?:/thought|end_of_thought)\|?>",
@@ -174,7 +179,7 @@ _DOMAIN_SOURCE_TYPES_CACHE: OrderedDict[tuple[str, str, tuple[str, ...]], tuple[
 )
 _MAX_SOURCE_CACHE_ENTRIES = 128
 
-FollowUpToolKind = Literal["hybrid", "lexical", "doc_window"]
+FollowUpToolKind = Literal["hybrid", "lexical", "doc_window", "read_full_doc"]
 
 
 @dataclass(frozen=True)
@@ -227,6 +232,7 @@ class GapAnalysisDecision:
     multi_doc_set_query: bool = False
     missing_info: str = ""
     follow_ups: tuple[FollowUpSearchAction, ...] = ()
+    rejected_doc_ids: tuple[str, ...] = ()
     parse_failed: bool = False
 
 
@@ -255,6 +261,15 @@ def parse_date_candidate(raw: object) -> date | None:
             try:
                 return datetime.strptime(
                     f"{m_hum.group(1)} {m_hum.group(2)} {m_hum.group(3)}", fmt
+                ).date()
+            except ValueError:
+                continue
+    m_dmy = _DMY_DATE_RE.search(txt)
+    if m_dmy:
+        for fmt in ("%d %B %Y", "%d %b %Y"):
+            try:
+                return datetime.strptime(
+                    f"{m_dmy.group(1)} {m_dmy.group(2)} {m_dmy.group(3)}", fmt
                 ).date()
             except ValueError:
                 continue
@@ -644,16 +659,28 @@ def format_nonce_framed_doc_summaries(
     nonce: str,
 ) -> list[str]:
     """Formats top retrieved docs with trusted metadata headers and nonce-framed untrusted text."""
+    from context_scout.agents.workflow_pkg.full_doc_mapreduce import (
+        parse_enterprise_doc_envelope,
+    )
+
     summaries: list[str] = []
     for rk, did in enumerate(ranked_docs[:10], start=1):
         tc = cur_top_map.get(did)
         if tc is None:
             continue
         eff_dt = extract_effective_doc_date(tc)
+        env = parse_enterprise_doc_envelope(
+            doc_id=did,
+            title=tc.doc_title,
+            source_type=tc.source_type,
+            content=tc.verbatim_content,
+            raw_published_date=eff_dt.isoformat() if eff_dt else None,
+        )
         safe_did = _SAFE_META_LABEL_RE.sub("_", str(did))[:120]
         safe_src = _SAFE_META_LABEL_RE.sub("_", str(tc.source_type))[:64]
         raw_title = " ".join(tc.doc_title.split())[:90]
-        raw_snip = " ".join(tc.verbatim_content.split())[:240]
+        raw_snip = " ".join(env.clean_text.split())[:240]
+        eff_date_str = env.date_iso or (eff_dt.isoformat() if eff_dt else "unknown")
         san_body, _, _ = PromptInjectionSanitizer.sanitize(
             f"title: {raw_title}\nsnippet: {raw_snip}"
         )
@@ -667,7 +694,7 @@ def format_nonce_framed_doc_summaries(
         )
         summaries.append(
             f"[{rk}] doc_id={safe_did} | chunk_ordinal={tc.chunk_ordinal} | "
-            f"source={safe_src} | date={eff_dt.isoformat() if eff_dt else 'unknown'}\n"
+            f"source={safe_src} | date={eff_date_str}\n"
             f"{framed_body}"
         )
     return summaries
@@ -748,7 +775,11 @@ def analyze_gaps_with_llm(
             tool: FollowUpToolKind = (
                 "lexical"
                 if raw_tool == "lexical"
-                else ("doc_window" if raw_tool == "doc_window" else "hybrid")
+                else (
+                    "doc_window"
+                    if raw_tool == "doc_window"
+                    else ("read_full_doc" if raw_tool == "read_full_doc" else "hybrid")
+                )
             )
             q_str = " ".join(str(item.get("query") or "").split()).strip()
             raw_doc_id = item.get("doc_id")
@@ -757,12 +788,13 @@ def analyze_gaps_with_llm(
                 doc_id_raw if doc_id_raw and doc_id_raw.lower() not in {"null", "none"} else None
             )
 
-            if tool == "doc_window":
+            if tool in ("doc_window", "read_full_doc"):
                 if doc_id is None:
                     continue
                 if doc_id not in valid_pool_doc_ids:
                     logger.warning(
-                        "Blocked doc_window follow-up targeting unpooled doc_id=%r",
+                        "Blocked %s follow-up targeting unpooled doc_id=%r",
+                        tool,
                         doc_id,
                     )
                     injection_blocks += 1
@@ -821,9 +853,21 @@ def analyze_gaps_with_llm(
             if q_str:
                 tried_norm.add(q_str.lower())
 
+    rejected_ids: list[str] = []
+    raw_rejected = data.get("rejected_doc_ids")
+    if isinstance(raw_rejected, Sequence) and not isinstance(raw_rejected, (str, bytes)):
+        for r_did in raw_rejected[:10]:
+            s_did = str(r_did or "").strip()
+            if s_did and s_did in valid_pool_doc_ids and s_did not in rejected_ids:
+                rejected_ids.append(s_did)
+
     if sufficient and not actions:
         return (
-            GapAnalysisDecision(sufficient=True, multi_doc_set_query=multi_set),
+            GapAnalysisDecision(
+                sufficient=True,
+                multi_doc_set_query=multi_set,
+                rejected_doc_ids=tuple(rejected_ids),
+            ),
             0,
             injection_blocks,
         )
@@ -833,6 +877,7 @@ def analyze_gaps_with_llm(
                 sufficient=True,
                 multi_doc_set_query=multi_set,
                 missing_info=missing_info,
+                rejected_doc_ids=tuple(rejected_ids),
             ),
             0,
             injection_blocks,
@@ -843,6 +888,7 @@ def analyze_gaps_with_llm(
             multi_doc_set_query=multi_set,
             missing_info=missing_info,
             follow_ups=tuple(actions),
+            rejected_doc_ids=tuple(rejected_ids),
         ),
         0,
         injection_blocks,
