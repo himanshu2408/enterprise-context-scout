@@ -572,14 +572,22 @@ class AgenticDocRetriever:
                 or plan.published_before is not None
                 or plan.title_query
             ):
+                filt_probes = list(
+                    dict.fromkeys(
+                        [
+                            *plan.websearch_probes[:3],
+                            *([plan.semantic_probe] if plan.semantic_probe else []),
+                        ]
+                    )
+                )[:4]
                 filt_rows = call_repo_candidate_pool(
                     self.repo,
                     principal,
                     domain_id,
                     base_vec,
-                    plan.websearch_probes[:3],
-                    vec_limit=120,
-                    per_probe_limit=40,
+                    filt_probes,
+                    vec_limit=150 if plan.source_types else 120,
+                    per_probe_limit=50 if plan.source_types else 40,
                     source_types=plan.source_types or None,
                     published_after=plan.published_after,
                     published_before=plan.published_before,
@@ -640,9 +648,25 @@ class AgenticDocRetriever:
 
         scored_chunks: dict[UUID, DocChunkRecord] = {}
         per_doc_hop1: dict[str, int] = {}
-        for c in sorted(hop1_all, key=lambda x: hop1_rrf.get(x.chunk_id, 0.0), reverse=True):
+        hop1_sorted = sorted(hop1_all, key=lambda x: hop1_rrf.get(x.chunk_id, 0.0), reverse=True)
+        # Per-source-type stratified reservation so non-wiki connectors (gmail, slack,
+        # fireflies, jira, linear, github) are never starved out of cross-encoder scoring.
+        per_src_reserved: dict[str, int] = {}
+        for c in hop1_sorted:
             if len(scored_chunks) >= _HOP1_RERANK_POOL_CAP:
                 break
+            src_k = str(getattr(c, "source_type", "") or "").strip().lower()
+            if not src_k or per_src_reserved.get(src_k, 0) >= 12:
+                continue
+            if per_doc_hop1.get(c.doc_id, 0) < 2:
+                scored_chunks[c.chunk_id] = c
+                per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
+                per_src_reserved[src_k] = per_src_reserved.get(src_k, 0) + 1
+        for c in hop1_sorted:
+            if len(scored_chunks) >= _HOP1_RERANK_POOL_CAP:
+                break
+            if c.chunk_id in scored_chunks:
+                continue
             if per_doc_hop1.get(c.doc_id, 0) < 3:
                 scored_chunks[c.chunk_id] = c
                 per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1

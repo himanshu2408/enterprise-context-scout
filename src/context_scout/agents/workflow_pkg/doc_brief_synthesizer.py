@@ -668,7 +668,7 @@ class DocBriefSynthesizerMixin:
             and hasattr(hydrate_target_repo, "fetch_full_documents_by_ids")
             and fresh_chunks
         ):
-            hydrate_top_n = 12 if effective_multi_doc_mode is not False else 5
+            hydrate_top_n = 14 if effective_multi_doc_mode is not False else 10
             seen_order: list[str] = []
             for ch in fresh_chunks:
                 if ch.doc_id not in seen_order:
@@ -681,7 +681,7 @@ class DocBriefSynthesizerMixin:
                 active_principal,
                 domain_id,
                 ordered_top_ids,
-                max_chunks_per_doc=16,
+                max_chunks_per_doc=24,
             )
             if full_by_doc:
                 merged: list[DocChunkRecord] = []
@@ -805,10 +805,10 @@ class DocBriefSynthesizerMixin:
                     fresh_chunks,
                     user_prompt=user_prompt,
                     doc_scores=local_doc_scores,
-                    max_docs=5,
-                    max_chars_top_docs=9_500,
-                    max_chars_later_docs=6_000,
-                    max_total_chars=42_000,
+                    max_docs=10,
+                    max_chars_top_docs=9_000,
+                    max_chars_later_docs=4_500,
+                    max_total_chars=52_000,
                     nonce=request_nonce,
                 )
             else:
@@ -818,8 +818,8 @@ class DocBriefSynthesizerMixin:
                     doc_scores=local_doc_scores,
                     max_docs=14,
                     max_chars_top_docs=7_000,
-                    max_chars_later_docs=3_600,
-                    max_total_chars=48_000,
+                    max_chars_later_docs=3_800,
+                    max_total_chars=58_000,
                     nonce=request_nonce,
                 )
             if not chunk_lines:
