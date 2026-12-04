@@ -289,20 +289,8 @@ class AgenticDocRetriever:
             sub_vec = self._safe_embed(action.query, emb_cache) or base_vec
             if sub_vec:
                 sub_plan = build_syntactic_query_probes(action.query)
-                rows = call_repo_candidate_pool(
-                    self.repo,
-                    principal,
-                    domain_id,
-                    sub_vec,
-                    sub_plan.websearch_probes,
-                    vec_limit=120,
-                    per_probe_limit=40,
-                    source_types=action.source_types or None,
-                    published_after=action.published_after,
-                    published_before=action.published_before,
-                    title_query=action.title_query,
-                )
-                if not rows and (action.source_types or action.title_query):
+                rows: list[tuple[DocChunkRecord, float, int]] = []
+                try:
                     rows = call_repo_candidate_pool(
                         self.repo,
                         principal,
@@ -311,7 +299,36 @@ class AgenticDocRetriever:
                         sub_plan.websearch_probes,
                         vec_limit=120,
                         per_probe_limit=40,
+                        source_types=action.source_types or None,
+                        published_after=action.published_after,
+                        published_before=action.published_before,
+                        title_query=action.title_query,
                     )
+                except Exception as exc:
+                    logger.warning(
+                        "AgenticDocRetriever hybrid follow-up failed (%s): %s; retrying unfiltered",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    rows = []
+                if not rows and (action.source_types or action.title_query):
+                    try:
+                        rows = call_repo_candidate_pool(
+                            self.repo,
+                            principal,
+                            domain_id,
+                            sub_vec,
+                            sub_plan.websearch_probes,
+                            vec_limit=120,
+                            per_probe_limit=40,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "AgenticDocRetriever unfiltered hybrid follow-up failed (%s): %s",
+                            type(exc).__name__,
+                            exc,
+                        )
+                        rows = []
                 discovered.extend(
                     self._merge_pool_rows(rows, chunk_pool, cos_by_id, fts_rank_by_id)
                 )
@@ -321,17 +338,25 @@ class AgenticDocRetriever:
             terms = extract_grammatical_content_tokens(action.query) or (
                 [action.query] if action.query else []
             )
-            lex_hits = call_repo_lexical_exact(
-                self.repo,
-                principal,
-                domain_id,
-                terms,
-                source_types=action.source_types or None,
-                published_after=action.published_after,
-                published_before=action.published_before,
-                title_query=action.title_query,
-                top_k=25,
-            )
+            try:
+                lex_hits = call_repo_lexical_exact(
+                    self.repo,
+                    principal,
+                    domain_id,
+                    terms,
+                    source_types=action.source_types or None,
+                    published_after=action.published_after,
+                    published_before=action.published_before,
+                    title_query=action.title_query,
+                    top_k=25,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "AgenticDocRetriever lexical follow-up failed (%s): %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                lex_hits = []
             if not lex_hits and (action.source_types or action.title_query) and terms:
                 lex_hits = call_repo_lexical_exact(
                     self.repo,
@@ -580,20 +605,27 @@ class AgenticDocRetriever:
                         ]
                     )
                 )[:4]
-                filt_rows = call_repo_candidate_pool(
-                    self.repo,
-                    principal,
-                    domain_id,
-                    base_vec,
-                    filt_probes,
-                    vec_limit=150 if plan.source_types else 120,
-                    per_probe_limit=50 if plan.source_types else 40,
-                    source_types=plan.source_types or None,
-                    published_after=plan.published_after,
-                    published_before=plan.published_before,
-                    title_query=plan.title_query,
-                )
-                self._merge_pool_rows(filt_rows, chunk_pool, cos_by_id, fts_rank_by_id)
+                try:
+                    filt_rows = call_repo_candidate_pool(
+                        self.repo,
+                        principal,
+                        domain_id,
+                        base_vec,
+                        filt_probes,
+                        vec_limit=150 if plan.source_types else 120,
+                        per_probe_limit=50 if plan.source_types else 40,
+                        source_types=plan.source_types or None,
+                        published_after=plan.published_after,
+                        published_before=plan.published_before,
+                        title_query=plan.title_query,
+                    )
+                    self._merge_pool_rows(filt_rows, chunk_pool, cos_by_id, fts_rank_by_id)
+                except Exception as exc:
+                    logger.warning(
+                        "AgenticDocRetriever Hop-0 additive filtered probe failed (%s): %s",
+                        type(exc).__name__,
+                        exc,
+                    )
         else:
             if base_vec and hasattr(self.repo, "search_doc_chunks_hybrid_rrf"):
                 rrf_fn = self.repo.search_doc_chunks_hybrid_rrf

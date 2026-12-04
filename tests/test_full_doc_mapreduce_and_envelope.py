@@ -821,3 +821,71 @@ def test_single_doc_hydration_budget_adapts_to_model_capacity() -> None:
         52_000,
     )
     assert _single_doc_hydration_budget("google/gemma-4-31B-it") == (10, 9_000, 4_500, 52_000)
+
+
+def test_agentic_retriever_survives_followup_statement_timeout() -> None:
+    tid = uuid4()
+    principal = _make_principal(tenant_id=tid, scopes=["public_eng"])
+    ch0 = _make_chunk(
+        tenant_id=tid,
+        domain_id="dom_to",
+        doc_id="doc_hop0",
+        chunk_ordinal=0,
+        content="Hop 0 primary evidence.",
+    )
+    calls = {"n": 0}
+
+    class _TimeoutOnFollowupRepo:
+        def fetch_agentic_candidate_pool(self, *_a: Any, **_kw: Any) -> list[Any]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [(ch0, 0.92, 1)]
+            raise RuntimeError("canceling statement due to statement timeout")
+
+        def list_domain_source_types(self, *_a: Any, **_kw: Any) -> list[str]:
+            return ["confluence", "gmail"]
+
+    def _fake_llm(prompt: str, max_tokens: int) -> str:
+        _ = max_tokens
+        if "search query planner" in prompt:
+            return json.dumps(
+                {
+                    "semantic_probe": None,
+                    "lexical_probes": ["primary evidence"],
+                    "title_query": None,
+                    "source_types": [],
+                    "published_after": None,
+                    "published_before": None,
+                    "multi_doc_enumeration": False,
+                }
+            )
+        return json.dumps(
+            {
+                "sufficient": False,
+                "multi_doc_set_query": False,
+                "missing_info": "check gmail",
+                "follow_ups": [
+                    {
+                        "tool": "hybrid",
+                        "query": "slow gmail follow up",
+                        "source_types": ["gmail"],
+                        "title_query": "Slow",
+                    }
+                ],
+            }
+        )
+
+    retriever = AgenticDocRetriever(
+        repo=_TimeoutOnFollowupRepo(),
+        embed_fn=lambda _q: [0.1] * 128,
+        llm_complete_fn=_fake_llm,
+        max_hops=2,
+    )
+    res = retriever.retrieve(
+        principal=principal,
+        domain_id="dom_to",
+        query="What is the primary evidence?",
+        top_docs=5,
+    )
+    assert res.ranked_doc_ids == ["doc_hop0"]
+    assert calls["n"] >= 2
