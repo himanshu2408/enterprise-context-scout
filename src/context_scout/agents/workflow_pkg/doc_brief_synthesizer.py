@@ -61,6 +61,24 @@ SYNTHESIS_MAX_PER_DOC: int = 3
 SYNTHESIS_MAX_TOTAL_CHARS: int = 36_000
 
 
+_COMPACT_ACTIVE_MODEL_RE = re.compile(
+    r"(?:^|[-_/])(?:a[1-9]b|e[1-9]b|[1-9]b|1[0-9]b)(?:$|[-_/])",
+    re.IGNORECASE,
+)
+
+
+def _single_doc_hydration_budget(model_id: str) -> tuple[int, int, int, int]:
+    """Returns (max_docs, max_chars_top, max_chars_later, max_total_chars) for single-doc mode.
+
+    Small-active MoE (e.g. Gemma-4-26B-A4B) and <20B dense models stay sharpest with top-5
+    full docs (42k chars), while >=20B dense models (e.g. Qwen3.8-27B, Gemma-4-31B) gain
+    +6pp from full top-10 hydration (52k chars).
+    """
+    if _COMPACT_ACTIVE_MODEL_RE.search(str(model_id or "")):
+        return (5, 9_500, 6_000, 42_000)
+    return (10, 9_000, 4_500, 52_000)
+
+
 class DocBriefSynthesizerMixin:
     """Gemma-4 & deterministic doc brief synthesis methods for LocalGemmaClient."""
 
@@ -661,6 +679,9 @@ class DocBriefSynthesizerMixin:
             if nxt is None or nxt is hydrate_target_repo:
                 break
             hydrate_target_repo = nxt
+        single_max_docs, single_top_chars, single_later_chars, single_total_chars = (
+            _single_doc_hydration_budget(getattr(self, "model_id", ""))
+        )
         if (
             not has_injected_chunks
             and not self.offline_mode
@@ -668,7 +689,7 @@ class DocBriefSynthesizerMixin:
             and hasattr(hydrate_target_repo, "fetch_full_documents_by_ids")
             and fresh_chunks
         ):
-            hydrate_top_n = 12 if effective_multi_doc_mode is not False else 5
+            hydrate_top_n = 14 if effective_multi_doc_mode is not False else single_max_docs
             seen_order: list[str] = []
             for ch in fresh_chunks:
                 if ch.doc_id not in seen_order:
@@ -681,7 +702,7 @@ class DocBriefSynthesizerMixin:
                 active_principal,
                 domain_id,
                 ordered_top_ids,
-                max_chunks_per_doc=16,
+                max_chunks_per_doc=24,
             )
             if full_by_doc:
                 merged: list[DocChunkRecord] = []
@@ -805,10 +826,10 @@ class DocBriefSynthesizerMixin:
                     fresh_chunks,
                     user_prompt=user_prompt,
                     doc_scores=local_doc_scores,
-                    max_docs=5,
-                    max_chars_top_docs=9_500,
-                    max_chars_later_docs=6_000,
-                    max_total_chars=42_000,
+                    max_docs=single_max_docs,
+                    max_chars_top_docs=single_top_chars,
+                    max_chars_later_docs=single_later_chars,
+                    max_total_chars=single_total_chars,
                     nonce=request_nonce,
                 )
             else:
@@ -818,8 +839,8 @@ class DocBriefSynthesizerMixin:
                     doc_scores=local_doc_scores,
                     max_docs=14,
                     max_chars_top_docs=7_000,
-                    max_chars_later_docs=3_600,
-                    max_total_chars=48_000,
+                    max_chars_later_docs=3_800,
+                    max_total_chars=58_000,
                     nonce=request_nonce,
                 )
             if not chunk_lines:
