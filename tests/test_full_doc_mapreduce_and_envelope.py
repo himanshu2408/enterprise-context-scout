@@ -798,3 +798,26 @@ def test_agentic_retriever_stratifies_hop1_rerank_pool_across_source_types() -> 
     )
     assert "gmail_gold" in scored_doc_ids
     assert res.ranked_doc_ids[0] == "gmail_gold"
+
+
+def test_single_doc_hydration_budget_adapts_to_model_capacity() -> None:
+    from context_scout.agents.workflow_pkg.doc_brief_synthesizer import (
+        _single_doc_hydration_budget,
+    )
+
+    assert _single_doc_hydration_budget("google/gemma-4-26B-A4B-it") == (5, 9_500, 6_000, 42_000)
+    assert _single_doc_hydration_budget("mlx-community/gemma-4-26b-a4b-it-4bit") == (
+        5,
+        9_500,
+        6_000,
+        42_000,
+    )
+    assert _single_doc_hydration_budget("mlx-community/Qwen3-8B-4bit") == (5, 9_500, 6_000, 42_000)
+    assert _single_doc_hydration_budget("Qwen/Qwen3.8-27B") == (10, 9_000, 4_500, 52_000)
+    assert _single_doc_hydration_budget("mlx-community/Qwen3.8-27B-4bit") == (
+        10,
+        9_000,
+        4_500,
+        52_000,
+    )
+    assert _single_doc_hydration_budget("google/gemma-4-31B-it") == (10, 9_000, 4_500, 52_000)
