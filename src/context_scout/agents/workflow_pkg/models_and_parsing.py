@@ -327,8 +327,15 @@ def _strip_gemma4_thought_blocks(raw_text: str) -> str:
 
 
 def _strip_gemma4_control_tokens(raw_text: str) -> str:
-    """Strips Gemma-4 thinking channels, turn markers, and markdown fences."""
+    """Strips Gemma-4/Qwen/DeepSeek thinking channels, turn markers, and markdown fences."""
     cleaned = _strip_gemma4_thought_blocks(raw_text)
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(
+        r"^\s*<think>.*?(?=(?:\n\s*[\[\{]|\{\s*\"))",
+        "",
+        cleaned,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
     cleaned = re.sub(r"```(?:json)?\s*\n?(.*?)```", r"\1", cleaned, flags=re.DOTALL).strip()
     return cleaned
 

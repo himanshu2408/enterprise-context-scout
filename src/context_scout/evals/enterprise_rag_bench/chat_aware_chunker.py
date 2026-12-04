@@ -8,6 +8,7 @@ from datetime import date
 from typing import Any
 from uuid import UUID
 
+from context_scout.agents.workflow_pkg.full_doc_mapreduce import parse_enterprise_doc_envelope
 from context_scout.db.repositories import DocChunkRecord, deterministic_doc_chunk_uuid
 from context_scout.schemas.contracts import DocumentScope
 
@@ -90,9 +91,32 @@ def chunk_enterprise_document(
 ) -> list[DocChunkRecord]:
     """Chunks an enterprise document preserving chat turns, ticket metadata, or MD headings."""
     src_type = doc.source_type.strip().lower() or "enterprise_doc"
-    text = doc.content.strip()
-    if not text:
+    raw_text = doc.content.strip()
+    if not raw_text:
         return []
+    envelope = parse_enterprise_doc_envelope(
+        doc_id=doc.doc_id,
+        title=doc.title,
+        source_type=src_type,
+        content=raw_text,
+        raw_published_date=doc.published_date.isoformat() if doc.published_date else None,
+    )
+    text = envelope.clean_text.strip() or raw_text
+    effective_pub_date = doc.published_date
+    if effective_pub_date is None and envelope.date_iso:
+        try:
+            effective_pub_date = date.fromisoformat(envelope.date_iso)
+        except ValueError:
+            effective_pub_date = None
+    merged_meta: dict[str, Any] = dict(doc.metadata_json)
+    if envelope.author:
+        merged_meta.setdefault("author", envelope.author)
+    if envelope.recipients:
+        merged_meta.setdefault("recipients", envelope.recipients)
+    if envelope.subject:
+        merged_meta.setdefault("subject", envelope.subject)
+    if envelope.date_iso:
+        merged_meta.setdefault("date_iso", envelope.date_iso)
 
     if src_type in _CHAT_SOURCES:
         bodies = _split_windowed_lines(text.splitlines(), max_chars=max_chars)
@@ -120,12 +144,12 @@ def chunk_enterprise_document(
                 doc_title=doc.title,
                 source_uri=doc.source_uri,
                 market_scope=DocumentScope.ENTERPRISE_DOC,
-                published_date=doc.published_date,
+                published_date=effective_pub_date,
                 authority_weight=1.0,
                 section_heading=heading or "Main",
-                contextual_header=f"[{src_type} | {doc.title} | {heading}]",
+                contextual_header=f"[{envelope.format_header_tag()} | {heading}]",
                 verbatim_content=body,
-                metadata_json=dict(doc.metadata_json),
+                metadata_json=merged_meta,
                 allowed_scopes=list(doc.allowed_scopes),
                 embedding=[],
                 embedding_space_id=embedding_space_id,

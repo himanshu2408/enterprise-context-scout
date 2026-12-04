@@ -566,8 +566,15 @@ def run_bench_workflow_query(
             )
         except (TypeError, ValueError):
             accepts_mdm = False
+            accepts_scores = False
+        else:
+            accepts_scores = "pre_retrieved_doc_scores" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
         if accepts_mdm:
             kwargs["multi_doc_mode"] = bool(cached_entry.multi_doc_mode)
+        if accepts_scores and cached_entry.doc_scores:
+            kwargs["pre_retrieved_doc_scores"] = dict(cached_entry.doc_scores)
     return workflow.run(**kwargs)
 
 
@@ -798,12 +805,18 @@ def build_bench_workflow(
     adapter: Any,
     reranker: Any,
     lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
+    base_model_id: str | None = None,
 ) -> tuple[Any, str, bool]:
     """Builds a benchmark ScoutWorkflow with LoRA disabled unless explicitly configured."""
+    import os
+
     from context_scout.agents.domain_registry import DomainRegistry
     from context_scout.agents.scout_workflow import LocalGemmaClient, ScoutWorkflow
     from context_scout.schemas.contracts import AuthorityRules, DomainPackManifest
 
+    eff_base_model = (
+        base_model_id or os.environ.get("SCOUT_BENCH_BASE_MODEL_ID") or "google/gemma-4-26B-A4B-it"
+    ).strip()
     resolved_lora_path, lora_enabled = normalize_lora_adapter_path(lora_adapter_path)
     registry = DomainRegistry(Path("domains"))
     registry.load_all()
@@ -811,7 +824,7 @@ def build_bench_workflow(
         DomainPackManifest(
             domain_id=domain_id,
             display_name=display_name,
-            base_model_id="google/gemma-4-26B-A4B-it",
+            base_model_id=eff_base_model,
             lora_adapter_id=f"adapter_{domain_id}",
             lora_adapter_path=resolved_lora_path,
             lora_enabled=lora_enabled,
@@ -825,6 +838,7 @@ def build_bench_workflow(
         registry=registry,
         repo=adapter,
         local_client=LocalGemmaClient(
+            model_id=eff_base_model,
             offline_mode=False,
             use_live_mlx=True,
             require_live_llm=True,

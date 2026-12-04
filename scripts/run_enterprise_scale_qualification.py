@@ -237,7 +237,14 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(".cache/context_scout/benchmarks"),
         help="Gitignored cache directory for benchmark artifacts & float16 embeddings",
     )
+    parser.add_argument(
+        "--base-model-id",
+        default=None,
+        help="Optional BYO base model ID for benchmark synthesis (sets SCOUT_BENCH_BASE_MODEL_ID)",
+    )
     args = parser.parse_args(argv)
+    if args.base_model_id:
+        os.environ["SCOUT_BENCH_BASE_MODEL_ID"] = str(args.base_model_id).strip()
 
     if args.stage == "mps-probe":
         print(json.dumps(_cmd_mps_probe(), indent=2))
