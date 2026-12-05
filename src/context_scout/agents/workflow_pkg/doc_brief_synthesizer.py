@@ -874,10 +874,14 @@ class DocBriefSynthesizerMixin:
                 )
                 + (
                     "\n\nAdditional Grounding Rules:\n"
-                    "- Keep any <thought> reasoning concise (<= 150 words) and keep each "
-                    "`verified_citations[].verbatim_quote` to an exact 1-2 sentence substring "
-                    "(<= 300 chars) copied verbatim from its chunk so the JSON output is never "
-                    "truncated.\n"
+                    "- Be concise (zero filler or repetition across fields): keep "
+                    "`executive_summary` to 1-3 direct sentences, enumerate each distinct "
+                    "supported sub-fact ONCE in `core_findings_and_rules`, leave "
+                    "`domain_constraints_and_caveats`, `known_risks_and_failure_modes`, and "
+                    "`structured_metadata` empty (`[]`/`{}`) unless directly stated and "
+                    "relevant to the question, and keep `verified_citations` to 1-3 short "
+                    "verbatim quotes (<= 180 chars each; 1 per distinct matching doc when "
+                    "multi-doc).\n"
                     "- Include `sufficiency_verdict` ('sufficient' | 'partial' | 'insufficient') "
                     "and `missing_aspects` (list of missing sub-topics).\n"
                     "- Answer strictly what was asked using only directly matching document(s); "
