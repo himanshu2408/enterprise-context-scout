@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 SYNTHESIS_MAX_CHUNKS: int = 24
 SYNTHESIS_MAX_PER_DOC: int = 3
 SYNTHESIS_MAX_TOTAL_CHARS: int = 36_000
+# Measured: a long brief hit the old 2,560 cap on both attempts (2,559/2,558 tokens), truncating the
+# JSON; generation stops at EOS, so a higher cap only costs latency on long outputs.
+BRIEF_SYNTHESIS_MAX_TOKENS: int = 4096
 
 
 _COMPACT_ACTIVE_MODEL_RE = re.compile(
@@ -912,7 +915,7 @@ class DocBriefSynthesizerMixin:
                     raw_mlx = self._call_in_process_mlx(
                         rag_prompt,
                         domain_id=domain_id,
-                        max_tokens=2560,
+                        max_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
                         principal=active_principal,
                     )
                     parsed_kb = _parse_gemma4_domain_knowledge_brief(
@@ -932,7 +935,7 @@ class DocBriefSynthesizerMixin:
                     repaired_raw = self._call_in_process_mlx(
                         repair_prompt,
                         domain_id=domain_id,
-                        max_tokens=2560,
+                        max_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
                         principal=active_principal,
                     )
                     return _parse_gemma4_domain_knowledge_brief(
@@ -944,7 +947,9 @@ class DocBriefSynthesizerMixin:
 
                 if self.gpu_quota_manager is not None:
                     with self.gpu_quota_manager.lease(
-                        active_principal, priority=priority, estimated_tokens=2560
+                        active_principal,
+                        priority=priority,
+                        estimated_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
                     ):
                         if self.use_live_mlx:
                             rag_kb = _run_live_mlx_with_repair()
