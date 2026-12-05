@@ -688,13 +688,16 @@ def test_infer_cued_source_types_and_gap_source_coverage_hint() -> None:
         plan_hop1_probes_with_llm,
     )
 
-    avail = ("confluence", "gmail", "fireflies", "slack", "jira", "github", "linear")
+    avail = ("confluence", "gmail", "zoom", "notion", "slack", "jira", "github", "linear")
     assert infer_cued_source_types(
         "In the 2027 renewal email thread about capacity bands, what SLA was agreed?", avail
     ) == ("gmail",)
     assert infer_cued_source_types(
-        "In the partner sales planning call, what due dates were agreed?", avail
-    ) == ("fireflies",)
+        "In the partner sales planning call on Zoom, what due dates were agreed?", avail
+    ) == ("zoom",)
+    assert infer_cued_source_types(
+        "In Notion design docs, what retry cap was configured?", avail
+    ) == ("notion",)
     assert infer_cued_source_types(
         "In the team chat about memes, what tagging rule was proposed?", avail
     ) == ("slack",)
@@ -737,14 +740,14 @@ def test_infer_cued_source_types_and_gap_source_coverage_hint() -> None:
         ranked_docs=["doc_wiki"],
         cur_top_map={"doc_wiki": c1},
         valid_pool_doc_ids=frozenset({"doc_wiki"}),
-        available_source_types=["confluence", "gmail", "fireflies"],
+        available_source_types=["confluence", "gmail", "zoom"],
         domain_id="dom_cov",
         prior_queries=["renewal email"],
         hop_index=1,
         llm_complete_fn=_capture_gap,
     )
     assert seen_prompts
-    assert "not yet in top-10: gmail, fireflies" in seen_prompts[0]
+    assert "not yet in top-10: gmail, zoom" in seen_prompts[0]
 
 
 def test_agentic_retriever_stratifies_hop1_rerank_pool_across_source_types() -> None:

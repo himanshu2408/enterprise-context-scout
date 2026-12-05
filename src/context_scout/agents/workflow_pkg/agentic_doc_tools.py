@@ -552,61 +552,82 @@ def invoke_llm_json(
 _SOURCE_MODALITY_CUES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (
         re.compile(
-            r"\b(?:email|emails|e-mail|email\s+thread|mail\s+thread|inbox|replied\s+by\s+mail)\b",
+            r"(?<![\w-])(?:email|emails|e-mail|email\s+thread|mail\s+thread|inbox|"
+            r"replied\s+by\s+mail)(?![\w-])",
             re.IGNORECASE,
         ),
         ("gmail", "email", "mail"),
     ),
     (
         re.compile(
-            r"\b(?:call|planning\s+call|sales\s+call|sync\s+call|meeting\s+notes|"
-            r"meeting\s+transcript|transcript|recording|standup\s+call)\b",
+            r"(?<![\w-])(?:meeting\s+transcript|call\s+transcript|meeting\s+recording|"
+            r"meeting\s+notes|planning\s+call|sales\s+call|sync\s+call|standup\s+call)(?![\w-])",
             re.IGNORECASE,
         ),
-        ("fireflies", "zoom", "gong", "meet"),
+        ("zoom", "gong", "meet", "transcript"),
     ),
     (
         re.compile(
-            r"\b(?:slack|team\s+chat|chat\s+thread|channel\s+message|in\s+chat|oncall\s+chat)\b",
+            r"(?<![\w-])(?:slack|team\s+chat|chat\s+thread|channel\s+message|"
+            r"in\s+chat|oncall\s+chat)(?![\w-])",
             re.IGNORECASE,
         ),
-        ("slack", "teams"),
+        ("slack", "teams", "chat"),
     ),
     (
-        re.compile(r"\b(?:jira|support\s+ticket|incident\s+ticket|bug\s+ticket)\b", re.IGNORECASE),
+        re.compile(
+            r"(?<![\w-])(?:jira|support\s+ticket|incident\s+ticket|bug\s+ticket)(?![\w-])",
+            re.IGNORECASE,
+        ),
         ("jira",),
     ),
     (
-        re.compile(r"\b(?:linear|linear\s+issue)\b", re.IGNORECASE),
+        re.compile(r"(?<![\w-])(?:linear|linear\s+issue)(?![\w-])", re.IGNORECASE),
         ("linear",),
     ),
     (
         re.compile(
-            r"\b(?:github|pull\s+request|merge\s+request|commit|release\s+pr|\bpr\s+#?\d+)\b",
+            r"(?<![\w-])(?:github|pull\s+request|merge\s+request|commit|release\s+pr|"
+            r"pr\s+#?\d+)(?![\w-])",
             re.IGNORECASE,
         ),
         ("github", "gitlab"),
     ),
     (
         re.compile(
-            r"\b(?:google\s+drive|gdrive|spreadsheet|slide\s+deck|microbenchmark\s+notes|"
-            r"benchmark\s+notes|notelet)\b",
+            r"(?<![\w-])(?:google\s+drive|gdrive|spreadsheet|slide\s+deck|"
+            r"microbenchmark\s+notes|benchmark\s+notes|notelet)(?![\w-])",
             re.IGNORECASE,
         ),
         ("google_drive", "gdrive", "drive"),
     ),
 )
+_GENERIC_SOURCE_NAMES: frozenset[str] = frozenset({"doc", "docs", "web"})
 
 
 def infer_cued_source_types(
     query: str,
     available_source_types: Sequence[str],
 ) -> tuple[str, ...]:
-    """Infers connector source_types explicitly cued by natural-language channel terms."""
-    allowed = {str(s or "").strip().lower() for s in available_source_types if str(s or "").strip()}
+    """Infers connector source_types dynamically or via vendor-neutral modality cues."""
+    ordered_allowed = tuple(
+        dict.fromkeys(
+            str(s or "").strip().lower() for s in available_source_types if str(s or "").strip()
+        )
+    )
+    allowed = set(ordered_allowed)
     if not allowed or not query:
         return ()
     matched: list[str] = []
+    for src in ordered_allowed:
+        if len(src) < 3 or src in _GENERIC_SOURCE_NAMES:
+            continue
+        forms = dict.fromkeys((src, src.replace("_", " ")))
+        if any(
+            re.search(rf"(?<![\w-]){re.escape(form)}(?![\w-])", query, re.IGNORECASE)
+            for form in forms
+        ):
+            matched.append(src)
     for pat, candidates in _SOURCE_MODALITY_CUES:
         if pat.search(query):
             for cand in candidates:
@@ -845,7 +866,7 @@ def analyze_gaps_with_llm(
         "- If the query uses plain-English paraphrases that did not match top snippets, write a "
         "`hybrid` follow-up using concrete engineering/enterprise synonyms and technical jargon "
         "that the target doc would actually use.\n"
-        "- If the query implies a specific channel (email->gmail, call/transcript->fireflies, "
+        "- If the query implies a specific channel (email->gmail, call/transcript->zoom/meet, "
         "chat->slack, ticket->jira/linear, code/PR->github) or needs a missing source modality, "
         "set `source_types` from the available list on a `hybrid` follow-up.\n"
         "Do NOT repeat already-tried queries.\n"

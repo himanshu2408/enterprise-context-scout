@@ -127,9 +127,8 @@ def test_leakproof_fts_uses_gin_index_under_force_rls_and_supports_copy_upsert()
             )
             pg_repo.upsert_doc_chunks_copy_batch(conn, [updated_first])
 
-        with psycopg.connect(settings.db_admin_url) as admin_conn:
-            admin_conn.execute("ANALYZE doc_chunks;")
-            admin_conn.commit()
+        with psycopg.connect(settings.db_admin_url, autocommit=True) as admin_conn:
+            admin_conn.execute("VACUUM ANALYZE doc_chunks;")
 
         with mgr.scoped_transaction(query_principal) as conn:
             cnt_row = conn.execute(
