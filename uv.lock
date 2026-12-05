@@ -718,7 +718,7 @@ requires-dist = [
     { name = "tree-sitter-typescript", marker = "extra == 'worker'", specifier = ">=0.23.0,<0.25.0" },
     { name = "tree-sitter-yaml", marker = "extra == 'api'", specifier = ">=0.7.0,<1.0.0" },
     { name = "tree-sitter-yaml", marker = "extra == 'worker'", specifier = ">=0.7.0,<1.0.0" },
-    { name = "trl", marker = "extra == 'gpu-train'", specifier = ">=0.15.0,<1.0.0" },
+    { name = "trl", marker = "extra == 'gpu-train'", specifier = ">=0.15.0,<2.0.0" },
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6.0.12,<7.0.0" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'api'", specifier = ">=0.32.0,<1.0.0" },
 ]
@@ -2707,8 +2707,8 @@ dependencies = [
     { name = "filelock", marker = "sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu' or extra == 'extra-24-enterprise-context-scout-cu128'" },
     { name = "fsspec", marker = "sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu' or extra == 'extra-24-enterprise-context-scout-cu128'" },
     { name = "jinja2", marker = "sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu' or extra == 'extra-24-enterprise-context-scout-cu128'" },
-    { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' and (sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
-    { name = "networkx", version = "3.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' and (sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
+    { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and sys_platform != 'linux') or (python_full_version < '3.12' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
+    { name = "networkx", version = "3.7", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and sys_platform != 'linux') or (python_full_version >= '3.12' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "nvidia-cudnn-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "nvidia-cusparselt-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "nvidia-nccl-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
@@ -2772,8 +2772,8 @@ resolution-markers = [
     "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' and (sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' and (sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and sys_platform != 'linux') or (python_full_version < '3.12' and extra == 'extra-24-enterprise-context-scout-cu128') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and sys_platform != 'linux') or (python_full_version >= '3.12' and extra == 'extra-24-enterprise-context-scout-cu128') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "pillow", marker = "sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128'" },
 ]
@@ -2977,17 +2977,27 @@ wheels = [
 
 [[package]]
 name = "trl"
-version = "0.29.1"
+version = "1.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "accelerate" },
     { name = "datasets" },
+    { name = "huggingface-hub" },
+    { name = "jinja2" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "packaging" },
+    { name = "pandas" },
+    { name = "psutil" },
+    { name = "pyarrow" },
+    { name = "pyyaml" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu' or extra == 'extra-24-enterprise-context-scout-cu128'" },
+    { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'linux' and extra == 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "transformers" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3f/01/87b09019a9be4c73f8fb07ac9db1dccbeb78743fc17b6f3175ebe0a31a70/trl-0.29.1.tar.gz", hash = "sha256:12df5aa22d1deb26942cafdf4cfd75f53d7141942e70c4dc0966687a3617813b", size = 453604, upload-time = "2026-03-20T03:43:34.578Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/e2/98022e953bb0e718348962a7d4d897152b1c43f0f22b7d16957d7ed77155/trl-1.19.0.tar.gz", hash = "sha256:0c376053602d52ce4fb3a9e69f58071530f7926a16f4f97f6c35175be36dae6e", size = 885986, upload-time = "2026-11-25T17:02:33.881Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/3b/33226ae50a36f718e1107ece0c91b016457bb4b956d1cb5bd7078c04de9c/trl-0.29.1-py3-none-any.whl", hash = "sha256:f9490cd1af93f3dce1cfdfe0fa1de108dbc46a2f6c2f90485cc2b4021c43eef3", size = 530959, upload-time = "2026-03-20T03:43:33.02Z" },
+    { url = "https://files.pythonhosted.org/packages/88/d9/439f05ac37b7089a0a365eac1e34d4ddb952c73a1d0f512ca6444fd49871/trl-1.19.0-py3-none-any.whl", hash = "sha256:2c6c8d8c5a046a0026a8db7448f2542130bbaf5fe3d08977d082ba0c7eb318ae", size = 1209905, upload-time = "2026-11-25T17:02:32.533Z" },
 ]
 
 [[package]]
