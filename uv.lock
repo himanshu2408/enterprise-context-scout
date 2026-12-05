@@ -662,9 +662,9 @@ requires-dist = [
     { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'local-mlx'", specifier = ">=0.21.0,<1.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.13.0,<2.0.0" },
     { name = "numpy", specifier = ">=2.0.0,<3.0.0" },
-    { name = "openai", marker = "extra == 'api'", specifier = ">=1.60.0,<3.0.0" },
-    { name = "openai", marker = "extra == 'dev'", specifier = ">=1.60.0,<3.0.0" },
-    { name = "openai", marker = "extra == 'worker'", specifier = ">=1.60.0,<3.0.0" },
+    { name = "openai", marker = "extra == 'api'", specifier = ">=1.60.0,<4.0.0" },
+    { name = "openai", marker = "extra == 'dev'", specifier = ">=1.60.0,<4.0.0" },
+    { name = "openai", marker = "extra == 'worker'", specifier = ">=1.60.0,<4.0.0" },
     { name = "opentelemetry-api", specifier = ">=1.45.2,<2.0.0" },
     { name = "opentelemetry-sdk", specifier = ">=1.45.2,<2.0.0" },
     { name = "opentelemetry-semantic-conventions", specifier = ">=0.47b0,<1.0.0" },
@@ -731,7 +731,7 @@ dev = [
     { name = "fonttools", specifier = ">=4.68.0,<5.0.0" },
     { name = "httpx", specifier = ">=0.28.0,<1.0.0" },
     { name = "mypy", specifier = ">=1.13.0,<2.0.0" },
-    { name = "openai", specifier = ">=1.60.0,<3.0.0" },
+    { name = "openai", specifier = ">=1.60.0,<4.0.0" },
     { name = "pyarrow", specifier = ">=26.0.1,<27.0.0" },
     { name = "pytest", specifier = ">=9.0.3,<10.0.0" },
     { name = "pytest-asyncio", specifier = ">=1.0.0,<2.0.0" },
@@ -1711,21 +1711,19 @@ wheels = [
 
 [[package]]
 name = "openai"
-version = "2.54.0"
+version = "3.62.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
-    { name = "distro" },
-    { name = "httpx" },
+    { name = "httpx2" },
     { name = "jiter" },
     { name = "pydantic" },
     { name = "sniffio" },
-    { name = "tqdm" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/50/9a/8c75e8c8a5b407a0586faeb2afac91674ff955c191ecc1d6d3b6669f6788/openai-2.54.0.tar.gz", hash = "sha256:e3e6f8bc1ba30ddf381ace1a14340eed381cb984a1a59bd0f34b5be3b5d49cfa", size = 1100285, upload-time = "2026-08-11T18:46:59.035Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0e/09/8a37514fb228f011d1f579ee6b43d80444fefbdd73c2927c9f7393f56fe2/openai-3.62.2.tar.gz", hash = "sha256:5e8e1dcfd6155fb045d6405f7c6f915a261fd23b54c08dcf27932074244e1eac", size = 2419656, upload-time = "2026-12-02T02:36:01.734Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/64/a8/bb76c7356de8ad57f59d5ff993d434df0607f07f08bcc9c9a5c275e399c0/openai-2.54.0-py3-none-any.whl", hash = "sha256:89089789197ccdb87f173a03145ed1598d00795220c93e96cf712b1cbf5e5f2b", size = 1660351, upload-time = "2026-08-11T18:46:56.684Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/0f/a81140aca413b216edd62df525b35a876b51e2ecbb4da3cee916f47dcac3/openai-3.62.2-py3-none-any.whl", hash = "sha256:8b8cc1e3f7455c2df34372fa2762d00ea87b86dadfd9799ae32124a3e74b9f2f", size = 2482929, upload-time = "2026-12-02T02:35:59.356Z" },
 ]
 
 [[package]]
@@ -2707,8 +2705,8 @@ dependencies = [
     { name = "filelock", marker = "sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu' or extra == 'extra-24-enterprise-context-scout-cu128'" },
     { name = "fsspec", marker = "sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu' or extra == 'extra-24-enterprise-context-scout-cu128'" },
     { name = "jinja2", marker = "sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu' or extra == 'extra-24-enterprise-context-scout-cu128'" },
-    { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' and (sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
-    { name = "networkx", version = "3.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' and (sys_platform != 'linux' or extra != 'extra-24-enterprise-context-scout-cpu') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
+    { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and sys_platform != 'linux') or (python_full_version < '3.12' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
+    { name = "networkx", version = "3.7", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and sys_platform != 'linux') or (python_full_version >= '3.12' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "nvidia-cudnn-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "nvidia-cusparselt-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "nvidia-nccl-cu13", marker = "(sys_platform == 'linux' and extra != 'extra-24-enterprise-context-scout-cpu') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
@@ -2772,8 +2770,8 @@ resolution-markers = [
     "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'",
 ]
 dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' and (sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' and (sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128') or extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and sys_platform != 'linux') or (python_full_version < '3.12' and extra == 'extra-24-enterprise-context-scout-cu128') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and sys_platform != 'linux') or (python_full_version >= '3.12' and extra == 'extra-24-enterprise-context-scout-cu128') or (extra == 'extra-24-enterprise-context-scout-cpu' and extra == 'extra-24-enterprise-context-scout-cu128')" },
     { name = "pillow", marker = "sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux' or extra == 'extra-24-enterprise-context-scout-cu128'" },
 ]
