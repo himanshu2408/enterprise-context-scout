@@ -610,8 +610,18 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         _base_model, adapter_path, uses_lora, _route = self._resolve_domain_adapter(
             domain_id, principal=principal, runtime_backend="mlx_lm"
         )
-        cache_key = f"{domain_id or 'base'}:{adapter_path or 'base_only'}"
-        mlx_model_id = "mlx-community/gemma-4-26b-a4b-it-4bit"
+        _cand = (_base_model or self.model_id or "").strip()
+        if _cand.startswith("mlx-community/"):
+            mlx_model_id = _cand
+        elif _cand in ("Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"):
+            mlx_model_id = "mlx-community/Qwen3.8-27B-4bit"
+        elif _cand == "google/gemma-4-E4B-it":
+            mlx_model_id = "mlx-community/gemma-4-e4b-it-4bit"
+        elif str(self.model_id or "").startswith("mlx-community/"):
+            mlx_model_id = str(self.model_id)
+        else:
+            mlx_model_id = "mlx-community/gemma-4-26b-a4b-it-4bit"
+        cache_key = f"{mlx_model_id}:{domain_id or 'base'}:{adapter_path or 'base_only'}"
 
         with GPUMutualExclusionLock(timeout_seconds=self.timeout_seconds):
             model, tokenizer = self._get_or_load_mlx_model(

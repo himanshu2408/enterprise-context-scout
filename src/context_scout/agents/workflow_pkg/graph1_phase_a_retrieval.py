@@ -223,6 +223,7 @@ class Graph1RetrievalMixin:
                             repo=doc_bound_repo,
                             principal=principal,
                             pre_retrieved_chunks=pre_chunks,
+                            pre_retrieved_doc_scores=run_ctx.get("pre_retrieved_doc_scores"),
                             multi_doc_mode=run_ctx.get("multi_doc_mode"),
                             priority=GPUPriorityClass.P0,
                             reranker=self.reranker,

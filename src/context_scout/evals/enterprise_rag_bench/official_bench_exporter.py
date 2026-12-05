@@ -13,7 +13,7 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
-DEFAULT_CROSS_FAMILY_JUDGE_MODEL = "mlx-community/Qwen3-8B-4bit"
+DEFAULT_CROSS_FAMILY_JUDGE_MODEL = "mlx-community/Qwen3.8-27B-4bit"
 JUDGE_CACHE_VERSION = "v2"
 DEFAULT_JUDGE_MAX_TOKENS = 512
 DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT = 8000
@@ -311,7 +311,7 @@ class CrossFamilyMLXJudge:
             },
             sort_keys=True,
         )
-        ckey = self._cache_key("answer", key_payload)
+        ckey = self._cache_key("v3:answer", key_payload)
         cached = self._cache.get(ckey)
         if cached is not None:
             return (
@@ -322,8 +322,8 @@ class CrossFamilyMLXJudge:
 
         facts_block = "\n".join(f"{i}. {f}" for i, f in enumerate(facts, start=1))
         if question.expected_abstain:
-            rubric_rule_1 = (
-                "1. 'correct' (Unanswerable / Missing-Info Question): This question asks for "
+            rubric_rule_2 = (
+                "2. 'correct' (Unanswerable / Missing-Info Question): This question asks for "
                 "specific information not present in the corpus. The Candidate Answer MAY present "
                 "helpful related context, HOWEVER set 'correct': 1 ONLY IF the Candidate Answer "
                 "clearly states that the requested specific information is not found, missing, or "
@@ -331,8 +331,8 @@ class CrossFamilyMLXJudge:
                 "information or fails to clearly acknowledge that it is missing.\n"
             )
         else:
-            rubric_rule_1 = (
-                "1. 'correct': 1 if Candidate Answer accurately answers the Question in alignment "
+            rubric_rule_2 = (
+                "2. 'correct': 1 if Candidate Answer accurately answers the Question in alignment "
                 "with Gold Answer without contradicting key facts; 0 if wrong, hallucinated, or "
                 "falsely abstains.\n"
             )
@@ -342,10 +342,13 @@ class CrossFamilyMLXJudge:
             f"Required Answer Facts:\n{facts_block}\n\n"
             f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
             "Evaluate strictly:\n"
-            f"{rubric_rule_1}"
-            "2. 'supported_fact_indices': list of 1-based integer indices from Required Answer "
-            "Facts clearly supported by Candidate Answer.\n"
-            'Return ONLY JSON: {"correct": 0 or 1, "supported_fact_indices": [1, ...]}'
+            "1. 'supported_fact_indices': list of 1-based integer indices from Required Answer "
+            "Facts clearly supported by Candidate Answer. IMPORTANT: for any negative-constraint "
+            "fact (e.g. 'The answer must not attribute...', 'must not state...', 'should not "
+            "confuse...'), mark its index as supported if the Candidate Answer obeys the "
+            "constraint (does NOT make the forbidden claim or attribution).\n"
+            f"{rubric_rule_2}"
+            'Return ONLY JSON: {"supported_fact_indices": [1, ...], "correct": 0 or 1}'
         )
         parsed = self._generate_json(prompt, max_tokens=DEFAULT_JUDGE_MAX_TOKENS) or {}
         correct = 1 if int(parsed.get("correct", 0)) == 1 else 0

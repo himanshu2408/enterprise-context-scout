@@ -9,7 +9,7 @@ import re
 import unicodedata
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from context_scout.agents.intent_router import (
@@ -159,12 +159,18 @@ class DocBriefSynthesizerMixin:
             )
         )
 
+        from context_scout.agents.workflow_pkg.full_doc_mapreduce import (
+            _decode_json_email_payload,
+            parse_enterprise_doc_envelope,
+        )
+
         formatted: list[str] = []
         used = 0
         for chk in selected_chunks[:max_chunks]:
-            body = str(getattr(chk, "verbatim_content", "") or "").strip()
-            if not body:
+            raw_body = str(getattr(chk, "verbatim_content", "") or "").strip()
+            if not raw_body:
                 continue
+            body = _decode_json_email_payload(raw_body).strip() or raw_body
             if len(body) > max_chunk_chars:
                 body = body[:max_chunk_chars].rstrip() + " ..."
             raw_scope = getattr(chk, "market_scope", None)
@@ -172,6 +178,15 @@ class DocBriefSynthesizerMixin:
             src_type = str(getattr(chk, "source_type", "doc") or "doc")
             eff_date = extract_effective_doc_date(chk)
             eff_str = eff_date.isoformat() if eff_date is not None else "unknown"
+            if eff_str == "unknown":
+                env = parse_enterprise_doc_envelope(
+                    doc_id=str(getattr(chk, "doc_id", "")),
+                    title=str(getattr(chk, "doc_title", "")),
+                    source_type=src_type,
+                    content=raw_body,
+                )
+                if env.date_iso:
+                    eff_str = env.date_iso
             untrusted_chunk_text = (
                 f"[doc_id={chk.doc_id} | source_type={src_type} | effective_date={eff_str} | "
                 f"title={chk.doc_title}]\n"
@@ -405,6 +420,7 @@ class DocBriefSynthesizerMixin:
         principal: PrincipalContext | None = None,
         pre_retrieved_chunks: list[DocChunkRecord] | None = None,
         *,
+        pre_retrieved_doc_scores: Mapping[str, float] | None = None,
         multi_doc_mode: bool | None = None,
         priority: GPUPriorityClass = GPUPriorityClass.P0,
         reranker: Any = None,
@@ -418,7 +434,11 @@ class DocBriefSynthesizerMixin:
         self._last_doc_scores = {}
         self._gpu_degraded_reason = None
         effective_multi_doc_mode: bool | None = multi_doc_mode
-        local_doc_scores: dict[str, float] = {}
+        local_doc_scores: dict[str, float] = (
+            {str(k): float(v) for k, v in pre_retrieved_doc_scores.items()}
+            if pre_retrieved_doc_scores
+            else {}
+        )
         if _out_retrieval_telemetry is not None:
             _out_retrieval_telemetry.clear()
             _out_retrieval_telemetry["retrieved_chunks"] = []
@@ -633,6 +653,53 @@ class DocBriefSynthesizerMixin:
             .lower()
             not in {"exclude", "demote"}
         ]
+        hydrate_target_repo: Any = bound_repo
+        for _ in range(3):
+            if hasattr(hydrate_target_repo, "fetch_full_documents_by_ids"):
+                break
+            nxt = getattr(hydrate_target_repo, "_repo", None)
+            if nxt is None or nxt is hydrate_target_repo:
+                break
+            hydrate_target_repo = nxt
+        if (
+            not has_injected_chunks
+            and not self.offline_mode
+            and (self.use_live_mlx or self.is_online())
+            and hasattr(hydrate_target_repo, "fetch_full_documents_by_ids")
+            and fresh_chunks
+        ):
+            hydrate_top_n = 12 if effective_multi_doc_mode is not False else 5
+            seen_order: list[str] = []
+            for ch in fresh_chunks:
+                if ch.doc_id not in seen_order:
+                    seen_order.append(ch.doc_id)
+            ordered_top_ids = sorted(
+                seen_order,
+                key=lambda did: (-float(local_doc_scores.get(did, 0.0)), seen_order.index(did)),
+            )[:hydrate_top_n]
+            full_by_doc = hydrate_target_repo.fetch_full_documents_by_ids(
+                active_principal,
+                domain_id,
+                ordered_top_ids,
+                max_chunks_per_doc=16,
+            )
+            if full_by_doc:
+                merged: list[DocChunkRecord] = []
+                seen_hydrated_cids: set[str] = set()
+                for did in ordered_top_ids:
+                    for fc in full_by_doc.get(did, ()):
+                        if bool(getattr(fc, "is_stale", False)):
+                            continue
+                        cid_s = str(fc.chunk_id)
+                        if cid_s not in seen_hydrated_cids:
+                            seen_hydrated_cids.add(cid_s)
+                            merged.append(fc)
+                for ch in fresh_chunks:
+                    cid_s = str(ch.chunk_id)
+                    if cid_s not in seen_hydrated_cids:
+                        seen_hydrated_cids.add(cid_s)
+                        merged.append(ch)
+                fresh_chunks = merged
         self._last_retrieved_chunks = list(fresh_chunks)
         self._last_chunks_fed = min(SYNTHESIS_MAX_CHUNKS, len(fresh_chunks))
         fed_doc_ids = {c.doc_id for c in fresh_chunks}
@@ -727,23 +794,32 @@ class DocBriefSynthesizerMixin:
             live_mode: Literal["live_qlora_json", "live_base_gemma4_json"] = (
                 "live_qlora_json" if uses_lora else "live_base_gemma4_json"
             )
+            from context_scout.agents.workflow_pkg.full_doc_mapreduce import (
+                _anchor_quotes_to_chunks,
+                format_reconstructed_full_docs_for_synthesis,
+            )
+
             request_nonce = generate_untrusted_nonce()
             if effective_multi_doc_mode is False:
-                chunk_lines = self._format_full_chunks_for_synthesis(
+                chunk_lines = format_reconstructed_full_docs_for_synthesis(
                     fresh_chunks,
-                    max_total_chars=SYNTHESIS_MAX_TOTAL_CHARS,
-                    max_chunks=12,
-                    max_per_doc=3,
+                    user_prompt=user_prompt,
+                    doc_scores=local_doc_scores,
                     max_docs=5,
+                    max_chars_top_docs=9_500,
+                    max_chars_later_docs=6_000,
+                    max_total_chars=42_000,
                     nonce=request_nonce,
                 )
             else:
-                chunk_lines = self._format_full_chunks_for_synthesis(
+                chunk_lines = format_reconstructed_full_docs_for_synthesis(
                     fresh_chunks,
-                    max_total_chars=SYNTHESIS_MAX_TOTAL_CHARS,
-                    max_chunks=SYNTHESIS_MAX_CHUNKS,
-                    max_per_doc=2,
-                    max_docs=16,
+                    user_prompt=user_prompt,
+                    doc_scores=local_doc_scores,
+                    max_docs=14,
+                    max_chars_top_docs=7_000,
+                    max_chars_later_docs=3_600,
+                    max_total_chars=48_000,
                     nonce=request_nonce,
                 )
             if not chunk_lines:
@@ -802,6 +878,10 @@ class DocBriefSynthesizerMixin:
                     "`verified_citations: []` "
                     "when the chunks are off-topic, discuss a DIFFERENT entity/metric/timeframe "
                     "than asked, or fail to address the core subject.\n"
+                    "- Preserve ALL exact technical identifiers, HTTP header/metric/function/CLI "
+                    "names, JSON/code shapes, percentages, latency numbers, and dates verbatim "
+                    "from the matching document(s); never generalize concrete names or numbers "
+                    "into vague descriptions.\n"
                 )
             )
             try:
@@ -864,38 +944,17 @@ class DocBriefSynthesizerMixin:
                         priority=priority,
                     )
                 if rag_kb is not None:
-                    grounded_cits = [
-                        cit
-                        for cit in rag_kb.verified_citations
-                        if cit.chunk_id in chunks_by_id
-                        and slicer.verify_doc_citation(
-                            citation=cit,
-                            chunk_content=chunks_by_id[cit.chunk_id].verbatim_content,
-                        ).is_valid
-                    ]
-                    if rag_kb.sufficiency_verdict == "insufficient" or grounded_cits:
-                        rag_kb.verified_citations = grounded_cits
-                    else:
-                        seen_cids: set[str] = set()
-                        cited_valid_chunks: list[DocChunkRecord] = []
-                        for cit in rag_kb.verified_citations:
-                            if cit.chunk_id in chunks_by_id and cit.chunk_id not in seen_cids:
-                                seen_cids.add(cit.chunk_id)
-                                cited_valid_chunks.append(chunks_by_id[cit.chunk_id])
-                        reanchored = (
-                            self._extract_verified_doc_citations(
-                                cited_valid_chunks,
-                                max_citations=len(cited_valid_chunks),
-                                all_chunks=fresh_chunks,
-                            )
-                            if cited_valid_chunks
-                            else []
-                        )
-                        if reanchored:
-                            rag_kb.verified_citations = reanchored
-                        else:
-                            rag_kb.sufficiency_verdict = "insufficient"
-                            rag_kb.verified_citations = []
+                    rag_kb.verified_citations = _anchor_quotes_to_chunks(
+                        kb=rag_kb,
+                        all_chunks=fresh_chunks,
+                        slicer=slicer,
+                        extract_verified_citations_fn=self._extract_verified_doc_citations,
+                    )
+                    if (
+                        rag_kb.sufficiency_verdict != "insufficient"
+                        and not rag_kb.verified_citations
+                    ):
+                        rag_kb.sufficiency_verdict = "insufficient"
                     return _finalize_kb(rag_kb, mode=live_mode)
             except GPUOverloadError as exc:
                 self._gpu_degraded_reason = f"gpu_quota_overload:{exc.scope}"

@@ -64,6 +64,12 @@ local_defaults:
 # Enterprise BYO self-hosted open-weights families ($0 API cost)
 byo_open_weights:
   chat_and_code:
+    - family: "Qwen3.8"
+      patterns: ["Qwen/Qwen3.8-*", "mlx-community/Qwen3.8-*"]
+      runtime: ["vllm", "sglang", "mlx-lm"]
+    - family: "Qwen3.5"
+      patterns: ["Qwen/Qwen3.5-*", "mlx-community/Qwen3.5-*"]
+      runtime: ["vllm", "sglang", "mlx-lm"]
     - family: "Qwen3"
       patterns: ["Qwen/Qwen3-*", "mlx-community/Qwen3-*"]
       runtime: ["vllm", "sglang", "mlx-lm"]
