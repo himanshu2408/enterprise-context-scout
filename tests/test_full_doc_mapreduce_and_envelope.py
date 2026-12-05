@@ -577,6 +577,8 @@ def test_extract_json_object_strips_gemma4_channel_thought_with_braces() -> None
 
 
 def test_qwen38_and_qwen35_registry_byo_mlx_routing_and_think_stripping() -> None:
+    import sys
+    import types
     from pathlib import Path
     from unittest.mock import patch
 
@@ -606,11 +608,20 @@ def test_qwen38_and_qwen35_registry_byo_mlx_routing_and_think_stripping() -> Non
         seen_model_ids.append(mlx_model_id)
         return object(), _FakeTok()
 
-    with (
-        patch.object(client, "_get_or_load_mlx_model", side_effect=_fake_get_or_load),
-        patch("mlx_lm.generate", return_value="{}"),
-    ):
-        client._call_in_process_mlx("Hello", domain_id="bench_redwood_512k")
+    fake_mlx = types.ModuleType("mlx_lm")
+    fake_mlx.load = lambda *_a, **_kw: (object(), _FakeTok())  # type: ignore[attr-defined]
+    fake_mlx.generate = lambda *_a, **_kw: "{}"  # type: ignore[attr-defined]
+    had_prev_mlx = "mlx_lm" in sys.modules
+    prev_mlx = sys.modules.get("mlx_lm")
+    sys.modules["mlx_lm"] = fake_mlx
+    try:
+        with patch.object(client, "_get_or_load_mlx_model", side_effect=_fake_get_or_load):
+            client._call_in_process_mlx("Hello", domain_id="bench_redwood_512k")
+    finally:
+        if had_prev_mlx and prev_mlx is not None:
+            sys.modules["mlx_lm"] = prev_mlx
+        else:
+            sys.modules.pop("mlx_lm", None)
     assert seen_model_ids == ["mlx-community/Qwen3.8-27B-4bit"]
 
     raw_qwen = (
