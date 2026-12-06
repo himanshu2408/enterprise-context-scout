@@ -30,19 +30,59 @@ run_step() {
   set +e
   python3 - "$STEP_TIMEOUT" "$tmp_out" "$@" <<'PY'
 import os
+import selectors
 import signal
 import subprocess
 import sys
+import time
 
 timeout = int(sys.argv[1])
 out_path = sys.argv[2]
 cmd = sys.argv[3:]
 
-with open(out_path, "wb") as f:
-    proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+with open(out_path, "w", encoding="utf-8", errors="replace") as f:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+    deadline = time.monotonic() + timeout
     try:
-        rc = proc.wait(timeout=timeout)
-        sys.exit(rc)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            events = sel.select(timeout=min(remaining, 1.0))
+            if events:
+                line = proc.stdout.readline()
+                if line:
+                    f.write(line)
+                    f.flush()
+                    stripped = line.lstrip()
+                    if stripped.startswith("[PROG]") or stripped.startswith("[BATCH "):
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                    continue
+                if proc.poll() is not None:
+                    break
+            elif proc.poll() is not None:
+                break
+        for tail_line in proc.stdout:
+            f.write(tail_line)
+            f.flush()
+            stripped = tail_line.lstrip()
+            if stripped.startswith("[PROG]") or stripped.startswith("[BATCH "):
+                sys.stdout.write(tail_line)
+                sys.stdout.flush()
+        sys.exit(proc.wait())
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -53,7 +93,7 @@ with open(out_path, "wb") as f:
             except ProcessLookupError:
                 pass
             proc.wait()
-        f.write(f"\n[TIMEOUT] Command exceeded {timeout}s and was killed.\n".encode())
+        f.write(f"\n[TIMEOUT] Command exceeded {timeout}s and was killed.\n")
         sys.exit(124)
 PY
   local rc=$?
@@ -142,6 +182,10 @@ batch_size = 10
 batches = [node_files[i : i + batch_size] for i in range(0, len(node_files), batch_size)]
 totals = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0}
 summary_re = re.compile(r"(\d+)\s+(passed|failed|skipped|errors?)\b")
+print(
+    f"[PROG] pytest-fast: collected {len(node_files)} files in {len(batches)} batches ({len(batches)} pending)",
+    flush=True,
+)
 
 for b_idx, batch in enumerate(batches, start=1):
     cmd = ["uv", "run", "pytest", *batch, "-v", "-rs", "--tb=short", "--maxfail=5"]
@@ -178,7 +222,8 @@ for b_idx, batch in enumerate(batches, start=1):
         print("\n".join(out.splitlines()[-45:]), flush=True)
         sys.exit(proc.returncode)
 
-    print(f"[BATCH {b_idx}/{len(batches)}] {len(batch)} files :: {tail}", flush=True)
+    pending_batches = len(batches) - b_idx
+    print(f"[BATCH {b_idx}/{len(batches)}] {len(batch)} files ({pending_batches} batches pending) :: {tail}", flush=True)
 
 if totals["failed"] > 0 or totals["errors"] > 0 or totals["skipped"] > 0 or totals["passed"] == 0:
     print(f"[FAIL] pytest-fast totals violated zero-fail/zero-skip gate: {totals}", flush=True)
@@ -195,25 +240,101 @@ PY
     STEP_TIMEOUT="$local_batch_timeout"
   else
     ALL_PY_CODE="$(cat <<'PY'
+import os
 import re
 import subprocess
 import sys
+import time
 
 target = sys.argv[1]
-proc = subprocess.run(
-    ["uv", "run", "pytest", target, "-v", "-rs", "--tb=short", "--maxfail=5"],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
+progress_interval = float(os.environ.get("GATE_PROGRESS_INTERVAL_S", "15"))
+
+collect = subprocess.run(
+    ["uv", "run", "pytest", target, "--collect-only", "-q"],
+    capture_output=True,
     text=True,
     check=False,
 )
-sys.stdout.write(proc.stdout)
+total_tests = 0
+collected_files: set[str] = set()
+count_re = re.compile(r"^([^:\s]+\.py):\s*(\d+)$")
+if collect.returncode == 0:
+    for line in collect.stdout.splitlines():
+        stripped = line.strip()
+        m_cnt = count_re.match(stripped)
+        if m_cnt:
+            collected_files.add(m_cnt.group(1))
+            total_tests += int(m_cnt.group(2))
+        elif "::" in stripped:
+            total_tests += 1
+            collected_files.add(stripped.split("::", 1)[0].strip())
+    if total_tests > 0:
+        print(
+            f"[PROG] pytest: collected {total_tests} tests across {len(collected_files)} files ({total_tests} pending)",
+            flush=True,
+        )
+
+ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+case_re = re.compile(r"^([^\s:]+\.py)::.*\s(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?:\s|$)")
+
+proc = subprocess.Popen(
+    ["uv", "run", "pytest", target, "-o", "addopts=--strict-markers", "-v", "-rs", "--tb=short", "--maxfail=5"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    encoding="utf-8",
+    errors="replace",
+    bufsize=1,
+)
+assert proc.stdout is not None
+
+all_lines: list[str] = []
+done = 0
+live_passed = 0
+live_failed = 0
+started_at = time.monotonic()
+last_emit = 0.0
+
+for raw_line in proc.stdout:
+    all_lines.append(raw_line)
+    sys.stdout.write(raw_line)
+    clean_line = ansi_re.sub("", raw_line).strip()
+    match = case_re.match(clean_line)
+    if match:
+        current_file, status = match.group(1), match.group(2)
+        done += 1
+        if status in ("PASSED", "XFAIL", "XPASS"):
+            live_passed += 1
+        elif status in ("FAILED", "ERROR"):
+            live_failed += 1
+        elapsed = time.monotonic() - started_at
+        should_emit = (
+            done == 1
+            or (total_tests > 0 and done == total_tests)
+            or status in ("FAILED", "ERROR")
+            or done % 100 == 0
+            or (elapsed - last_emit) >= progress_interval
+        )
+        if should_emit:
+            pending: int | str = max(total_tests - done, 0) if total_tests > 0 else "?"
+            total_disp: int | str = total_tests if total_tests > 0 else "?"
+            print(
+                f"[PROG] pytest: {done}/{total_disp} done ({pending} pending, {live_passed} passed, {live_failed} failed, {elapsed:.1f}s) | {current_file}",
+                flush=True,
+            )
+            last_emit = elapsed
+
+rc = proc.wait()
 sys.stdout.flush()
-if proc.returncode != 0:
-    sys.exit(proc.returncode)
+if rc != 0:
+    sys.exit(rc)
 
 summary_re = re.compile(r"(\d+)\s+(passed|failed|skipped|errors?)\b")
-lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+lines = [
+    ln.strip()
+    for ln in all_lines
+    if ln.strip() and not ln.lstrip().startswith("[PROG]")
+]
 tail = lines[-1] if lines else ""
 counts = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0}
 for n_str, kind in summary_re.findall(tail):
