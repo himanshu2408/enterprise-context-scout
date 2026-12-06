@@ -545,6 +545,13 @@ class DomainConfig(BaseModel):
     domain_id: str = "default"
     min_retrieval_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
     cross_encoder_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
+    llm_verdict_overrides_retrieval_gate: bool = Field(
+        default=True,
+        description=(
+            "Documentation-only queries: a retrieval-score (check_3_rrf) failure alone does not "
+            "abstain when a live LLM brief is sufficient/partial with 100% verified citations."
+        ),
+    )
     jira_terminal_statuses: list[str] = Field(
         default_factory=lambda: ["Closed", "Resolved", "Archived"]
     )

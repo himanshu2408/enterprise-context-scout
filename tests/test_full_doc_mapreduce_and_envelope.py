@@ -680,3 +680,226 @@ def test_analyze_gaps_with_llm_supports_read_full_doc_and_blocks_unpooled() -> N
     assert decision.follow_ups[0].doc_id == "doc_pooled"
     assert decision.rejected_doc_ids == ()
     assert isinstance(AgenticDocRetriever, type)
+
+
+def test_infer_cued_source_types_and_gap_source_coverage_hint() -> None:
+    from context_scout.agents.workflow_pkg.agentic_doc_tools import (
+        infer_cued_source_types,
+        plan_hop1_probes_with_llm,
+    )
+
+    avail = ("confluence", "gmail", "zoom", "notion", "slack", "jira", "github", "linear")
+    assert infer_cued_source_types(
+        "In the 2027 renewal email thread about capacity bands, what SLA was agreed?", avail
+    ) == ("gmail",)
+    assert infer_cued_source_types(
+        "In the partner sales planning call on Zoom, what due dates were agreed?", avail
+    ) == ("zoom",)
+    assert infer_cued_source_types(
+        "In Notion design docs, what retry cap was configured?", avail
+    ) == ("notion",)
+    assert infer_cued_source_types(
+        "In the team chat about memes, what tagging rule was proposed?", avail
+    ) == ("slack",)
+    # Unavailable source types are never emitted.
+    assert infer_cued_source_types("In the email thread", ("confluence", "slack")) == ()
+
+    plan, calls, fails = plan_hop1_probes_with_llm(
+        "In the renewal email thread, what p95 target was promised?",
+        None,
+        available_source_types=avail,
+    )
+    assert (calls, fails) == (0, 0)
+    assert plan.source_types == ("gmail",)
+
+    seen_prompts: list[str] = []
+    tid = uuid4()
+    c1 = _make_chunk(
+        tenant_id=tid,
+        domain_id="dom_cov",
+        doc_id="doc_wiki",
+        chunk_ordinal=0,
+        content="Wiki overview.",
+        source_type="confluence",
+    )
+
+    def _capture_gap(prompt: str, max_tokens: int) -> str:
+        _ = max_tokens
+        seen_prompts.append(prompt)
+        return json.dumps(
+            {
+                "sufficient": True,
+                "multi_doc_set_query": False,
+                "missing_info": "",
+                "follow_ups": [],
+            }
+        )
+
+    analyze_gaps_with_llm(
+        query="What did the renewal email thread say?",
+        ranked_docs=["doc_wiki"],
+        cur_top_map={"doc_wiki": c1},
+        valid_pool_doc_ids=frozenset({"doc_wiki"}),
+        available_source_types=["confluence", "gmail", "zoom"],
+        domain_id="dom_cov",
+        prior_queries=["renewal email"],
+        hop_index=1,
+        llm_complete_fn=_capture_gap,
+    )
+    assert seen_prompts
+    assert "not yet in top-10: gmail, zoom" in seen_prompts[0]
+
+
+def test_agentic_retriever_stratifies_hop1_rerank_pool_across_source_types() -> None:
+    tid = uuid4()
+    principal = _make_principal(tenant_id=tid, scopes=["public_eng"])
+    # 200 confluence chunks with higher cosine + 2 gmail chunks with lower cosine:
+    # stratified reservation must still include the gmail chunks in cross-encoder scoring.
+    pool_rows: list[tuple[DocChunkRecord, float, int]] = []
+    for i in range(200):
+        ch = _make_chunk(
+            tenant_id=tid,
+            domain_id="dom_strat",
+            doc_id=f"wiki_{i:03d}",
+            chunk_ordinal=0,
+            content=f"Confluence doc {i}",
+            source_type="confluence",
+        )
+        pool_rows.append((ch, 0.90 - i * 0.001, i + 1))
+    gmail_ch = _make_chunk(
+        tenant_id=tid,
+        domain_id="dom_strat",
+        doc_id="gmail_gold",
+        chunk_ordinal=0,
+        content="Renewal email thread committed GPU ramp.",
+        source_type="gmail",
+    )
+    pool_rows.append((gmail_ch, 0.40, 205))
+
+    scored_doc_ids: list[str] = []
+
+    class _FakeRepo:
+        def fetch_agentic_candidate_pool(self, *_a: Any, **_kw: Any) -> list[Any]:
+            return pool_rows
+
+        def list_domain_source_types(self, *_a: Any, **_kw: Any) -> list[str]:
+            return ["confluence", "gmail"]
+
+    class _CaptureReranker:
+        def rerank(self, _query: str, cands: list[Any]) -> list[Any]:
+            from types import SimpleNamespace
+
+            out: list[Any] = []
+            for cand in cands:
+                if "committed GPU ramp" in cand.text:
+                    scored_doc_ids.append("gmail_gold")
+                    out.append(SimpleNamespace(candidate_id=cand.candidate_id, rerank_score=0.99))
+                else:
+                    out.append(SimpleNamespace(candidate_id=cand.candidate_id, rerank_score=0.10))
+            return out
+
+    retriever = AgenticDocRetriever(
+        repo=_FakeRepo(),
+        embed_fn=lambda _q: [0.1] * 128,
+        reranker=_CaptureReranker(),
+        max_hops=1,
+    )
+    res = retriever.retrieve(
+        principal=principal,
+        domain_id="dom_strat",
+        query="What did the renewal email say?",
+        top_docs=5,
+    )
+    assert "gmail_gold" in scored_doc_ids
+    assert res.ranked_doc_ids[0] == "gmail_gold"
+
+
+def test_single_doc_hydration_budget_adapts_to_model_capacity() -> None:
+    from context_scout.agents.workflow_pkg.doc_brief_synthesizer import (
+        _single_doc_hydration_budget,
+    )
+
+    assert _single_doc_hydration_budget("google/gemma-4-26B-A4B-it") == (5, 9_500, 6_000, 42_000)
+    assert _single_doc_hydration_budget("mlx-community/gemma-4-26b-a4b-it-4bit") == (
+        5,
+        9_500,
+        6_000,
+        42_000,
+    )
+    assert _single_doc_hydration_budget("mlx-community/Qwen3-8B-4bit") == (5, 9_500, 6_000, 42_000)
+    assert _single_doc_hydration_budget("Qwen/Qwen3.8-27B") == (10, 9_000, 4_500, 52_000)
+    assert _single_doc_hydration_budget("mlx-community/Qwen3.8-27B-4bit") == (
+        10,
+        9_000,
+        4_500,
+        52_000,
+    )
+    assert _single_doc_hydration_budget("google/gemma-4-31B-it") == (10, 9_000, 4_500, 52_000)
+
+
+def test_agentic_retriever_survives_followup_statement_timeout() -> None:
+    tid = uuid4()
+    principal = _make_principal(tenant_id=tid, scopes=["public_eng"])
+    ch0 = _make_chunk(
+        tenant_id=tid,
+        domain_id="dom_to",
+        doc_id="doc_hop0",
+        chunk_ordinal=0,
+        content="Hop 0 primary evidence.",
+    )
+    calls = {"n": 0}
+
+    class _TimeoutOnFollowupRepo:
+        def fetch_agentic_candidate_pool(self, *_a: Any, **_kw: Any) -> list[Any]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [(ch0, 0.92, 1)]
+            raise RuntimeError("canceling statement due to statement timeout")
+
+        def list_domain_source_types(self, *_a: Any, **_kw: Any) -> list[str]:
+            return ["confluence", "gmail"]
+
+    def _fake_llm(prompt: str, max_tokens: int) -> str:
+        _ = max_tokens
+        if "search query planner" in prompt:
+            return json.dumps(
+                {
+                    "semantic_probe": None,
+                    "lexical_probes": ["primary evidence"],
+                    "title_query": None,
+                    "source_types": [],
+                    "published_after": None,
+                    "published_before": None,
+                    "multi_doc_enumeration": False,
+                }
+            )
+        return json.dumps(
+            {
+                "sufficient": False,
+                "multi_doc_set_query": False,
+                "missing_info": "check gmail",
+                "follow_ups": [
+                    {
+                        "tool": "hybrid",
+                        "query": "slow gmail follow up",
+                        "source_types": ["gmail"],
+                        "title_query": "Slow",
+                    }
+                ],
+            }
+        )
+
+    retriever = AgenticDocRetriever(
+        repo=_TimeoutOnFollowupRepo(),
+        embed_fn=lambda _q: [0.1] * 128,
+        llm_complete_fn=_fake_llm,
+        max_hops=2,
+    )
+    res = retriever.retrieve(
+        principal=principal,
+        domain_id="dom_to",
+        query="What is the primary evidence?",
+        top_docs=5,
+    )
+    assert res.ranked_doc_ids == ["doc_hop0"]
+    assert calls["n"] >= 2

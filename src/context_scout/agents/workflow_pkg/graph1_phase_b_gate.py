@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from context_scout.agents.intent_router import (
@@ -72,6 +72,21 @@ from context_scout.schemas.contracts import (
 from context_scout.telemetry.cost_governance import DEFAULT_EXPLORATION_TOKEN_KILL_SWITCH
 
 logger = logging.getLogger(__name__)
+
+
+def _retrieval_gate_overridden(
+    *,
+    check_results: Mapping[str, bool],
+    llm_verified_sufficient: bool,
+    doc_only: bool,
+    enabled: bool,
+) -> bool:
+    """True when ONLY the uncalibrated retrieval-score check failed and the live LLM verdict
+    plus 100% verified citations already vouch for the answer (documentation queries only)."""
+    if not (enabled and doc_only and llm_verified_sufficient):
+        return False
+    failed = [name for name, ok in check_results.items() if not ok]
+    return failed == ["check_3_rrf"]
 
 
 class Graph1GateMixin:
@@ -559,7 +574,24 @@ class Graph1GateMixin:
             code_symbol_verified=(has_direct_symbol_hit and not floor_failed),
         )
 
-        if not final_report.passed or floor_failed or effective_sufficiency == "insufficient":
+        retrieval_gate_overridden = not final_report.passed and _retrieval_gate_overridden(
+            check_results=final_report.check_results,
+            llm_verified_sufficient=llm_verified_sufficient,
+            doc_only=intent_decision.mode == QueryIntentMode.PURE_DOCUMENTATION,
+            enabled=self.validator.domain_config.llm_verdict_overrides_retrieval_gate,
+        )
+        if retrieval_gate_overridden:
+            logger.info(
+                "Retrieval-score gate overridden by LLM-verified sufficiency "
+                "(top score %.3f, domain %s).",
+                final_report.normalized_rrf_score or 0.0,
+                domain_id,
+            )
+        if (
+            (not final_report.passed and not retrieval_gate_overridden)
+            or floor_failed
+            or effective_sufficiency == "insufficient"
+        ):
             if not final_report.passed:
                 fail_reason = final_report.bounce_back_feedback or "Pre-Flight validation failed"
             elif floor_failed:
