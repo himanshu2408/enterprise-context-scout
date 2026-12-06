@@ -478,6 +478,34 @@ def test_run_compact_gates_executes_pytest_with_nonzero_passed() -> None:
     assert "passed, 0 failed, 0 skipped, 0 errors" in proc.stdout
 
 
+def test_run_compact_gates_logs_done_and_pending_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_compact_gates.sh must stream [PROG] done/pending progress lines during pytest runs."""
+    repo_root = Path(__file__).resolve().parents[1]
+    script_path = (
+        repo_root / ".agents" / "skills" / "gate-verify" / "scripts" / "run_compact_gates.sh"
+    )
+    monkeypatch.setenv("GATE_PROGRESS_INTERVAL_S", "0")
+    proc = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--scope",
+            "py",
+            "--pytest-target",
+            "tests/test_domain_neutrality_guard.py",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
+    assert "[PROG] pytest: collected " in proc.stdout
+    assert "pending)" in proc.stdout
+    assert "done (0 pending," in proc.stdout
+    assert "passed, 0 failed, 0 skipped, 0 errors" in proc.stdout
+
+
 def test_ecs_217_runner_defaults_to_gemini4_hydrogen_and_otel_1_45_2() -> None:
     """ECS-217: Default M6 report uses gemini-4-hydrogen YAML pricing and OTel >=1.45.2."""
     default_settings = ScoutSettings()
