@@ -19,7 +19,14 @@ import pyarrow.parquet as pq
 from context_scout.config import ScoutSettings
 from context_scout.db.migrations_runner import run_alembic_upgrade
 from context_scout.db.repositories import DocChunkRecord, PostgresRLSRepository
-from context_scout.db.session import RLSConnectionManager
+from context_scout.evals.enterprise_rag_bench.bench_db import (
+    check_hnsw_768_index_state,
+    create_bench_rls_manager,
+    drop_hnsw_768_index,
+    ensure_bench_domain,
+    fetch_ingested_doc_ids,
+    rebuild_hnsw_768_index,
+)
 from context_scout.evals.enterprise_rag_bench.bulk_loader import (
     DiskEmbeddingCache,
     bulk_ingest_chunks_isolated,
@@ -282,35 +289,11 @@ def select_doc_ids_for_scale(
 
 def _check_hnsw_768_index_state(admin_url: str) -> tuple[bool, bool]:
     """Returns (exists, is_valid) for idx_doc_chunks_halfvec_768."""
-    with psycopg.connect(admin_url) as conn:
-        row = conn.execute(
-            """
-            SELECT i.indisvalid
-            FROM pg_index i
-            JOIN pg_class c ON c.oid = i.indexrelid
-            WHERE c.relname = 'idx_doc_chunks_halfvec_768';
-            """
-        ).fetchone()
-    if row is None:
-        return (False, False)
-    return (True, bool(row[0]))
+    return check_hnsw_768_index_state(admin_url)
 
 
 def _ensure_bench_domain(admin_url: str, domain_id: str) -> None:
-    with psycopg.connect(admin_url) as conn:
-        conn.execute("SELECT set_config('app.tenant_id', %s, true);", (str(BENCH_TENANT_ID),))
-        conn.execute(
-            """
-            INSERT INTO domain_packs (
-                tenant_id, domain_id, display_name, lora_adapter_id,
-                primary_truth_source, freshness_half_life_days, config_json
-            )
-            VALUES (%s, %s, %s, %s, 'document', 365, '{}'::jsonb)
-            ON CONFLICT (tenant_id, domain_id) DO NOTHING;
-            """,
-            (BENCH_TENANT_ID, domain_id, f"Bench {domain_id}", f"adapter_{domain_id}"),
-        )
-        conn.commit()
+    ensure_bench_domain(admin_url, domain_id, BENCH_TENANT_ID)
 
 
 def ingest_enterprise_rag_bench(
@@ -367,15 +350,11 @@ def ingest_enterprise_rag_bench(
                 )
             conn.commit()
 
-    already_ingested: set[str] = set()
-    if resume and not reset_domain:
-        with psycopg.connect(bench_admin_url) as conn:
-            conn.execute("SELECT set_config('app.tenant_id', %s, true);", (str(BENCH_TENANT_ID),))
-            rows = conn.execute(
-                "SELECT DISTINCT doc_id FROM doc_chunks WHERE tenant_id = %s AND domain_id = %s;",
-                (BENCH_TENANT_ID, domain_id),
-            ).fetchall()
-            already_ingested = {str(r[0]) for r in rows}
+    already_ingested: set[str] = (
+        fetch_ingested_doc_ids(bench_admin_url, domain_id=domain_id, tenant_id=BENCH_TENANT_ID)
+        if (resume and not reset_domain)
+        else set()
+    )
 
     t0 = time.perf_counter()
     docs_ingested = 0
@@ -406,8 +385,7 @@ def ingest_enterprise_rag_bench(
             if not pending_chunks:
                 return
             if not index_dropped:
-                with psycopg.connect(bench_admin_url, autocommit=True) as conn:
-                    conn.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_doc_chunks_halfvec_768;")
+                drop_hnsw_768_index(bench_admin_url)
                 index_dropped = True
             vecs = emb_cache.embed_with_cache(
                 pending_chunks, embed_fn=_lazy_embed_fn, batch_size=embed_batch_size
@@ -515,21 +493,9 @@ def ingest_enterprise_rag_bench(
         if not index_dropped and idx_exists and idx_valid:
             hnsw_build_sec = 0.0
         else:
-            t_idx0 = time.perf_counter()
-            with psycopg.connect(bench_admin_url, autocommit=True) as conn:
-                if idx_exists and not idx_valid:
-                    conn.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_doc_chunks_halfvec_768;")
-                conn.execute("SET maintenance_work_mem = '3GB';")
-                conn.execute("SET max_parallel_maintenance_workers = 4;")
-                conn.execute(
-                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_chunks_halfvec_768 "
-                    "ON doc_chunks USING hnsw "
-                    "((embedding_halfvec::halfvec(768)) halfvec_cosine_ops) "
-                    "WITH (m = 24, ef_construction = 128) "
-                    "WHERE (vector_dims(embedding_halfvec) = 768);"
-                )
-                conn.execute("ANALYZE doc_chunks;")
-            hnsw_build_sec = round(time.perf_counter() - t_idx0, 2)
+            hnsw_build_sec = rebuild_hnsw_768_index(
+                bench_admin_url, drop_invalid=bool(idx_exists and not idx_valid)
+            )
 
     restricted_meta_path = cache_dir / f"restricted_docs_{scale}.json"
     if restricted_titles:
@@ -587,7 +553,7 @@ def run_oracle_and_layer_a(
         )
 
     domain_id = f"bench_redwood_{scale}"
-    mgr = RLSConnectionManager(bench_app_url, use_pool=False)
+    mgr = create_bench_rls_manager(bench_app_url, use_pool=True)
     pg_repo = PostgresRLSRepository()
     eval_principal = PrincipalContext(
         user_id="bench_eval",
@@ -797,6 +763,7 @@ def run_oracle_and_layer_a(
             q_sub_cache_path.write_text(json.dumps(cached_subvecs), encoding="utf-8")
         if sub_embedder is not None:
             sub_embedder = None
+        mgr.close()
         release_accelerator_memory()
 
     by_cat = {
@@ -909,7 +876,7 @@ def run_layer_b_live_eval(
 
     domain_id = f"bench_redwood_{scale}"
     settings = ScoutSettings(db_app_url=bench_app_url)
-    mgr = RLSConnectionManager(bench_app_url, use_pool=False)
+    mgr = create_bench_rls_manager(bench_app_url, use_pool=True)
     adapter = PostgresScoutGraphAdapter(mgr, settings)
     workflow, resolved_lora_path, lora_enabled = build_bench_workflow(
         domain_id=domain_id,
@@ -963,7 +930,11 @@ def run_layer_b_live_eval(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
                 )
                 md_mode = resolve_multi_doc_mode(res, cached_entry=cached_entry)
-                fed_docs = resolve_prompt_fed_doc_ids(cached_entry, multi_doc_mode=md_mode)
+                fed_docs = resolve_prompt_fed_doc_ids(
+                    cached_entry,
+                    multi_doc_mode=md_mode,
+                    model_id=getattr(workflow.local_client, "model_id", None),
+                )
                 abstained, ans_text, cited_doc_ids, synthesis_mode = extract_layer_b_pack_result(
                     res,
                     retriever_doc_scores=doc_scores,
@@ -1003,6 +974,7 @@ def run_layer_b_live_eval(
                         flush=True,
                     )
     finally:
+        mgr.close()
         release_accelerator_memory()
 
     n = max(1, len(rows_out))

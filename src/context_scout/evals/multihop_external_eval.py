@@ -593,7 +593,11 @@ def run_multihop_external_eval(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
                 )
                 md_mode = resolve_multi_doc_mode(res, cached_entry=cached_entry)
-                fed_docs = resolve_prompt_fed_doc_ids(cached_entry, multi_doc_mode=md_mode)
+                fed_docs = resolve_prompt_fed_doc_ids(
+                    cached_entry,
+                    multi_doc_mode=md_mode,
+                    model_id=getattr(workflow.local_client, "model_id", None),
+                )
                 abstained, ans_text, doc_ids, synthesis_mode = extract_layer_b_pack_result(
                     res,
                     retriever_doc_scores=doc_scores,

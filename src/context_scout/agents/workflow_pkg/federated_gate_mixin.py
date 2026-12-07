@@ -207,7 +207,11 @@ class FederatedGateMixin:
         if fed_llm_verified_sufficient and not report.citations_verified_100_pct:
             fed_sufficiency = "insufficient"
 
-        if not report.passed or fed_floor_failed or fed_sufficiency == "insufficient":
+        if (
+            not report.passed
+            or (fed_floor_failed and not fed_llm_verified_sufficient)
+            or fed_sufficiency == "insufficient"
+        ):
             fail_msg = (
                 report.bounce_back_feedback
                 if not report.passed and report.bounce_back_feedback

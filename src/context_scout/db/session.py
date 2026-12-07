@@ -181,29 +181,46 @@ class RLSConnectionManager:
         principal: PrincipalContext,
         enable_hnsw_iterative_scan: bool,
     ) -> None:
-        conn.execute(
-            """
-            SELECT
-                set_config('app.tenant_id', %s, true),
-                set_config('app.principal_scopes', %s, true),
-                set_config('statement_timeout', %s, true),
-                set_config('lock_timeout', %s, true),
-                set_config('idle_in_transaction_session_timeout', %s, true)
-            """,
-            (
-                str(principal.tenant_id),
-                principal.to_postgres_scope_csv(),
-                f"{self._statement_timeout_ms}ms",
-                f"{self._lock_timeout_ms}ms",
-                f"{self._idle_tx_timeout_ms}ms",
-            ),
-        )
         if enable_hnsw_iterative_scan:
-            conn.execute("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
             conn.execute(
-                "SELECT set_config('hnsw.ef_search', %s, true), "
-                "set_config('hnsw.max_scan_tuples', %s, true)",
-                (str(self._hnsw_ef_search), str(self._hnsw_max_scan_tuples)),
+                """
+                SELECT
+                    set_config('app.tenant_id', %s, true),
+                    set_config('app.principal_scopes', %s, true),
+                    set_config('statement_timeout', %s, true),
+                    set_config('lock_timeout', %s, true),
+                    set_config('idle_in_transaction_session_timeout', %s, true),
+                    set_config('hnsw.iterative_scan', 'relaxed_order', true),
+                    set_config('hnsw.ef_search', %s, true),
+                    set_config('hnsw.max_scan_tuples', %s, true)
+                """,
+                (
+                    str(principal.tenant_id),
+                    principal.to_postgres_scope_csv(),
+                    f"{self._statement_timeout_ms}ms",
+                    f"{self._lock_timeout_ms}ms",
+                    f"{self._idle_tx_timeout_ms}ms",
+                    str(self._hnsw_ef_search),
+                    str(self._hnsw_max_scan_tuples),
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                SELECT
+                    set_config('app.tenant_id', %s, true),
+                    set_config('app.principal_scopes', %s, true),
+                    set_config('statement_timeout', %s, true),
+                    set_config('lock_timeout', %s, true),
+                    set_config('idle_in_transaction_session_timeout', %s, true)
+                """,
+                (
+                    str(principal.tenant_id),
+                    principal.to_postgres_scope_csv(),
+                    f"{self._statement_timeout_ms}ms",
+                    f"{self._lock_timeout_ms}ms",
+                    f"{self._idle_tx_timeout_ms}ms",
+                ),
             )
 
     @contextmanager

@@ -5,22 +5,42 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
+import os
 import re
+import threading
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow.parquet as pq
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_CROSS_FAMILY_JUDGE_MODEL = "mlx-community/Qwen3.8-27B-4bit"
+DEFAULT_DEEPSEEK_JUDGE_MODEL = "deepseek-flash"
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+# Verified peak cache-miss pricing (USD per 1M tokens) from api-docs.deepseek.com (Dec 2026)
+DEEPSEEK_PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
+    "deepseek-flash": (0.30, 1.20),
+    "deepseek-v4-pro": (1.32, 3.96),
+}
+JudgeRubric = Literal["compact", "onyx_2stage"]
+JudgeProvider = Literal["mlx", "deepseek"]
 JUDGE_CACHE_VERSION = "v2"
 DEFAULT_JUDGE_MAX_TOKENS = 512
+DEFAULT_STAGE_MAX_TOKENS = 96
 DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT = 8000
+DEFAULT_MAX_JUDGE_USD = 1.40
 ABSTENTION_ANSWER_TEXT = (
     "I could not find sufficient information in the available documents to answer this question."
 )
 _PURE_NULL_GOLD_VALUES = frozenset({"", "insufficient information", "none", "null", "n/a"})
+_INLINE_CITATION_TAG_RE = re.compile(r"\s*\[(?:chunk_id|doc_id)\s*=\s*[^\]]+\]", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -140,17 +160,38 @@ def load_official_questions_from_parquet(
     return out
 
 
-def _extract_first_json_object(raw_text: str) -> dict[str, Any] | None:
-    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE)
+def _strip_inline_citations(text: str) -> str:
+    """Strips inline [chunk_id=...] / [doc_id=...] tags before judging."""
+    stripped = _INLINE_CITATION_TAG_RE.sub("", text)
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in stripped.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _extract_last_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Extracts the final valid JSON object from LLM output, ignoring preamble/thought noise."""
+    cleaned = re.sub(r"<\|channel>thought.*?<channel\|>", "", raw_text, flags=re.DOTALL)
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r"```(?:json)?\s*\n?(.*?)```", r"\1", cleaned, flags=re.DOTALL).strip()
-    start = cleaned.find("{")
-    if start == -1:
-        return None
-    try:
-        obj, _ = json.JSONDecoder(strict=False).raw_decode(cleaned[start:])
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        return None
+    decoder = json.JSONDecoder(strict=False)
+    last_obj: dict[str, Any] | None = None
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        pos = cleaned.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end_offset = decoder.raw_decode(cleaned[pos:])
+            if isinstance(obj, dict):
+                last_obj = obj
+            idx = pos + max(1, end_offset)
+        except json.JSONDecodeError:
+            idx = pos + 1
+    return last_obj
+
+
+def _extract_first_json_object(raw_text: str) -> dict[str, Any] | None:
+    return _extract_last_json_object(raw_text)
 
 
 def _is_abstention_response(answer: str, doc_ids: Sequence[str]) -> bool:
@@ -193,8 +234,247 @@ def _is_explicit_insufficient_info(answer: str) -> bool:
     return any(m in low for m in markers) and len(low) <= 280
 
 
-class CrossFamilyMLXJudge:
-    """Deterministic local $0 cross-family LLM judge using mlx-community/Qwen3-8B-4bit."""
+def _build_holistic_rubric_rule(expected_abstain: bool) -> str:
+    if expected_abstain:
+        return (
+            "2. 'correct' (Unanswerable / Missing-Info Question): This question asks for "
+            "specific information not present in the corpus. The Candidate Answer MAY present "
+            "helpful related context, HOWEVER set 'correct': 1 ONLY IF the Candidate Answer "
+            "clearly states that the requested specific information is not found, missing, or "
+            "unavailable without fabricating it; set 'correct': 0 if it fabricates the missing "
+            "information or fails to clearly acknowledge that it is missing.\n"
+        )
+    return (
+        "2. 'correct': 1 if Candidate Answer accurately answers the Question in alignment "
+        "with Gold Answer without contradicting key facts; 0 if wrong, hallucinated, or "
+        "falsely abstains.\n"
+    )
+
+
+def _build_compact_prompt(
+    question: OfficialEvalQuestion, candidate_answer: str, facts: list[str]
+) -> str:
+    facts_block = "\n".join(f"{i}. {f}" for i, f in enumerate(facts, start=1))
+    rubric_rule_2 = _build_holistic_rubric_rule(question.expected_abstain)
+    return (
+        f"Question: {question.question}\n"
+        f"Gold Answer: {question.gold_answer}\n"
+        f"Required Answer Facts:\n{facts_block}\n\n"
+        f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
+        "Evaluate strictly:\n"
+        "1. 'supported_fact_indices': list of 1-based integer indices from Required Answer "
+        "Facts clearly supported by Candidate Answer. IMPORTANT: for any negative-constraint "
+        "fact (e.g. 'The answer must not attribute...', 'must not state...', 'should not "
+        "confuse...'), mark its index as supported if the Candidate Answer obeys the "
+        "constraint (does NOT make the forbidden claim or attribution).\n"
+        f"{rubric_rule_2}"
+        'Return ONLY JSON: {"supported_fact_indices": [1, ...], "correct": 0 or 1}'
+    )
+
+
+def _build_onyx_correctness_prompt(question: OfficialEvalQuestion, candidate_answer: str) -> str:
+    rule = _build_holistic_rubric_rule(question.expected_abstain)
+    return (
+        f"Question: {question.question}\n"
+        f"Gold Answer: {question.gold_answer}\n\n"
+        f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
+        "Evaluate holistic answer correctness strictly:\n"
+        f"{rule}"
+        'Return ONLY JSON: {"correct": 0 or 1}'
+    )
+
+
+def _build_onyx_single_fact_prompt(
+    question: OfficialEvalQuestion,
+    candidate_answer: str,
+    fact: str,
+) -> str:
+    return (
+        f"Question: {question.question}\n"
+        f"Required Fact: {fact}\n\n"
+        f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
+        "Determine whether the Candidate Answer clearly supports this Required Fact.\n"
+        "IMPORTANT: if the Required Fact is a negative constraint (e.g. 'must not attribute...', "
+        "'must not state...', 'should not confuse...'), return 1 if the Candidate Answer obeys "
+        "the constraint (does NOT make the forbidden claim or attribution), else 0.\n"
+        'Return ONLY JSON: {"supported": 0 or 1}'
+    )
+
+
+def _parse_compact_payload(
+    parsed: dict[str, Any] | None,
+    facts_count: int,
+) -> tuple[int, float, int, bool]:
+    if parsed is None:
+        return 0, 0.0, 0, False
+    try:
+        correct = 1 if int(parsed.get("correct", 0)) == 1 else 0
+    except (TypeError, ValueError):
+        correct = 0
+    raw_indices = parsed.get("supported_fact_indices") or []
+    valid_idxs: set[int] = set()
+    if isinstance(raw_indices, list):
+        for idx in raw_indices:
+            try:
+                ival = int(idx)
+                if 1 <= ival <= facts_count:
+                    valid_idxs.add(ival)
+            except (TypeError, ValueError):
+                continue
+    supported_cnt = len(valid_idxs)
+    completeness = round(supported_cnt / max(1, facts_count), 6) if facts_count else float(correct)
+    return correct, completeness, supported_cnt, True
+
+
+class _BaseCrossFamilyJudge:
+    """Shared cache, prompt, and 2-stage rubric orchestration for cross-family judges."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str,
+        candidate_family: str = "gemma",
+        cache_path: Path | None = None,
+        rubric: JudgeRubric = "compact",
+    ) -> None:
+        validate_cross_family_judge(
+            judge_model_id=model_id, candidate_model_family=candidate_family
+        )
+        self.model_id = model_id
+        self.cache_path = cache_path
+        self.rubric: JudgeRubric = rubric
+        self._cache_lock = threading.Lock()
+        self._cache: dict[str, dict[str, Any]] = {}
+        if cache_path is not None and cache_path.is_file():
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                self._cache = {
+                    str(k): v
+                    for k, v in loaded.items()
+                    if isinstance(v, dict) and not bool(v.get("parse_failed", False))
+                }
+
+    def close(self) -> None:
+        return None
+
+    def _cache_key(self, tag: str, payload: str) -> str:
+        digest = hashlib.sha256(
+            f"{JUDGE_CACHE_VERSION}:{self.model_id}:{tag}:{payload}".encode()
+        ).hexdigest()
+        return f"{JUDGE_CACHE_VERSION}:{digest}"
+
+    def _save_cache(self) -> None:
+        if self.cache_path is not None:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_path.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+
+    def _question_cache_key(
+        self,
+        *,
+        question: OfficialEvalQuestion,
+        candidate_answer: str,
+        facts: list[str],
+        rubric: JudgeRubric,
+    ) -> str:
+        key_payload = json.dumps(
+            {
+                "qid": question.question_id,
+                "q": question.question,
+                "gold": question.gold_answer,
+                "facts": facts,
+                "cand": candidate_answer,
+                "expected_abstain": question.expected_abstain,
+            },
+            sort_keys=True,
+        )
+        tag = "v3:answer" if rubric == "compact" else f"v3:{rubric}:answer"
+        return self._cache_key(tag, key_payload)
+
+    def _generate_json(
+        self, prompt: str, *, max_tokens: int = DEFAULT_JUDGE_MAX_TOKENS
+    ) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    def judge_answer(
+        self,
+        *,
+        question: OfficialEvalQuestion,
+        candidate_answer: str,
+        rubric: JudgeRubric | None = None,
+    ) -> tuple[int, float, int]:
+        """Returns (correct: 0|1, completeness: 0..1, facts_supported_count)."""
+        active_rubric: JudgeRubric = rubric or self.rubric
+        facts = list(question.answer_facts)
+        if not facts and question.gold_answer:
+            facts = [question.gold_answer]
+        ckey = self._question_cache_key(
+            question=question,
+            candidate_answer=candidate_answer,
+            facts=facts,
+            rubric=active_rubric,
+        )
+        with self._cache_lock:
+            cached = self._cache.get(ckey)
+        if cached is not None and not bool(cached.get("parse_failed", False)):
+            return (
+                int(cached["correct"]),
+                float(cached["completeness"]),
+                int(cached["supported_count"]),
+            )
+
+        if active_rubric == "onyx_2stage":
+            corr_parsed = self._generate_json(
+                _build_onyx_correctness_prompt(question, candidate_answer),
+                max_tokens=DEFAULT_STAGE_MAX_TOKENS,
+            )
+            if corr_parsed is None:
+                return 0, 0.0, 0
+            try:
+                correct = 1 if int(corr_parsed.get("correct", 0)) == 1 else 0
+            except (TypeError, ValueError):
+                return 0, 0.0, 0
+            supported_cnt = 0
+            all_parsed = True
+            for fact in facts:
+                f_parsed = self._generate_json(
+                    _build_onyx_single_fact_prompt(question, candidate_answer, fact),
+                    max_tokens=DEFAULT_STAGE_MAX_TOKENS,
+                )
+                if f_parsed is None:
+                    all_parsed = False
+                    continue
+                try:
+                    raw_sup = f_parsed.get("supported", 0)
+                    is_sup = raw_sup is True or int(raw_sup) == 1
+                except (TypeError, ValueError):
+                    all_parsed = False
+                    continue
+                if is_sup:
+                    supported_cnt += 1
+            completeness = round(supported_cnt / max(1, len(facts)), 6) if facts else float(correct)
+            if not all_parsed:
+                return correct, completeness, supported_cnt
+        else:
+            parsed = self._generate_json(
+                _build_compact_prompt(question, candidate_answer, facts),
+                max_tokens=DEFAULT_JUDGE_MAX_TOKENS,
+            )
+            correct, completeness, supported_cnt, ok = _parse_compact_payload(parsed, len(facts))
+            if not ok:
+                return 0, 0.0, 0
+
+        with self._cache_lock:
+            self._cache[ckey] = {
+                "correct": correct,
+                "completeness": completeness,
+                "supported_count": supported_cnt,
+            }
+            self._save_cache()
+        return correct, completeness, supported_cnt
+
+
+class CrossFamilyMLXJudge(_BaseCrossFamilyJudge):
+    """Deterministic local $0 cross-family LLM judge using local MLX models."""
 
     def __init__(
         self,
@@ -202,15 +482,14 @@ class CrossFamilyMLXJudge:
         model_id: str = DEFAULT_CROSS_FAMILY_JUDGE_MODEL,
         candidate_family: str = "gemma",
         cache_path: Path | None = None,
+        rubric: JudgeRubric = "compact",
     ) -> None:
-        validate_cross_family_judge(
-            judge_model_id=model_id, candidate_model_family=candidate_family
+        super().__init__(
+            model_id=model_id,
+            candidate_family=candidate_family,
+            cache_path=cache_path,
+            rubric=rubric,
         )
-        self.model_id = model_id
-        self.cache_path = cache_path
-        self._cache: dict[str, dict[str, Any]] = {}
-        if cache_path is not None and cache_path.is_file():
-            self._cache = json.loads(cache_path.read_text(encoding="utf-8"))
         self._model: Any = None
         self._tokenizer: Any = None
 
@@ -237,17 +516,6 @@ class CrossFamilyMLXJudge:
             )
 
             release_accelerator_memory()
-
-    def _cache_key(self, tag: str, payload: str) -> str:
-        digest = hashlib.sha256(
-            f"{JUDGE_CACHE_VERSION}:{self.model_id}:{tag}:{payload}".encode()
-        ).hexdigest()
-        return f"{JUDGE_CACHE_VERSION}:{digest}"
-
-    def _save_cache(self) -> None:
-        if self.cache_path is not None:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
 
     def _generate_json(
         self, prompt: str, *, max_tokens: int = DEFAULT_JUDGE_MAX_TOKENS
@@ -288,89 +556,154 @@ class CrossFamilyMLXJudge:
                     verbose=False,
                 )
             )
-        return _extract_first_json_object(raw)
+        return _extract_last_json_object(raw)
 
-    def judge_answer(
+
+class DeepSeekCrossFamilyJudge(_BaseCrossFamilyJudge):
+    """Opt-in DeepSeek API cross-judge gated on explicit egress flag, API key, and USD cap."""
+
+    def __init__(
         self,
         *,
-        question: OfficialEvalQuestion,
-        candidate_answer: str,
-    ) -> tuple[int, float, int]:
-        """Returns (correct: 0|1, completeness: 0..1, facts_supported_count)."""
-        facts = list(question.answer_facts)
-        if not facts and question.gold_answer:
-            facts = [question.gold_answer]
-        key_payload = json.dumps(
-            {
-                "qid": question.question_id,
-                "q": question.question,
-                "gold": question.gold_answer,
-                "facts": facts,
-                "cand": candidate_answer,
-                "expected_abstain": question.expected_abstain,
-            },
-            sort_keys=True,
-        )
-        ckey = self._cache_key("v3:answer", key_payload)
-        cached = self._cache.get(ckey)
-        if cached is not None:
-            return (
-                int(cached["correct"]),
-                float(cached["completeness"]),
-                int(cached["supported_count"]),
+        model_id: str = DEFAULT_DEEPSEEK_JUDGE_MODEL,
+        candidate_family: str = "gemma",
+        cache_path: Path | None = None,
+        rubric: JudgeRubric = "compact",
+        allow_external_judge_egress: bool = False,
+        max_judge_usd: float = DEFAULT_MAX_JUDGE_USD,
+        api_key: str | None = None,
+        max_workers: int = 8,
+        base_url: str = DEEPSEEK_API_URL,
+        timeout_seconds: float = 45.0,
+    ) -> None:
+        if not allow_external_judge_egress:
+            raise PermissionError(
+                "External DeepSeek judge blocked: pass --allow-external-judge-egress "
+                "(config/model_registry.yaml allow_external_cloud_egress stays false)."
             )
+        if model_id not in DEEPSEEK_PRICING_PER_1M_USD:
+            raise ValueError(
+                f"Unsupported DeepSeek judge model {model_id!r}; "
+                f"expected one of {sorted(DEEPSEEK_PRICING_PER_1M_USD)}."
+            )
+        resolved_key = (
+            api_key if api_key is not None else os.environ.get("DEEPSEEK_API_KEY", "")
+        ).strip()
+        if not resolved_key:
+            raise RuntimeError(
+                "DEEPSEEK_API_KEY is unset; fail-closed refusing external DeepSeek judge."
+            )
+        cap = float(max_judge_usd)
+        if cap <= 0.0:
+            raise ValueError(f"max_judge_usd must be > 0, got {max_judge_usd!r}.")
+        super().__init__(
+            model_id=model_id,
+            candidate_family=candidate_family,
+            cache_path=cache_path,
+            rubric=rubric,
+        )
+        self.allow_external_judge_egress = True
+        self.max_judge_usd = cap
+        self._api_key = resolved_key
+        self.max_workers = max(1, int(max_workers))
+        self.base_url = base_url
+        self.timeout_seconds = float(timeout_seconds)
+        self.total_cost_usd = 0.0
 
-        facts_block = "\n".join(f"{i}. {f}" for i, f in enumerate(facts, start=1))
-        if question.expected_abstain:
-            rubric_rule_2 = (
-                "2. 'correct' (Unanswerable / Missing-Info Question): This question asks for "
-                "specific information not present in the corpus. The Candidate Answer MAY present "
-                "helpful related context, HOWEVER set 'correct': 1 ONLY IF the Candidate Answer "
-                "clearly states that the requested specific information is not found, missing, or "
-                "unavailable without fabricating it; set 'correct': 0 if it fabricates the missing "
-                "information or fails to clearly acknowledge that it is missing.\n"
+    def estimate_max_cost_usd(self, items: Sequence[tuple[OfficialEvalQuestion, str]]) -> float:
+        in_rate, out_rate = DEEPSEEK_PRICING_PER_1M_USD[self.model_id]
+        est_in_toks = 0.0
+        est_out_toks = 0.0
+        for q, cand_ans in items:
+            facts = list(q.answer_facts) or ([q.gold_answer] if q.gold_answer else [])
+            ckey = self._question_cache_key(
+                question=q,
+                candidate_answer=cand_ans,
+                facts=facts,
+                rubric=self.rubric,
             )
-        else:
-            rubric_rule_2 = (
-                "2. 'correct': 1 if Candidate Answer accurately answers the Question in alignment "
-                "with Gold Answer without contradicting key facts; 0 if wrong, hallucinated, or "
-                "falsely abstains.\n"
-            )
-        prompt = (
-            f"Question: {question.question}\n"
-            f"Gold Answer: {question.gold_answer}\n"
-            f"Required Answer Facts:\n{facts_block}\n\n"
-            f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
-            "Evaluate strictly:\n"
-            "1. 'supported_fact_indices': list of 1-based integer indices from Required Answer "
-            "Facts clearly supported by Candidate Answer. IMPORTANT: for any negative-constraint "
-            "fact (e.g. 'The answer must not attribute...', 'must not state...', 'should not "
-            "confuse...'), mark its index as supported if the Candidate Answer obeys the "
-            "constraint (does NOT make the forbidden claim or attribution).\n"
-            f"{rubric_rule_2}"
-            'Return ONLY JSON: {"supported_fact_indices": [1, ...], "correct": 0 or 1}'
-        )
-        parsed = self._generate_json(prompt, max_tokens=DEFAULT_JUDGE_MAX_TOKENS) or {}
-        correct = 1 if int(parsed.get("correct", 0)) == 1 else 0
-        raw_indices = parsed.get("supported_fact_indices") or []
-        valid_idxs: set[int] = set()
-        if isinstance(raw_indices, list):
-            for idx in raw_indices:
-                try:
-                    ival = int(idx)
-                    if 1 <= ival <= len(facts):
-                        valid_idxs.add(ival)
-                except (TypeError, ValueError):
+            with self._cache_lock:
+                if ckey in self._cache:
                     continue
-        supported_cnt = len(valid_idxs)
-        completeness = round(supported_cnt / max(1, len(facts)), 6) if facts else float(correct)
-        self._cache[ckey] = {
-            "correct": correct,
-            "completeness": completeness,
-            "supported_count": supported_cnt,
+            if self.rubric == "onyx_2stage":
+                p1 = _build_onyx_correctness_prompt(q, cand_ans)
+                est_in_toks += len(p1) / 3.5 + 32.0
+                est_out_toks += float(DEFAULT_STAGE_MAX_TOKENS)
+                for f in facts:
+                    pf = _build_onyx_single_fact_prompt(q, cand_ans, f)
+                    est_in_toks += len(pf) / 3.5 + 32.0
+                    est_out_toks += float(DEFAULT_STAGE_MAX_TOKENS)
+            else:
+                pc = _build_compact_prompt(q, cand_ans, facts)
+                est_in_toks += len(pc) / 3.5 + 32.0
+                est_out_toks += float(DEFAULT_JUDGE_MAX_TOKENS)
+        return round(
+            (est_in_toks / 1_000_000.0) * in_rate + (est_out_toks / 1_000_000.0) * out_rate,
+            6,
+        )
+
+    def preflight_budget_check(self, items: Sequence[tuple[OfficialEvalQuestion, str]]) -> float:
+        est = self.estimate_max_cost_usd(items)
+        if est > self.max_judge_usd:
+            raise RuntimeError(
+                f"Preflight DeepSeek judge cost estimate ${est:.4f} exceeds "
+                f"--max-judge-usd ${self.max_judge_usd:.2f}; aborting before egress."
+            )
+        return est
+
+    def _generate_json(
+        self, prompt: str, *, max_tokens: int = DEFAULT_JUDGE_MAX_TOKENS
+    ) -> dict[str, Any] | None:
+        in_rate, out_rate = DEEPSEEK_PRICING_PER_1M_USD[self.model_id]
+        with self._cache_lock:
+            if self.total_cost_usd >= self.max_judge_usd:
+                raise RuntimeError(
+                    f"DeepSeek judge spend ${self.total_cost_usd:.4f} reached "
+                    f"--max-judge-usd ${self.max_judge_usd:.2f}."
+                )
+        payload = {
+            "model": self.model_id,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a strict RAG evaluation judge. Return ONLY valid JSON.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
         }
-        self._save_cache()
-        return correct, completeness, supported_cnt
+        req = urllib.request.Request(
+            self.base_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self._api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            logger.warning("DeepSeek judge request failed (%s)", type(exc).__name__)
+            return None
+        usage = body.get("usage") if isinstance(body, dict) else None
+        if isinstance(usage, dict):
+            in_toks = float(usage.get("prompt_tokens") or 0)
+            out_toks = float(usage.get("completion_tokens") or 0)
+        else:
+            in_toks = len(prompt) / 3.5 + 32.0
+            out_toks = float(max_tokens)
+        call_cost = (in_toks / 1_000_000.0) * in_rate + (out_toks / 1_000_000.0) * out_rate
+        with self._cache_lock:
+            self.total_cost_usd = round(self.total_cost_usd + call_cost, 6)
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not isinstance(choices, list) or not choices:
+            return None
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = str(msg.get("content") or "") if isinstance(msg, dict) else ""
+        return _extract_last_json_object(content)
 
 
 def evaluate_answers_official_rubric(
@@ -378,27 +711,49 @@ def evaluate_answers_official_rubric(
     answers_jsonl: Path,
     questions_by_id: Mapping[str, OfficialEvalQuestion],
     judge_fn: Callable[[OfficialEvalQuestion, str], tuple[int, float, int]] | None = None,
-    judge_model_id: str = DEFAULT_CROSS_FAMILY_JUDGE_MODEL,
+    judge_model_id: str | None = None,
     candidate_model_family: str = "gemma",
     cache_path: Path | None = None,
     output_json: Path | None = None,
+    rubric: JudgeRubric = "compact",
+    judge_provider: JudgeProvider = "mlx",
+    allow_external_judge_egress: bool = False,
+    max_judge_usd: float = DEFAULT_MAX_JUDGE_USD,
+    max_workers: int = 8,
 ) -> dict[str, Any]:
-    """Evaluates answers.jsonl using Onyx's 4-metric rubric (cross-family local judge)."""
+    """Evaluates answers.jsonl using Onyx's 4-metric rubric (cross-family judge)."""
+    resolved_model_id = judge_model_id or (
+        DEFAULT_DEEPSEEK_JUDGE_MODEL
+        if judge_provider == "deepseek"
+        else DEFAULT_CROSS_FAMILY_JUDGE_MODEL
+    )
     validate_cross_family_judge(
-        judge_model_id=judge_model_id,
+        judge_model_id=resolved_model_id,
         candidate_model_family=candidate_model_family,
     )
-    own_judge: CrossFamilyMLXJudge | None = None
+    own_judge: _BaseCrossFamilyJudge | None = None
     if judge_fn is None:
-        own_judge = CrossFamilyMLXJudge(
-            model_id=judge_model_id,
-            candidate_family=candidate_model_family,
-            cache_path=cache_path,
-        )
+        if judge_provider == "deepseek":
+            own_judge = DeepSeekCrossFamilyJudge(
+                model_id=resolved_model_id,
+                candidate_family=candidate_model_family,
+                cache_path=cache_path,
+                rubric=rubric,
+                allow_external_judge_egress=allow_external_judge_egress,
+                max_judge_usd=max_judge_usd,
+                max_workers=max_workers,
+            )
+        else:
+            own_judge = CrossFamilyMLXJudge(
+                model_id=resolved_model_id,
+                candidate_family=candidate_model_family,
+                cache_path=cache_path,
+                rubric=rubric,
+            )
 
         def _active_judge(q: OfficialEvalQuestion, ans: str) -> tuple[int, float, int]:
             assert own_judge is not None
-            return own_judge.judge_answer(question=q, candidate_answer=ans)
+            return own_judge.judge_answer(question=q, candidate_answer=ans, rubric=rubric)
 
         active_judge: Callable[[OfficialEvalQuestion, str], tuple[int, float, int]] = _active_judge
     else:
@@ -409,62 +764,86 @@ def evaluate_answers_official_rubric(
         if line.strip():
             records.append(json.loads(line))
 
+    prepared: list[tuple[OfficialEvalQuestion, str, list[str], bool]] = []
+    for rec in records:
+        qid = str(rec.get("question_id") or "").strip()
+        q = questions_by_id.get(qid)
+        if q is None:
+            continue
+        cand_ans = _strip_inline_citations(str(rec.get("answer") or "").strip())
+        cand_docs = [str(d).strip() for d in (rec.get("document_ids") or []) if str(d).strip()]
+        abstained = _is_abstention_response(cand_ans, cand_docs)
+        prepared.append((q, cand_ans, cand_docs, abstained))
+
+    if isinstance(own_judge, DeepSeekCrossFamilyJudge):
+        judge_targets = [
+            (q, cand_ans)
+            for q, cand_ans, _cand_docs, abstained in prepared
+            if (not abstained and not (q.expected_abstain and _is_pure_null_abstain_question(q)))
+        ]
+        own_judge.preflight_budget_check(judge_targets)
+
+    def _score_item(
+        item: tuple[OfficialEvalQuestion, str, list[str], bool],
+    ) -> dict[str, Any]:
+        q, cand_ans, cand_docs, abstained = item
+        qid = q.question_id
+
+        if q.expected_abstain:
+            if abstained:
+                correct = 1
+                completeness = 1.0
+                doc_recall: float | None = None
+                extra_docs = len(cand_docs)
+            elif _is_pure_null_abstain_question(q):
+                explicit_insuff = _is_explicit_insufficient_info(cand_ans)
+                correct = 1 if explicit_insuff else 0
+                completeness = 1.0 if explicit_insuff else 0.0
+                doc_recall = None
+                extra_docs = len(cand_docs)
+            else:
+                correct, completeness, _ = active_judge(q, cand_ans)
+                doc_recall = None
+                extra_docs = len(cand_docs)
+        elif abstained:
+            correct = 0
+            completeness = 0.0
+            doc_recall = 0.0 if q.expected_doc_ids else None
+            extra_docs = 0
+        else:
+            correct, completeness, _ = active_judge(q, cand_ans)
+            if q.expected_doc_ids:
+                exp_set = set(q.expected_doc_ids)
+                doc_recall = round(len(exp_set.intersection(cand_docs)) / len(exp_set), 6)
+                extra_docs = len([d for d in cand_docs if d not in exp_set])
+            else:
+                doc_recall = None
+                extra_docs = 0
+
+        return {
+            "question_id": qid,
+            "question_type": q.question_type,
+            "expected_abstain": q.expected_abstain,
+            "has_expected_docs": bool(q.expected_doc_ids),
+            "abstained": abstained,
+            "correctness": correct,
+            "completeness": completeness,
+            "overall": round(float(correct) * float(completeness), 6),
+            "doc_recall": doc_recall,
+            "invalid_extra_docs": extra_docs,
+        }
+
     per_question: list[dict[str, Any]] = []
     by_cat: dict[str, list[dict[str, Any]]] = {}
     try:
-        for rec in records:
-            qid = str(rec.get("question_id") or "").strip()
-            q = questions_by_id.get(qid)
-            if q is None:
-                continue
-            cand_ans = str(rec.get("answer") or "").strip()
-            cand_docs = [str(d).strip() for d in (rec.get("document_ids") or []) if str(d).strip()]
-            abstained = _is_abstention_response(cand_ans, cand_docs)
-
-            if q.expected_abstain:
-                if abstained:
-                    correct = 1
-                    completeness = 1.0
-                    doc_recall: float | None = None
-                    extra_docs = len(cand_docs)
-                elif _is_pure_null_abstain_question(q):
-                    explicit_insuff = _is_explicit_insufficient_info(cand_ans)
-                    correct = 1 if explicit_insuff else 0
-                    completeness = 1.0 if explicit_insuff else 0.0
-                    doc_recall = None
-                    extra_docs = len(cand_docs)
-                else:
-                    correct, completeness, _ = active_judge(q, cand_ans)
-                    doc_recall = None
-                    extra_docs = len(cand_docs)
-            elif abstained:
-                correct = 0
-                completeness = 0.0
-                doc_recall = 0.0 if q.expected_doc_ids else None
-                extra_docs = 0
-            else:
-                correct, completeness, _ = active_judge(q, cand_ans)
-                if q.expected_doc_ids:
-                    exp_set = set(q.expected_doc_ids)
-                    doc_recall = round(len(exp_set.intersection(cand_docs)) / len(exp_set), 6)
-                    extra_docs = len([d for d in cand_docs if d not in exp_set])
-                else:
-                    doc_recall = None
-                    extra_docs = 0
-
-            row_res = {
-                "question_id": qid,
-                "question_type": q.question_type,
-                "expected_abstain": q.expected_abstain,
-                "abstained": abstained,
-                "correctness": correct,
-                "completeness": completeness,
-                "overall": round(float(correct) * float(completeness), 6),
-                "doc_recall": doc_recall,
-                "invalid_extra_docs": extra_docs,
-            }
+        if isinstance(own_judge, DeepSeekCrossFamilyJudge) and own_judge.max_workers > 1:
+            with ThreadPoolExecutor(max_workers=own_judge.max_workers) as pool:
+                scored_rows = list(pool.map(_score_item, prepared))
+        else:
+            scored_rows = [_score_item(item) for item in prepared]
+        for row_res in scored_rows:
             per_question.append(row_res)
-            by_cat.setdefault(q.question_type, []).append(row_res)
+            by_cat.setdefault(str(row_res["question_type"]), []).append(row_res)
     finally:
         if own_judge is not None:
             own_judge.close()
@@ -472,42 +851,55 @@ def evaluate_answers_official_rubric(
     def _agg(items: Sequence[dict[str, Any]]) -> dict[str, Any]:
         n = max(1, len(items))
         rec_vals = [float(x["doc_recall"]) for x in items if x["doc_recall"] is not None]
+        extra_vals = [
+            int(x["invalid_extra_docs"])
+            for x in items
+            if bool(x.get("has_expected_docs", x["doc_recall"] is not None))
+        ]
         return {
             "count": len(items),
             "overall_score": round(sum(float(x["overall"]) for x in items) / n, 6),
             "correctness": round(sum(int(x["correctness"]) for x in items) / n, 6),
             "completeness": round(sum(float(x["completeness"]) for x in items) / n, 6),
             "doc_recall": round(sum(rec_vals) / len(rec_vals), 6) if rec_vals else None,
-            "invalid_extra_docs_avg": round(
-                sum(int(x["invalid_extra_docs"]) for x in items) / n, 6
+            "invalid_extra_docs_avg": (
+                round(sum(extra_vals) / len(extra_vals), 6) if extra_vals else None
             ),
         }
 
-    report = {
-        "judge_model_id": judge_model_id,
+    report: dict[str, Any] = {
+        "judge_model_id": resolved_model_id,
+        "judge_provider": judge_provider,
+        "rubric": rubric,
         "candidate_model_family": candidate_model_family,
         "answers_file": str(answers_jsonl),
         "overall": _agg(per_question),
         "by_category": {cat: _agg(items) for cat, items in sorted(by_cat.items())},
         "per_question": per_question,
     }
+    if isinstance(own_judge, DeepSeekCrossFamilyJudge):
+        report["judge_cost_usd"] = own_judge.total_cost_usd
     if output_json is not None:
         output_json.parent.mkdir(parents=True, exist_ok=True)
         output_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Onyx EnterpriseRAG-Bench official-rubric cross-family evaluator."
     )
     parser.add_argument("--answers-file", required=True, type=Path)
     parser.add_argument("--questions-parquet", required=True, type=Path)
     parser.add_argument("--output-file", required=True, type=Path)
-    parser.add_argument("--judge-model", default=DEFAULT_CROSS_FAMILY_JUDGE_MODEL)
+    parser.add_argument("--judge-model", default=None)
+    parser.add_argument("--judge-provider", choices=("mlx", "deepseek"), default="mlx")
+    parser.add_argument("--rubric", choices=("compact", "onyx_2stage"), default="compact")
+    parser.add_argument("--allow-external-judge-egress", action="store_true")
+    parser.add_argument("--max-judge-usd", type=float, default=DEFAULT_MAX_JUDGE_USD)
     parser.add_argument("--candidate-family", default="gemma")
     parser.add_argument("--cache-file", type=Path, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(list(argv) if argv is not None else None)
 
     qmap = load_official_questions_from_parquet(args.questions_parquet)
     res = evaluate_answers_official_rubric(
@@ -517,6 +909,10 @@ def main() -> int:
         candidate_model_family=args.candidate_family,
         cache_path=args.cache_file,
         output_json=args.output_file,
+        rubric=args.rubric,
+        judge_provider=args.judge_provider,
+        allow_external_judge_egress=args.allow_external_judge_egress,
+        max_judge_usd=args.max_judge_usd,
     )
     print(json.dumps(res["overall"], indent=2))
     return 0

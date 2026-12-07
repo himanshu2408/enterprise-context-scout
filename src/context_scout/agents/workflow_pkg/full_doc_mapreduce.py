@@ -329,6 +329,25 @@ def format_reconstructed_full_docs_for_synthesis(
         author_str = rec.envelope.author or "unknown"
         raw_scope = getattr(rep_chunk, "market_scope", None)
         scope_str = str(getattr(raw_scope, "value", raw_scope) or "GLOBAL")
+        rendered_body = rec.bounded_text
+        if len(rec.chunks) > 1:
+            # Annotate compact chunk boundaries so multi-chunk quotes retain exact chunk_ids
+            chunk_lines_out: list[str] = []
+            search_from = 0
+            for ch in rec.chunks:
+                snippet = _decode_json_email_payload(ch.verbatim_content or "").strip()[:40]
+                if not snippet:
+                    continue
+                found_at = rendered_body.find(snippet, search_from)
+                if found_at >= 0:
+                    if found_at > search_from:
+                        chunk_lines_out.append(rendered_body[search_from:found_at].rstrip())
+                    chunk_lines_out.append(f"[chunk_id={ch.chunk_id}]")
+                    search_from = found_at
+            if chunk_lines_out:
+                if search_from < len(rendered_body):
+                    chunk_lines_out.append(rendered_body[search_from:])
+                rendered_body = "\n".join(p for p in chunk_lines_out if p)
         untrusted_doc_text = (
             f"[Rank #{idx + 1} | doc_id={rec.doc_id} | source_type={rec.source_type} | "
             f"effective_date={eff_str} | author={author_str} | title={rec.title}]\n"
@@ -337,7 +356,7 @@ def format_reconstructed_full_docs_for_synthesis(
             f"source_uri: {rec.source_uri}\n"
             f"section_heading: {rep_chunk.section_heading}\n"
             f"market_scope: {scope_str}\n"
-            f"verbatim_content:\n{rec.bounded_text}"
+            f"verbatim_content:\n{rendered_body}"
         )
         framed = frame_untrusted_content(
             untrusted_doc_text,
@@ -354,7 +373,7 @@ def format_reconstructed_full_docs_for_synthesis(
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
-    """Extract first valid JSON object from LLM output, stripping thought channels and fences."""
+    """Extract final valid JSON object from LLM output, stripping thought channels and fences."""
     from context_scout.agents.workflow_pkg.agentic_doc_tools import _strip_thought_and_fences
 
     cleaned = _strip_thought_and_fences(str(raw_text or ""))
@@ -362,16 +381,22 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     fence = _CODE_FENCE_RE.search(cleaned)
     if fence:
         cleaned = fence.group(1).strip()
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        parsed = json.loads(cleaned[start : end + 1])
-        return parsed if isinstance(parsed, dict) else None
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        logger.debug("full_doc_mapreduce_json_extract_failed error=%s", exc)
-        return None
+    decoder = json.JSONDecoder(strict=False)
+    last_obj: dict[str, Any] | None = None
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        pos = cleaned.find("{", idx)
+        if pos < 0:
+            break
+        try:
+            parsed, end_offset = decoder.raw_decode(cleaned[pos:])
+            if isinstance(parsed, dict):
+                last_obj = parsed
+            idx = pos + max(1, end_offset)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            idx = pos + 1
+    return last_obj
 
 
 def _invoke_llm(
@@ -511,6 +536,20 @@ def _run_map_batch(
     return results
 
 
+_ANCHOR_STOPWORDS = frozenset({"the", "and", "for", "with", "that", "this", "from", "into"})
+
+
+def _quote_overlaps_chunk(quote_low: str, chunk: DocChunkRecord) -> bool:
+    """Returns True when a drifted quote shares substantive tokens with the cited chunk."""
+    q_toks = {t for t in re.findall(r"[a-z0-9]{2,}", quote_low) if t not in _ANCHOR_STOPWORDS}
+    if not q_toks:
+        return False
+    c_low = f"{chunk.verbatim_content} {_decode_json_email_payload(chunk.verbatim_content)}".lower()
+    c_toks = set(re.findall(r"[a-z0-9]{2,}", c_low))
+    shared = len(q_toks.intersection(c_toks))
+    return shared >= min(2, len(q_toks))
+
+
 def _anchor_quotes_to_chunks(
     *,
     kb: DomainKnowledgeBrief,
@@ -541,28 +580,51 @@ def _anchor_quotes_to_chunks(
             verified.append(cit)
             seen_cids.add(cid)
             continue
-        quote_low = str(cit.verbatim_quote or "").strip().lower()
+        quote_text = str(cit.verbatim_quote or "").strip()
+        quote_low = quote_text.lower()
         cand_pool = chunks_by_doc.get(cit.doc_id, []) if cit.doc_id else []
         matched_chunk: DocChunkRecord | None = None
         if quote_low and len(quote_low) >= 12:
             needle = quote_low[:60]
+            ws_needle = " ".join(quote_low.split())[:80]
             for ch in cand_pool or all_chunks:
                 raw_low = ch.verbatim_content.lower()
                 unwrapped_low = _decode_json_email_payload(ch.verbatim_content).lower()
-                if needle in raw_low or needle in unwrapped_low:
+                if (
+                    needle in raw_low
+                    or needle in unwrapped_low
+                    or ws_needle in " ".join(raw_low.split())
+                    or ws_needle in " ".join(unwrapped_low.split())
+                ):
                     matched_chunk = ch
                     break
-        if matched_chunk is None and cand_pool:
-            matched_chunk = cand_pool[0]
+        if matched_chunk is None and cid in chunks_by_id:
+            cited_rec = chunks_by_id[cid]
+            if quote_low and _quote_overlaps_chunk(quote_low, cited_rec):
+                matched_chunk = cited_rec
         if matched_chunk is not None and str(matched_chunk.chunk_id) not in seen_cids:
-            reanchored = extract_verified_citations_fn(
-                [matched_chunk], max_citations=1, all_chunks=all_chunks
+            anchored_span = DocCitationSpan(
+                chunk_id=str(matched_chunk.chunk_id),
+                doc_id=matched_chunk.doc_id,
+                doc_title=matched_chunk.doc_title,
+                source_uri=matched_chunk.source_uri,
+                section_heading=matched_chunk.section_heading or "Main",
+                verbatim_quote=quote_text,
             )
-            for rc in reanchored:
-                if str(rc.chunk_id) not in seen_cids:
-                    verified.append(rc)
-                    seen_cids.add(str(rc.chunk_id))
-                    break
+            if slicer.verify_doc_citation(
+                citation=anchored_span, chunk_content=matched_chunk.verbatim_content
+            ).is_valid:
+                verified.append(anchored_span)
+                seen_cids.add(str(matched_chunk.chunk_id))
+            else:
+                reanchored = extract_verified_citations_fn(
+                    [matched_chunk], max_citations=1, all_chunks=all_chunks
+                )
+                for rc in reanchored:
+                    if str(rc.chunk_id) not in seen_cids:
+                        verified.append(rc)
+                        seen_cids.add(str(rc.chunk_id))
+                        break
 
     return verified
 

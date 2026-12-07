@@ -515,25 +515,31 @@ def _resolve_code_pointer_against_candidates(
 
 
 def _decode_gemma4_json(raw_text: str, *, expect_array: bool = False) -> Any:
-    """Extracts and decodes the first JSON object/array from Gemma-4 raw output."""
+    """Extracts and decodes the final valid JSON object/array from Gemma-4 raw output."""
     cleaned = _strip_gemma4_control_tokens(raw_text)
     if not cleaned:
         return None
-    if expect_array:
-        arr_idx = cleaned.find("[")
-        obj_idx = cleaned.find("{")
-        if arr_idx == -1 and obj_idx == -1:
-            return None
-        start = arr_idx if (arr_idx != -1 and (obj_idx == -1 or arr_idx < obj_idx)) else obj_idx
-    else:
-        start = cleaned.find("{")
-        if start == -1:
-            return None
-    try:
-        parsed, _ = json.JSONDecoder(strict=False).raw_decode(cleaned[start:])
-        return parsed
-    except json.JSONDecodeError:
-        return None
+    decoder = json.JSONDecoder(strict=False)
+    open_chars = ("[", "{") if expect_array else ("{",)
+    last_valid: Any = None
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        candidates = [cleaned.find(ch, idx) for ch in open_chars]
+        pos_list = [p for p in candidates if p != -1]
+        if not pos_list:
+            break
+        pos = min(pos_list)
+        try:
+            parsed, end_offset = decoder.raw_decode(cleaned[pos:])
+            if (expect_array and isinstance(parsed, (list, dict))) or (
+                not expect_array and isinstance(parsed, dict)
+            ):
+                last_valid = parsed
+            idx = pos + max(1, end_offset)
+        except json.JSONDecodeError:
+            idx = pos + 1
+    return last_valid
 
 
 def _normalize_gemma4_citations(

@@ -606,8 +606,11 @@ def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) ->
     ]
     entry = CachedLayerAEntry("q", [c.doc_id for c in twenty_chunks], {}, twenty_chunks, False)
     assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=False) == [
-        f"d{i:02d}" for i in range(5)
+        f"d{i:02d}" for i in range(10)
     ]
+    assert resolve_prompt_fed_doc_ids(
+        entry, multi_doc_mode=False, model_id="mlx-community/gemma-4-26b-a4b-it-4bit"
+    ) == [f"d{i:02d}" for i in range(5)]
     assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=True) == [
         f"d{i:02d}" for i in range(16)
     ]
