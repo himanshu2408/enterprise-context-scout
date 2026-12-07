@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import hmac
 import json
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -13,6 +15,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 import psycopg
+import psycopg_pool
 import pytest
 import schemathesis
 from fastapi.testclient import TestClient
@@ -97,6 +100,40 @@ _EPHEMERAL_PRINCIPAL_PREFIXES: tuple[str, ...] = (
 )
 
 
+_ADMIN_CLEANUP_POOL_LOCK = threading.Lock()
+_ADMIN_CLEANUP_POOLS: dict[
+    str, psycopg_pool.ConnectionPool[psycopg.Connection[tuple[object, ...]]]
+] = {}
+
+
+def _close_admin_cleanup_pools() -> None:
+    with _ADMIN_CLEANUP_POOL_LOCK:
+        for pool in _ADMIN_CLEANUP_POOLS.values():
+            with contextlib.suppress(Exception):
+                pool.close()
+        _ADMIN_CLEANUP_POOLS.clear()
+
+
+atexit.register(_close_admin_cleanup_pools)
+
+
+def _get_admin_cleanup_pool(
+    admin_db_url: str,
+) -> psycopg_pool.ConnectionPool[psycopg.Connection[tuple[object, ...]]]:
+    with _ADMIN_CLEANUP_POOL_LOCK:
+        pool = _ADMIN_CLEANUP_POOLS.get(admin_db_url)
+        if pool is None or pool.closed:
+            pool = psycopg_pool.ConnectionPool(
+                admin_db_url,
+                min_size=1,
+                max_size=4,
+                kwargs={"autocommit": True, "connect_timeout": 5},
+                open=True,
+            )
+            _ADMIN_CLEANUP_POOLS[admin_db_url] = pool
+        return pool
+
+
 def _cleanup_pg_tenants_and_users(
     tenant_ids: set[uuid.UUID],
     *,
@@ -109,6 +146,8 @@ def _cleanup_pg_tenants_and_users(
             raise ValueError(
                 f"Refusing cleanup of non-ephemeral principal_id {pid!r} in Schemathesis tests."
             )
+    if not tenant_ids and not principal_ids:
+        return
 
     repo = get_repository()
     if isinstance(repo, InMemoryRLSRepository):
@@ -118,8 +157,11 @@ def _cleanup_pg_tenants_and_users(
             ):
                 repo._telemetry.pop(tid_str, None)
     settings_obj = ScoutSettings()
-    with psycopg.connect(settings_obj.db_admin_url, autocommit=True) as conn:
-        for tid in tenant_ids:
+    clean_tids = list(tenant_ids)
+    clean_pids = list(principal_ids)
+    pool = _get_admin_cleanup_pool(settings_obj.db_admin_url)
+    with pool.connection() as conn:
+        if clean_tids:
             for table in (
                 "execution_telemetry",
                 "audit_events",
@@ -134,42 +176,54 @@ def _cleanup_pg_tenants_and_users(
                 "repositories",
                 "domain_packs",
             ):
-                conn.execute(f"DELETE FROM {table} WHERE tenant_id = %s;", (tid,))
-        for pid in principal_ids:
+                conn.execute(f"DELETE FROM {table} WHERE tenant_id = ANY(%s);", (clean_tids,))
+        if clean_pids:
             conn.execute(
-                "DELETE FROM execution_telemetry WHERE principal_id = %s AND tenant_id != %s;",
-                (pid, DEFAULT_TENANT_ID),
+                "DELETE FROM execution_telemetry WHERE principal_id = ANY(%s) AND tenant_id != %s;",
+                (clean_pids, DEFAULT_TENANT_ID),
             )
 
 
-@pytest.fixture
-def api_schema(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
-    """Configures fail-closed test secrets/JWKS and returns live Schemathesis ASGI schema."""
-    monkeypatch.setenv("SCOUT_ENVIRONMENT", "development")
-    monkeypatch.setenv("SCOUT_SCIM_BEARER_TOKEN", "fuzz-scim-bearer-token-0123456789")
-    monkeypatch.setenv(
-        "SCOUT_IAP_EXPECTED_AUDIENCE",
-        "/projects/123456789/global/backendServices/scout-fuzz",
-    )
-    for env_key, _hdr, secret_val in _WEBHOOK_ENV_AND_HEADERS.values():
-        monkeypatch.setenv(env_key, secret_val)
-
-    cache = get_global_jwks_cache()
-    cache.clear()
-    monkeypatch.setattr(cache, "_jwks_loader", lambda _url: {"keys": []})
-
-    prev_scim = get_scim_directory_service()
-    prev_audit = get_audit_chain_service()
-    set_scim_directory_service(None)
-    set_audit_chain_service(None)
-    set_task_queue(None)
-
+@pytest.fixture(scope="module")
+def schemathesis_cleanup_collector() -> Iterator[tuple[set[uuid.UUID], set[str]]]:
+    """Collects ephemeral tenants/principals across module fuzz cases for one pooled cleanup."""
+    tracked_tenants: set[uuid.UUID] = set()
+    tracked_users: set[str] = set()
     try:
-        yield schemathesis.openapi.from_asgi("/openapi.json", app)
+        yield tracked_tenants, tracked_users
     finally:
+        _cleanup_pg_tenants_and_users(tracked_tenants, principal_ids=tracked_users)
+
+
+@pytest.fixture(scope="module")
+def api_schema() -> Iterator[Any]:
+    """Configures fail-closed test secrets/JWKS and returns live Schemathesis ASGI schema."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("SCOUT_ENVIRONMENT", "development")
+        mp.setenv("SCOUT_SCIM_BEARER_TOKEN", "fuzz-scim-bearer-token-0123456789")
+        mp.setenv(
+            "SCOUT_IAP_EXPECTED_AUDIENCE",
+            "/projects/123456789/global/backendServices/scout-fuzz",
+        )
+        for env_key, _hdr, secret_val in _WEBHOOK_ENV_AND_HEADERS.values():
+            mp.setenv(env_key, secret_val)
+
+        cache = get_global_jwks_cache()
+        cache.clear()
+        mp.setattr(cache, "_jwks_loader", lambda _url: {"keys": []})
+
+        prev_scim = get_scim_directory_service()
+        prev_audit = get_audit_chain_service()
+        set_scim_directory_service(None)
+        set_audit_chain_service(None)
         set_task_queue(None)
-        set_scim_directory_service(prev_scim)
-        set_audit_chain_service(prev_audit)
+
+        try:
+            yield schemathesis.openapi.from_asgi("/openapi.json", app)
+        finally:
+            set_task_queue(None)
+            set_scim_directory_service(prev_scim)
+            set_audit_chain_service(prev_audit)
 
 
 unauth_schema = schemathesis.pytest.from_fixture("api_schema")
@@ -219,13 +273,15 @@ def test_schemathesis_unauthenticated_zero_5xx_and_zero_auth_bypass(
 @_FUZZ_SETTINGS
 def test_schemathesis_authenticated_schema_and_status_conformance(
     case: Case[Any],
+    schemathesis_cleanup_collector: tuple[set[uuid.UUID], set[str]],
 ) -> None:
     """Fuzzes all OpenAPI operations authenticated with valid credentials and cleans PG17 state."""
     tenant_id = uuid.uuid4()
     eng_uid = f"fuzz_eng_{uuid.uuid4().hex[:10]}"
     comp_uid = f"fuzz_comp_{uuid.uuid4().hex[:10]}"
-    tracked_tenants: set[uuid.UUID] = {tenant_id}
-    tracked_users: set[str] = {eng_uid, comp_uid}
+    collected_tenants, collected_users = schemathesis_cleanup_collector
+    collected_tenants.add(tenant_id)
+    collected_users.update((eng_uid, comp_uid))
 
     eng_token = create_signed_principal_token(
         user_id=eng_uid,
@@ -276,16 +332,13 @@ def test_schemathesis_authenticated_schema_and_status_conformance(
             with contextlib.suppress(ValueError):
                 parsed_tid = uuid.UUID(raw_tid)
                 if parsed_tid != DEFAULT_TENANT_ID:
-                    tracked_tenants.add(parsed_tid)
+                    collected_tenants.add(parsed_tid)
 
-    try:
-        response = case.call(headers=headers, **call_kwargs)
-        assert response.status_code < 500, (
-            f"5xx on authed {case.method} {case.path}: {response.status_code} {response.text}"
-        )
-        case.validate_response(response, checks=_OPENAPI_CONFORMANCE_CHECKS)
-    finally:
-        _cleanup_pg_tenants_and_users(tracked_tenants, principal_ids=tracked_users)
+    response = case.call(headers=headers, **call_kwargs)
+    assert response.status_code < 500, (
+        f"5xx on authed {case.method} {case.path}: {response.status_code} {response.text}"
+    )
+    case.validate_response(response, checks=_OPENAPI_CONFORMANCE_CHECKS)
 
 
 @pytest.mark.postgres

@@ -1,4 +1,4 @@
-"""48-case authenticity catalog DTOs and test cases."""
+"""60-case authenticity catalog DTOs and test cases."""
 
 from __future__ import annotations
 

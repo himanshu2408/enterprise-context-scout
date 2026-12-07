@@ -65,7 +65,35 @@ async def _run_suite_async(
     reset_shared_repository()
 
     app = create_app()
-    results: list[CaseExecutionResult] = []
+    results: list[CaseExecutionResult | None] = [None] * len(cases)
+    concurrent_flow_kinds = frozenset(
+        {
+            "scout_query",
+            "mcp_code_http",
+            "mcp_docs_http",
+            "federated_sse",
+            "cross_tenant_isolation",
+            "rbac_scope_denial",
+        }
+    )
+
+    async def _run_single_case(
+        client: httpx.AsyncClient, case: AuthenticityCase
+    ) -> CaseExecutionResult:
+        if case.flow_kind == "scout_query":
+            return await _run_standard_scout_case(
+                client,
+                case,
+                repo_root=repo_root,
+                require_live_mlx=use_live_mlx,
+            )
+        return await _run_special_flow_case(
+            client,
+            case,
+            repo_root=repo_root,
+            require_live_mlx=use_live_mlx,
+        )
+
     try:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
@@ -74,22 +102,29 @@ async def _run_suite_async(
                 base_url="http://127.0.0.1",
                 timeout=httpx.Timeout(120.0),
             ) as client:
-                for case in cases:
-                    if case.flow_kind == "scout_query":
-                        res = await _run_standard_scout_case(
-                            client,
-                            case,
-                            repo_root=repo_root,
-                            require_live_mlx=use_live_mlx,
-                        )
-                    else:
-                        res = await _run_special_flow_case(
-                            client,
-                            case,
-                            repo_root=repo_root,
-                            require_live_mlx=use_live_mlx,
-                        )
-                    results.append(res)
+                sem = asyncio.Semaphore(3)
+
+                async def _run_concurrent_slot(idx: int, case: AuthenticityCase) -> None:
+                    async with sem:
+                        results[idx] = await _run_single_case(client, case)
+
+                by_domain: dict[str, list[tuple[int, AuthenticityCase]]] = {}
+                for idx, case in enumerate(cases):
+                    if case.flow_kind in concurrent_flow_kinds:
+                        by_domain.setdefault(case.domain_id, []).append((idx, case))
+                interleaved: list[tuple[int, AuthenticityCase]] = []
+                while any(by_domain.values()):
+                    for dom_queue in by_domain.values():
+                        if dom_queue:
+                            interleaved.append(dom_queue.pop(0))
+
+                concurrent_tasks = [_run_concurrent_slot(idx, case) for idx, case in interleaved]
+                if concurrent_tasks:
+                    await asyncio.gather(*concurrent_tasks)
+
+                for idx, case in enumerate(cases):
+                    if case.flow_kind not in concurrent_flow_kinds:
+                        results[idx] = await _run_single_case(client, case)
     finally:
         if prev_mlx is None:
             os.environ.pop("CONTEXT_SCOUT_USE_LIVE_MLX", None)
@@ -110,8 +145,9 @@ async def _run_suite_async(
         reset_local_gemma_client()
         reset_shared_repository()
 
+    final_results: list[CaseExecutionResult] = [r for r in results if r is not None]
     cat_summary: dict[str, dict[str, Any]] = {}
-    for res in results:
+    for res in final_results:
         bucket = cat_summary.setdefault(res.category, {"total": 0, "passed": 0, "latencies": []})
         bucket["total"] += 1
         if res.passed:
@@ -131,8 +167,8 @@ async def _run_suite_async(
             "avg_latency_ms": round(sum(lats) / max(1, len(lats)), 2),
         }
 
-    total_n = len(results)
-    passed_n = sum(1 for r in results if r.passed)
+    total_n = len(final_results)
+    passed_n = sum(1 for r in final_results if r.passed)
     pass_rate = passed_n / max(1, total_n)
 
     return BackendAuthenticityReport(
@@ -147,7 +183,7 @@ async def _run_suite_async(
         threshold=fail_under_threshold,
         passed_threshold=pass_rate >= fail_under_threshold,
         category_summary=final_cat,
-        results=results,
+        results=final_results,
     )
 
 
@@ -163,7 +199,7 @@ def run_backend_authenticity_suite(
     output_md: Path | None = None,
     cases: Sequence[AuthenticityCase] | None = None,
 ) -> BackendAuthenticityReport:
-    """Runs the 48-case headless backend & MCP middleware authenticity suite."""
+    """Runs the 60-case headless backend & MCP middleware authenticity suite."""
     root = (repo_root or Path.cwd()).resolve()
     selected = list(cases or DEFAULT_AUTHENTICITY_CASES)
     if domain_ids:

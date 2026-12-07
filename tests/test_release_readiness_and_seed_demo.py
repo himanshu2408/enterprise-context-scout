@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -393,7 +394,8 @@ def test_seed_demo_populates_pg17_healthy_with_zero_git_mutations(
 
     isolated_tenant = uuid.uuid4()
     settings = ScoutSettings()
-    monkeypatch.setenv("SCOUT_EMBEDDING_DEVICE", "cpu")
+    if os.environ.get("CONTEXT_SCOUT_USE_LIVE_MLX", "").strip() == "1":
+        monkeypatch.setenv("SCOUT_EMBEDDING_DEVICE", "cpu")
 
     # Canary: count default-tenant code_files before seeding our isolated tenant.
     canary_principal = PrincipalContext(

@@ -949,6 +949,7 @@ def test_live_pg17_page_edit_and_staleness_invalidation(
 
     with psycopg.connect(settings.db_admin_url) as conn:
         leftover = conn.execute(
-            "SELECT count(*) FROM domain_packs WHERE domain_id LIKE 'eval_%';"
+            "SELECT count(*) FROM domain_packs WHERE domain_id = %s;",
+            (domain_id,),
         ).fetchone()
         assert leftover is not None and int(leftover[0]) == 0

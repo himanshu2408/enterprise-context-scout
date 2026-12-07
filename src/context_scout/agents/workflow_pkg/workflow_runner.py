@@ -68,9 +68,7 @@ from context_scout.retrieval.reranker import (
     get_reranker_provider,
     load_domain_glossary,
 )
-from context_scout.retrieval.zoekt_client import (
-    LocalTrigramZoektIndex,
-)
+from context_scout.retrieval.zoekt_cache import get_or_build_zoekt_index
 from context_scout.schemas.contracts import (
     DocCitationSpan,
     ImplementationContextPack,
@@ -956,21 +954,7 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
         if not visible_files:
             run_ctx["g1_zoekt_paths"] = []
             return
-        zoekt = LocalTrigramZoektIndex()
-        for f_rec in visible_files:
-            zoekt.index_file(
-                tenant_id=f_rec.tenant_id,
-                domain_id=f_rec.domain_id,
-                repo_name=f_rec.repo_name,
-                file_path=f_rec.file_path,
-                content=f_rec.raw_content,
-                allowed_scopes=f_rec.allowed_scopes,
-                language=f_rec.language,
-                ranking_weight=f_rec.ranking_weight,
-                is_generated=f_rec.is_generated,
-                is_vendored=f_rec.is_vendored,
-                checksum=f_rec.git_blob_sha,
-            )
+        zoekt = get_or_build_zoekt_index(principal.tenant_id, domain_id, visible_files)
         tokens = [
             tok
             for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", retrieval_query)
