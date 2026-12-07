@@ -17,15 +17,11 @@ Implements Requirement R3:
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import json
 import logging
 import math
-import os
 import subprocess
 import sys
-import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -36,12 +32,20 @@ import huggingface_hub
 from pydantic import BaseModel, Field
 
 from context_scout.config import ModelGovernancePolicy, ScoutSettings
+from context_scout.retrieval.rerank_utils import (
+    DEFAULT_GPU_LOCK_PATH as DEFAULT_GPU_LOCK_PATH,
+)
+from context_scout.retrieval.rerank_utils import (
+    GPUContentionError as GPUContentionError,
+)
+from context_scout.retrieval.rerank_utils import (
+    GPUMutualExclusionLock as GPUMutualExclusionLock,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MOE_MODEL_ID: Final[str] = "mlx-community/gemma-4-26b-a4b-it-4bit"
 DEFAULT_DENSE_MODEL_ID: Final[str] = "mlx-community/gemma-4-e4b-it-4bit"
-DEFAULT_GPU_LOCK_PATH: Final[str] = "/tmp/context_scout_gpu.lock"
 
 TARGET_MODULES_MOE: Final[list[str]] = [
     "q_proj",
@@ -67,90 +71,6 @@ FROZEN_MODULES_MOE: Final[list[str]] = [
     "router.proj",
     "language_model.model.layers.*.router.proj",
 ]
-
-
-class GPUContentionError(RuntimeError):
-    """Raised when the process mutual exclusion lock cannot be acquired within timeout (HW-01)."""
-
-
-class GPUMutualExclusionLock:
-    """Process-level mutual exclusion lock for Apple Silicon Unified Memory GPU (HW-01).
-
-    Ensures that QLoRA offline training and local inference serving never run
-    concurrently on the same physical Metal / GPU pipeline, avoiding unified
-    memory thrashing (>38 GB) and OOM abortions.
-    """
-
-    def __init__(
-        self,
-        lock_path: Path | str = DEFAULT_GPU_LOCK_PATH,
-        timeout_seconds: float = 30.0,
-        poll_interval: float = 0.2,
-        non_blocking: bool = False,
-    ) -> None:
-        self.lock_path = Path(lock_path)
-        self.timeout_seconds = timeout_seconds
-        self.poll_interval = poll_interval
-        self.non_blocking = non_blocking
-        self._fd: int | None = None
-        self._is_locked: bool = False
-
-    def acquire(self, non_blocking: bool | None = None) -> None:
-        eff_non_blocking = self.non_blocking if non_blocking is None else non_blocking
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o666)
-
-        if eff_non_blocking:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._fd = fd
-                self._is_locked = True
-                logger.info("Acquired non-blocking GPU mutual exclusion lock at %s", self.lock_path)
-                return
-            except (BlockingIOError, OSError):
-                os.close(fd)
-                raise GPUContentionError(
-                    f"HW-01 GPU lock contention: non-blocking acquisition failed for "
-                    f"{self.lock_path}. Another QLoRA training or local inference is active."
-                ) from None
-
-        start_time = time.monotonic()
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._fd = fd
-                self._is_locked = True
-                logger.info("Acquired GPU mutual exclusion lock at %s", self.lock_path)
-                return
-            except (BlockingIOError, OSError):
-                if time.monotonic() - start_time >= self.timeout_seconds:
-                    os.close(fd)
-                    raise GPUContentionError(
-                        f"HW-01 GPU lock contention: could not acquire {self.lock_path} "
-                        f"within {self.timeout_seconds:.1f}s. "
-                        "Another QLoRA training or local inference process is active."
-                    ) from None
-                time.sleep(self.poll_interval)
-
-    def release(self) -> None:
-        if self._fd is not None and self._is_locked:
-            with contextlib.suppress(OSError):
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(self._fd)
-            self._fd = None
-            self._is_locked = False
-            logger.info("Released GPU mutual exclusion lock at %s", self.lock_path)
-
-    def is_locked(self) -> bool:
-        return self._is_locked
-
-    def __enter__(self) -> GPUMutualExclusionLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        self.release()
 
 
 @dataclass(frozen=True)

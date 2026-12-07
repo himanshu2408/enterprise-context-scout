@@ -587,14 +587,33 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
         for did, ord_val in doc_anchors:
             anchors_by_doc.setdefault(did, []).append(max(0, int(ord_val)))
         for did, centers in anchors_by_doc.items():
+            merged: list[tuple[int, int]] = []
+            for start, end in sorted((max(0, c - radius), c + radius) for c in centers):
+                if merged and start <= merged[-1][1] + 1:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                else:
+                    merged.append((start, end))
             cands = [
                 c
                 for c in by_doc.get(did, [])
-                if any(abs(c.chunk_ordinal - ctr) <= radius for ctr in centers)
+                if any(lo <= c.chunk_ordinal <= hi for lo, hi in merged)
             ]
             if len(cands) > cap:
+                center_set = set(centers)
+                anchor_secs = {
+                    str(c.section_heading or "").strip().lower()
+                    for c in cands
+                    if c.chunk_ordinal in center_set and str(c.section_heading or "").strip()
+                }
                 cands.sort(
                     key=lambda c: (
+                        0
+                        if (
+                            not anchor_secs
+                            or c.chunk_ordinal in center_set
+                            or str(c.section_heading or "").strip().lower() in anchor_secs
+                        )
+                        else 1,
                         min(abs(c.chunk_ordinal - ctr) for ctr in centers),
                         c.chunk_ordinal,
                     )

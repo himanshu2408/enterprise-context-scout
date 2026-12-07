@@ -510,7 +510,6 @@ class PreFlightSyntaxClosureMixin:
 
         visible_symbols = bound_repo.list_visible_ast_symbols(principal, domain_id)
         visible_files = bound_repo.list_visible_code_files(principal, domain_id)
-        visible_edges = bound_repo.list_visible_ast_edges(principal, domain_id)
 
         visible_symbols_by_id: dict[UUID, ASTSymbolRecord] = {
             s.symbol_id: s for s in visible_symbols
@@ -518,27 +517,19 @@ class PreFlightSyntaxClosureMixin:
         visible_files_by_id: dict[UUID, CodeFileRecord] = {f.file_id: f for f in visible_files}
         visible_files_by_path: dict[str, CodeFileRecord] = {f.file_path: f for f in visible_files}
 
-        unresolved_symbols: list[str] = []
-        auto_attached_count = 0
-
-        # Maintain lookup of covered symbol names and line ranges
-        covered_symbols: set[str] = {slice_rec.qualified_symbol for slice_rec in code_slices}
-        for slice_rec in code_slices:
-            covered_symbols.add(slice_rec.qualified_symbol.split(".")[-1])
-
+        # Resolve focus symbols first so PG17 edge lookup hits idx_ast_edges_domain_source_kind.
+        resolved_focus: list[tuple[VerbatimCodeSlice, ASTSymbolRecord | None]] = []
+        focus_sym_ids: list[UUID] = []
         for target_slice in target_slices:
             if overlay_files_by_path and target_slice.file_path in overlay_files_by_path:
-                # New/modified CoW MR overlay symbols are verified by Check 5 overlay SHA anchoring.
+                resolved_focus.append((target_slice, None))
                 continue
-            # Look up focus symbol in repository AST symbols
             focus_sym: ASTSymbolRecord | None = None
             for sym_rec in visible_symbols:
                 if match_symbol_identifier(target_slice.qualified_symbol, sym_rec.qualified_name):
                     focus_sym = sym_rec
                     break
-
             if focus_sym is None:
-                # Fallback: short name + file path match
                 target_short = target_slice.qualified_symbol.split(".")[-1]
                 for sym_rec in visible_symbols:
                     if (
@@ -551,6 +542,32 @@ class PreFlightSyntaxClosureMixin:
                     ):
                         focus_sym = sym_rec
                         break
+            resolved_focus.append((target_slice, focus_sym))
+            if focus_sym is not None:
+                focus_sym_ids.append(focus_sym.symbol_id)
+
+        if hasattr(bound_repo, "list_visible_ast_edges_for_symbols"):
+            visible_edges = bound_repo.list_visible_ast_edges_for_symbols(
+                principal,
+                domain_id,
+                focus_sym_ids,
+                edge_kinds=("USES_TYPE", "IMPORTS", "CALLS"),
+            )
+        else:
+            visible_edges = bound_repo.list_visible_ast_edges(principal, domain_id)
+
+        unresolved_symbols: list[str] = []
+        auto_attached_count = 0
+
+        # Maintain lookup of covered symbol names and line ranges
+        covered_symbols: set[str] = {slice_rec.qualified_symbol for slice_rec in code_slices}
+        for slice_rec in code_slices:
+            covered_symbols.add(slice_rec.qualified_symbol.split(".")[-1])
+
+        for target_slice, focus_sym in resolved_focus:
+            if overlay_files_by_path and target_slice.file_path in overlay_files_by_path:
+                # New/modified CoW MR overlay symbols are verified by Check 5 overlay SHA anchoring.
+                continue
 
             if focus_sym is None:
                 unresolved_symbols.append(target_slice.qualified_symbol)

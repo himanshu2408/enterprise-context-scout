@@ -679,17 +679,22 @@ def run_oracle_and_layer_a(
     sub_embedder: LocalSemanticEmbedder | None = None
     sub_dirty = False
 
-    def _subquery_embed_fn(text: str) -> list[float]:
+    def _subquery_embed_batch_fn(texts: list[str]) -> list[list[float]]:
         nonlocal sub_embedder, sub_dirty
-        hit_vec = cached_subvecs.get(text)
-        if hit_vec is not None:
-            return hit_vec
-        if sub_embedder is None:
-            sub_embedder = LocalSemanticEmbedder(model_id="google/embeddinggemma-2")
-        vec = list(sub_embedder.embed_batch([text], is_query=True, batch_size=1)[0])
-        cached_subvecs[text] = vec
-        sub_dirty = True
-        return vec
+        missing = [t for t in texts if t not in cached_subvecs]
+        if missing:
+            if sub_embedder is None:
+                sub_embedder = LocalSemanticEmbedder(model_id="google/embeddinggemma-2")
+            vecs = sub_embedder.embed_batch(missing, is_query=True, batch_size=len(missing))
+            for txt, vec in zip(missing, vecs, strict=True):
+                cached_subvecs[txt] = list(vec)
+            sub_dirty = True
+        return [list(cached_subvecs[t]) for t in texts]
+
+    def _subquery_embed_fn(text: str) -> list[float]:
+        return _subquery_embed_batch_fn([text])[0]
+
+    _subquery_embed_fn.embed_batch = _subquery_embed_batch_fn  # type: ignore[attr-defined]
 
     reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
     agentic_hops: list[int] = []

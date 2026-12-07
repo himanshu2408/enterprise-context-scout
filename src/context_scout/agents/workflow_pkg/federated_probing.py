@@ -219,6 +219,25 @@ class FederatedProbingMixin:
 
         max_workers = min(4, len(manifests))
         timeout_s = self.per_domain_probe_timeout_seconds
+        # Warm the query embedding once outside the per-domain SQL timeout window when probing
+        # live PG17 so cold model load or cross-process MPS contention cannot starve all probes.
+        use_pg17_fn = getattr(fed_bound_repo, "_use_pg17", None)
+        if user_prompt.strip() and callable(use_pg17_fn) and use_pg17_fn():
+            try:
+                from context_scout.agents.preflight_pkg.constants_and_state import (
+                    _embed_query_for_hybrid_rrf,
+                )
+                from context_scout.retrieval.embedder import is_test_hash_embeddings_enabled
+
+                if not is_test_hash_embeddings_enabled():
+                    _embed_query_for_hybrid_rrf(user_prompt)
+            except Exception as exc:
+                logger.debug(
+                    "Federated query embedding pre-warm skipped (%s): %s",
+                    type(exc).__name__,
+                    exc,
+                )
+
         pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="scout-dom-probe"
         )
@@ -239,9 +258,11 @@ class FederatedProbingMixin:
                 )
                 futures[dom_id] = (manifest, fut)
 
+            deadline = time.monotonic() + timeout_s
             for dom_id, (manifest, fut) in futures.items():
+                remaining = max(0.01, deadline - time.monotonic())
                 try:
-                    trace, result_entry = fut.result(timeout=timeout_s)
+                    trace, result_entry = fut.result(timeout=remaining)
                     probe_traces.append(trace)
                     if result_entry is not None:
                         domain_results[dom_id] = result_entry

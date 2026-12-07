@@ -574,6 +574,10 @@ class DocBriefSynthesizerMixin:
                     def _embed_q(txt: str) -> list[float]:
                         return list(_emb.embed_query(txt))
 
+                    def _embed_q_batch(txts: list[str]) -> list[list[float]]:
+                        return [list(v) for v in _emb.embed_batch(list(txts), is_query=True)]
+
+                    _embed_q.embed_batch = _embed_q_batch  # type: ignore[attr-defined]
                     active_embed_fn = _embed_q
                 except Exception as exc:
                     logger.debug("Query embedder unavailable (%s): %s", type(exc).__name__, exc)
@@ -661,6 +665,26 @@ class DocBriefSynthesizerMixin:
                     )
                 ):
                     retrieve_kwargs["llm_complete_fn"] = active_llm_complete_fn
+                full_doc_target: Any = bound_repo
+                for _ in range(3):
+                    if hasattr(full_doc_target, "fetch_full_documents_by_ids"):
+                        break
+                    nxt_repo = getattr(full_doc_target, "_repo", None)
+                    if nxt_repo is None or nxt_repo is full_doc_target:
+                        break
+                    full_doc_target = nxt_repo
+                will_fetch_full_docs = (
+                    not self.offline_mode
+                    and (self.use_live_mlx or self.is_online())
+                    and hasattr(full_doc_target, "fetch_full_documents_by_ids")
+                )
+                if will_fetch_full_docs and (
+                    "skip_window_hydration" in ret_sig.parameters
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in ret_sig.parameters.values()
+                    )
+                ):
+                    retrieve_kwargs["skip_window_hydration"] = True
 
                 ag_res = retriever_inst.retrieve(**retrieve_kwargs)
                 if effective_multi_doc_mode is None and hasattr(ag_res, "multi_doc_mode"):

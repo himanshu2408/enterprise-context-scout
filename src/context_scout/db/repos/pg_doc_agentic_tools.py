@@ -126,6 +126,31 @@ def _build_ranked_lexical_probes(
     return list(dict.fromkeys(p for p in probes if p.strip()))[:6]
 
 
+def _extract_quoted_phrase(probe: str) -> tuple[bool, str]:
+    """Returns (True, inner_phrase) if probe is a multi-word quoted phrase."""
+    stripped = probe.strip()
+    if len(stripped) >= 5 and stripped.startswith('"') and stripped.endswith('"'):
+        inner = " ".join(stripped[1:-1].split()).strip()
+        if len(inner.split()) >= 2:
+            return True, inner
+    return False, stripped
+
+
+def _merge_ordinal_intervals(centers: Sequence[int], radius: int) -> list[tuple[int, int]]:
+    """Merges overlapping or adjacent [center-radius, center+radius] ordinal windows."""
+    if not centers:
+        return []
+    raw = sorted((max(0, c - radius), c + radius) for c in centers)
+    merged: list[tuple[int, int]] = [raw[0]]
+    for start, end in raw[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + 1:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _build_metadata_where(
     *,
     alias: str,
@@ -166,42 +191,45 @@ class _PgDocAgenticToolsMixin:
         max_chunks_per_doc: int = 8,
         include_stale: bool = False,
     ) -> list[DocChunkRecord]:
-        """Hydrates sibling chunks around (doc_id, chunk_ordinal) via natural lookup B-tree."""
+        """Hydrates section-bounded merged sibling windows via natural lookup B-tree."""
         if not doc_anchors:
             return []
         radius = max(0, min(int(window_radius), 12))
         cap = max(1, min(int(max_chunks_per_doc), 32))
-        doc_ids: list[str] = []
-        center_ords: list[int] = []
         anchors_by_doc: dict[str, list[int]] = defaultdict(list)
         for did, ord_val in doc_anchors:
             s_did = str(did or "").strip()
-            if not s_did:
-                continue
-            o_int = max(0, int(ord_val))
-            doc_ids.append(s_did)
-            center_ords.append(o_int)
-            anchors_by_doc[s_did].append(o_int)
-        if not doc_ids:
+            if s_did:
+                anchors_by_doc[s_did].append(max(0, int(ord_val)))
+        if not anchors_by_doc:
             return []
+
+        win_doc_ids: list[str] = []
+        win_min_ords: list[int] = []
+        win_max_ords: list[int] = []
+        for s_did, centers in anchors_by_doc.items():
+            for w_min, w_max in _merge_ordinal_intervals(centers, radius):
+                win_doc_ids.append(s_did)
+                win_min_ords.append(w_min)
+                win_max_ords.append(w_max)
 
         sql = f"""
             WITH anchors AS (
-                SELECT DISTINCT a.doc_id, a.center_ord
-                FROM unnest(%s::text[], %s::int[]) AS a(doc_id, center_ord)
+                SELECT a.doc_id, a.min_ord, a.max_ord
+                FROM unnest(%s::text[], %s::int[], %s::int[]) AS a(doc_id, min_ord, max_ord)
             )
             SELECT DISTINCT ON (dc.chunk_id) {_DOC_CHUNK_SELECT_COLS}
             FROM anchors a
             JOIN doc_chunks dc
               ON dc.domain_id = %s
              AND dc.doc_id = a.doc_id
-             AND dc.chunk_ordinal BETWEEN GREATEST(0, a.center_ord - %s) AND (a.center_ord + %s)
+             AND dc.chunk_ordinal BETWEEN a.min_ord AND a.max_ord
             WHERE (%s OR NOT dc.is_stale)
             ORDER BY dc.chunk_id, dc.doc_id ASC, dc.chunk_ordinal ASC;
         """
         rows = conn.execute(
             sql,
-            (doc_ids, center_ords, domain_id, radius, radius, bool(include_stale)),
+            (win_doc_ids, win_min_ords, win_max_ords, domain_id, bool(include_stale)),
         ).fetchall()
 
         by_doc: dict[str, list[DocChunkRecord]] = defaultdict(list)
@@ -210,12 +238,24 @@ class _PgDocAgenticToolsMixin:
             by_doc[rec.doc_id].append(rec)
 
         out: list[DocChunkRecord] = []
-        for did in dict.fromkeys(doc_ids):
+        for did, centers in anchors_by_doc.items():
             cands = by_doc.get(did, [])
             if len(cands) > cap:
-                centers = anchors_by_doc[did]
+                center_set = set(centers)
+                anchor_secs = {
+                    str(c.section_heading or "").strip().lower()
+                    for c in cands
+                    if c.chunk_ordinal in center_set and str(c.section_heading or "").strip()
+                }
                 cands.sort(
                     key=lambda c: (
+                        0
+                        if (
+                            not anchor_secs
+                            or c.chunk_ordinal in center_set
+                            or str(c.section_heading or "").strip().lower() in anchor_secs
+                        )
+                        else 1,
                         min(abs(c.chunk_ordinal - ctr) for ctr in centers),
                         c.chunk_ordinal,
                     )
@@ -431,22 +471,19 @@ class _PgDocAgenticToolsMixin:
         *,
         include_stale: bool = False,
     ) -> list[str]:
-        """Lists distinct lowercase source_type values visible in domain_id under FORCE RLS."""
+        """Lists all distinct lowercase source_type values visible in domain_id under FORCE RLS."""
+        conn.execute("SET LOCAL jit = off;")
+        conn.execute("SET LOCAL statement_timeout = '10000';")
         rows = conn.execute(
             """
             SELECT DISTINCT LOWER(btrim(source_type)) AS st
-            FROM (
-                SELECT source_type
-                FROM doc_chunks
-                WHERE domain_id = %s
-                  AND (%s OR NOT is_stale)
-                ORDER BY doc_id ASC
-                LIMIT 4000
-            ) _sample
-            WHERE source_type IS NOT NULL
+            FROM doc_chunks
+            WHERE domain_id = %s
+              AND (%s OR NOT is_stale)
+              AND source_type IS NOT NULL
               AND btrim(source_type) <> ''
             ORDER BY st ASC
-            LIMIT 32;
+            LIMIT 64;
             """,
             (domain_id, bool(include_stale)),
         ).fetchall()
@@ -465,6 +502,7 @@ class _PgDocAgenticToolsMixin:
         published_after: date | None = None,
         published_before: date | None = None,
         title_query: str | None = None,
+        title_boost_query: str | None = None,
         include_stale: bool = False,
         fts_gin_scan_limit: int | None = None,
     ) -> list[tuple[DocChunkRecord, float, int]]:
@@ -489,6 +527,10 @@ class _PgDocAgenticToolsMixin:
         clean_title = " ".join(
             _DISJUNCTIVE_SPLIT_RE.split(_clean_probe_text(title_query))[0].split()
         )
+        clean_boost_title = " ".join(
+            _DISJUNCTIVE_SPLIT_RE.split(_clean_probe_text(title_boost_query))[0].split()
+        )
+        eff_title = clean_title or clean_boost_title
 
         v_meta_sql, v_meta_params = _build_metadata_where(
             alias="",
@@ -508,7 +550,7 @@ class _PgDocAgenticToolsMixin:
         fts_unions: list[str] = []
         f_params: list[Any] = []
 
-        if clean_title:
+        if eff_title:
             mat_ctes.append(
                 f"""_fts_mt AS MATERIALIZED (
                     SELECT dc.chunk_id, dc.doc_title, dc.section_heading,
@@ -532,8 +574,8 @@ class _PgDocAgenticToolsMixin:
                     domain_id,
                     bool(include_stale),
                     *f_meta_params,
-                    clean_title,
-                    clean_title,
+                    eff_title,
+                    eff_title,
                     gin_cap,
                 ]
             )
@@ -558,10 +600,13 @@ class _PgDocAgenticToolsMixin:
                     LIMIT {f_lim}
                 )"""
             )
-            f_params.extend([clean_title, clean_title, clean_title])
+            f_params.extend([eff_title, eff_title, eff_title])
 
         for b_idx, pq_str in enumerate(probes, start=1):
             cte_name = f"_fts_m{b_idx}"
+            is_phrase, inner_phrase = _extract_quoted_phrase(pq_str)
+            ts_fn = "phraseto_tsquery" if is_phrase else "plainto_tsquery"
+            ts_arg = inner_phrase if is_phrase else pq_str
             mat_ctes.append(
                 f"""{cte_name} AS MATERIALIZED (
                     SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
@@ -571,16 +616,16 @@ class _PgDocAgenticToolsMixin:
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
                       {f_meta_sql}
-                      AND dc.fts_doc @@ plainto_tsquery('english', %s)
+                      AND dc.fts_doc @@ {ts_fn}('english', %s)
                     LIMIT %s
                 )"""
             )
-            mat_params.extend([domain_id, bool(include_stale), *f_meta_params, pq_str, gin_cap])
+            mat_params.extend([domain_id, bool(include_stale), *f_meta_params, ts_arg, gin_cap])
             fts_unions.append(
                 f"""(
                     SELECT m.chunk_id,
                            (
-                               ts_rank_cd(m.fts_doc, plainto_tsquery('english', %s))
+                               ts_rank_cd(m.fts_doc, {ts_fn}('english', %s))
                                + ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
                            ) * m.authority_weight AS f_score,
                            {b_idx} AS b_prio
@@ -589,7 +634,7 @@ class _PgDocAgenticToolsMixin:
                     LIMIT {f_lim}
                 )"""
             )
-            f_params.extend([pq_str, pq_str])
+            f_params.extend([ts_arg, pq_str])
 
         mat_prefix = (", ".join(mat_ctes) + ",") if mat_ctes else ""
         fts_sql = (

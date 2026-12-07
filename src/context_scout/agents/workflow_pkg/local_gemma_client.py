@@ -623,7 +623,8 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             mlx_model_id = "mlx-community/gemma-4-26b-a4b-it-4bit"
         cache_key = f"{mlx_model_id}:{domain_id or 'base'}:{adapter_path or 'base_only'}"
 
-        with GPUMutualExclusionLock(timeout_seconds=self.timeout_seconds):
+        lock_timeout_s = max(float(self.timeout_seconds), 60.0)
+        with GPUMutualExclusionLock(timeout_seconds=lock_timeout_s, poll_interval=0.01):
             model, tokenizer = self._get_or_load_mlx_model(
                 mlx_model_id=mlx_model_id,
                 cache_key=cache_key,
