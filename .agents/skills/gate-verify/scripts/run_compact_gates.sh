@@ -120,6 +120,76 @@ else
   echo "[PASS] gitignore-hygiene :: AGENTS.md is tracked cleanly"
 fi
 
+if [[ "$SCOPE" == "all" && "$PYTEST_TARGET" == "tests/" ]]; then
+  if [[ -z "${GATE_PYTEST_WORKERS:-}" ]]; then
+    _cpus="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 6)"
+    if (( _cpus >= 16 )); then
+      PY_WORKERS=8
+    elif (( _cpus >= 8 )); then
+      PY_WORKERS=6
+    else
+      PY_WORKERS=4
+    fi
+  else
+    PY_WORKERS="$GATE_PYTEST_WORKERS"
+  fi
+  lane_pids=()
+  lane_names=()
+
+  (
+    run_step "pytest-full (${PY_WORKERS}w)" uv run python scripts/run_test_batches.py --mode full --include-live --workers "$PY_WORKERS"
+  ) &
+  lane_pids+=("$!")
+  lane_names+=("pytest-full")
+
+  (
+    run_step "ruff-check" uv run ruff check .
+    run_step "ruff-format-check" uv run ruff format --check .
+    if grep -q "\[tool.mypy\]" pyproject.toml 2>/dev/null && uv run mypy --version >/dev/null 2>&1; then
+      run_step "mypy-src" uv run mypy --strict src tests
+    fi
+    run_step "squawk-migrations" uv run python -m context_scout.db.migrations_runner --lint-squawk
+  ) &
+  lane_pids+=("$!")
+  lane_names+=("python-static")
+
+  if [[ -d "web-ui" && -f "web-ui/package.json" ]]; then
+    (
+      run_step "web-ui:lint" npm --prefix web-ui run lint
+      run_step "web-ui:typecheck" npm --prefix web-ui run typecheck
+      run_step "web-ui:test" npm --prefix web-ui run test
+      run_step "web-ui:build" npm --prefix web-ui run build
+    ) &
+    lane_pids+=("$!")
+    lane_names+=("web-ui")
+  fi
+
+  if command -v gitleaks >/dev/null 2>&1; then
+    (
+      run_step "gitleaks" gitleaks detect --no-banner --redact
+    ) &
+    lane_pids+=("$!")
+    lane_names+=("gitleaks")
+  fi
+
+  lane_failed=0
+  for idx in "${!lane_pids[@]}"; do
+    pid="${lane_pids[$idx]}"
+    lname="${lane_names[$idx]}"
+    rc=0
+    wait "$pid" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+      echo "[FAIL] parallel-lane:${lname} exited with ${rc}" >&2
+      lane_failed="$rc"
+    fi
+  done
+  if [[ $lane_failed -ne 0 ]]; then
+    exit "$lane_failed"
+  fi
+  echo "=== ALL REQUESTED GATES PASSED ==="
+  exit 0
+fi
+
 if [[ "$SCOPE" == "all" || "$SCOPE" == "py" || "$SCOPE" == "fast" ]]; then
   run_step "ruff-check" uv run ruff check .
   run_step "ruff-format-check" uv run ruff format --check .

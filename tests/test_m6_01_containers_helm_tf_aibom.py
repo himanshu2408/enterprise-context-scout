@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -452,7 +453,8 @@ def test_terraform_modules_ast_valid_and_no_static_sa_keys(tmp_path: Path) -> No
         tf_env = os.environ.copy()
         tf_env.setdefault("TF_PLUGIN_CACHE_DIR", "/tmp/tf-plugin-cache")
         Path(tf_env["TF_PLUGIN_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
-        for mod in modules:
+
+        def _validate_module(mod: str) -> None:
             fmt_proc = subprocess.run(
                 [tf_bin, "fmt", "-check", str(tf_root / mod)],
                 capture_output=True,
@@ -484,6 +486,9 @@ def test_terraform_modules_ast_valid_and_no_static_sa_keys(tmp_path: Path) -> No
             assert val_proc.returncode == 0, (
                 f"terraform validate failed for {mod}: {val_proc.stderr or val_proc.stdout}"
             )
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_validate_module, modules))
 
 
 # ---------------------------------------------------------------------------

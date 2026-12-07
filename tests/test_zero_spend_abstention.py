@@ -42,9 +42,11 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import threading
 import urllib.request
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -699,7 +701,7 @@ def populated_benchmark_repo(domain_registry: DomainRegistry) -> Any:
         with psycopg.connect(st.db_admin_url) as conn:
             seed_synthetic_benchmark_repo(conn, domain_id, repo=in_mem_repo)
 
-        with RLSConnectionManager(st.db_app_url, use_pool=False) as conn_mgr:
+        with RLSConnectionManager(st.db_app_url, use_pool=True) as conn_mgr:
             adapter = PostgresScoutGraphAdapter(conn_mgr, st)
             cast(Any, adapter).benchmark_domain_id = domain_id
             try:
@@ -743,30 +745,29 @@ def eval_01_results(
     paid_spy: PaidExecutionSpy,
 ) -> list[tuple[UnanswerableTask, Any, int]]:
     """Runs all 300 EVAL-01 unanswerable tasks through ScoutWorkflow against populated repo."""
-    workflow = ScoutWorkflow(
-        registry=domain_registry,
-        repo=populated_benchmark_repo,
-    )
+    paid_spy.reset()
+    bench_domain = populated_benchmark_repo.benchmark_domain_id
+    thread_local = threading.local()
 
-    results: list[tuple[UnanswerableTask, Any, int]] = []
-    for task in unanswerable_suite:
-        paid_spy.reset()
-
+    def _run_unanswerable(task: UnanswerableTask) -> tuple[UnanswerableTask, Any, int]:
+        wf = getattr(thread_local, "workflow", None)
+        if wf is None:
+            wf = ScoutWorkflow(registry=domain_registry, repo=populated_benchmark_repo)
+            thread_local.workflow = wf
         principal = PrincipalContext(
             user_id=f"eval_user_{task.task_id}",
             role=RoleType.ENGINEER,
             allowed_scopes=task.requested_scopes or ["public_eng"],
         )
-
-        bench_domain = populated_benchmark_repo.benchmark_domain_id
-        res = workflow.run(
+        res = wf.run(
             user_prompt=task.prompt,
             principal=principal,
             domain_id=bench_domain,
         )
-        results.append((task, res, paid_spy.call_count))
+        return (task, res, paid_spy.call_count)
 
-    return results
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(_run_unanswerable, unanswerable_suite))
 
 
 class TestSyntheticFixtureZeroSpendAbstentionProof:
@@ -904,37 +905,42 @@ class TestSyntheticFixtureAnswerableQueryDiscrimination:
         """Executes all 300 answerable tasks (synthetic-fixture result),
         verifying refusal <= 1.0%.
         """
-        workflow = ScoutWorkflow(
-            registry=domain_registry,
-            repo=populated_benchmark_repo,
-        )
+        paid_spy.reset()
+        bench_domain = populated_benchmark_repo.benchmark_domain_id
+        thread_local = threading.local()
 
-        total_trials = len(answerable_suite)
-        successful_packs = 0
-        wrongful_refusals = 0
-
-        for task in answerable_suite:
-            paid_spy.reset()
-
+        def _run_answerable(task: AnswerableTask) -> tuple[AnswerableTask, Any]:
+            wf = getattr(thread_local, "workflow", None)
+            if wf is None:
+                wf = ScoutWorkflow(registry=domain_registry, repo=populated_benchmark_repo)
+                thread_local.workflow = wf
             principal = PrincipalContext(
                 user_id=f"eval04_user_{task.task_id}",
                 role=RoleType.ENGINEER,
                 allowed_scopes=["public_eng", f"repo:{task.target_repo}"],
             )
-
-            bench_domain = populated_benchmark_repo.benchmark_domain_id
-            result = workflow.run(
+            return task, wf.run(
                 user_prompt=task.prompt,
                 principal=principal,
                 domain_id=bench_domain,
             )
 
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(_run_answerable, answerable_suite))
+
+        total_trials = len(answerable_suite)
+        successful_packs = 0
+        wrongful_refusals = 0
+
+        for task, result in outcomes:
             if isinstance(result, ImplementationContextPack):
                 successful_packs += 1
                 assert len(result.code_slices) >= 1
                 assert any(task.target_repo in s.repo_name for s in result.code_slices)
             elif isinstance(result, InsufficientContextDiagnostic):
                 wrongful_refusals += 1
+
+        assert paid_spy.call_count == 0
 
         wrongful_refusal_rate = wrongful_refusals / total_trials
         assert wrongful_refusal_rate <= 0.010, (

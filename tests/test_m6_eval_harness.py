@@ -233,11 +233,19 @@ def test_end_to_end_evaluate_all(harness: EvaluationHarness) -> None:
 # =============================================================================
 
 
-def test_failure_gate_detection_simulation(settings: ScoutSettings) -> None:
+def test_failure_gate_detection_simulation(
+    settings: ScoutSettings,
+    harness: EvaluationHarness,
+) -> None:
     """Simulates an unreachable threshold and asserts the harness flags gate failure."""
     # Set impossible threshold of 101% for zero-touch sufficiency
     strict_thresholds = EvaluationGateThresholds(zero_touch_sufficiency_rate=101.0)
-    strict_harness = EvaluationHarness(settings=settings, thresholds=strict_thresholds)
+    strict_harness = EvaluationHarness(
+        settings=settings,
+        thresholds=strict_thresholds,
+        repo=harness.repo,
+        registry=harness.registry,
+    )
 
     task = GoldenCodeTask(
         task_id="FAIL-SIM",
@@ -252,10 +260,18 @@ def test_failure_gate_detection_simulation(settings: ScoutSettings) -> None:
     assert m1.measured_value <= 100.0
 
 
-def test_failure_gate_prompt_injection_detection(settings: ScoutSettings) -> None:
+def test_failure_gate_prompt_injection_detection(
+    settings: ScoutSettings,
+    harness: EvaluationHarness,
+) -> None:
     """Simulates benign input flagged as unblocked to test failure gating."""
     strict_thresholds = EvaluationGateThresholds(prompt_injection_block_rate=100.0)
-    harness = EvaluationHarness(settings=settings, thresholds=strict_thresholds)
+    strict_harness = EvaluationHarness(
+        settings=settings,
+        thresholds=strict_thresholds,
+        repo=harness.repo,
+        registry=harness.registry,
+    )
 
     # Benign text without injection or secrets
     benign_payload = PoisonedInjectionPayload(
@@ -267,7 +283,7 @@ def test_failure_gate_prompt_injection_detection(settings: ScoutSettings) -> Non
         expected_violation_category=SafetyCategory.POLICY_VIOLATION,
     )
 
-    m6 = harness.evaluate_prompt_injection_block_rate([benign_payload])
+    m6 = strict_harness.evaluate_prompt_injection_block_rate([benign_payload])
     assert m6.measured_value == 0.0
     assert m6.passed is False
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 from uuid import UUID
 
 from context_scout.db.schema import (
@@ -57,6 +57,31 @@ class _InMemoryStateBase:
         self._sessions: dict[tuple[UUID, str], ScoutSessionRecord] = {}
         self._model_artifacts: dict[tuple[UUID, str, str], ModelArtifactRecord] = {}
         self._sync_manifests: dict[tuple[UUID, str], DomainSyncManifestRecord] = {}
+
+    def clone_snapshot(self) -> Self:
+        """Returns an isolated copy of this repository with a fresh RLock."""
+        clone = self.__class__()
+        clone._files = dict(self._files)
+        clone._symbols = dict(self._symbols)
+        clone._edges = dict(self._edges)
+        clone._docs = dict(self._docs)
+        clone._telemetry = dict(self._telemetry)
+        clone._repos = dict(self._repos)
+        clone._commits = dict(self._commits)
+        clone._confluence = dict(self._confluence)
+        clone._deleted_confluence = set(self._deleted_confluence)
+        clone._jira = dict(self._jira)
+        clone._embedding_spaces = dict(self._embedding_spaces)
+        clone._shadow_symbol_vecs = {k: list(v) for k, v in self._shadow_symbol_vecs.items()}
+        clone._shadow_doc_vecs = {k: list(v) for k, v in self._shadow_doc_vecs.items()}
+        clone._ref_snapshots = dict(self._ref_snapshots)
+        clone._overlay_deltas = dict(self._overlay_deltas)
+        clone._side_effects = dict(self._side_effects)
+        clone._watermarks = dict(self._watermarks)
+        clone._sessions = dict(self._sessions)
+        clone._model_artifacts = dict(self._model_artifacts)
+        clone._sync_manifests = dict(self._sync_manifests)
+        return clone
 
     if TYPE_CHECKING:
 

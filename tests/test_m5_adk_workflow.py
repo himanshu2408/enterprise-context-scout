@@ -1228,7 +1228,11 @@ def test_live_postgres_federated_scout_coordinator_seeded_corpus(
     settings = ScoutSettings()
     with RLSConnectionManager(settings.db_app_url) as conn_mgr:
         adapter = PostgresScoutGraphAdapter(conn_mgr)
-        coordinator = FederatedScoutCoordinator(registry=domain_registry, repo=adapter)
+        coordinator = FederatedScoutCoordinator(
+            registry=domain_registry,
+            repo=adapter,
+            per_domain_probe_timeout_seconds=15.0,
+        )
         fed_principal = PrincipalContext(
             user_id=principal.user_id,
             role=principal.role,

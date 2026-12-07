@@ -17,31 +17,34 @@ from typing import Final
 DEFAULT_FALLBACK_SECONDS: Final[float] = 6.0
 
 INITIAL_HEAVY_ESTIMATES_S: Final[dict[str, float]] = {
-    "tests/test_m2_code_engine.py": 120.0,
-    "tests/test_m6_eval_harness.py": 95.0,
-    "tests/test_m0_02_governance_and_eval_fixes.py": 85.0,
-    "tests/test_release_readiness_and_seed_demo.py": 70.0,
-    "tests/test_m6_02_pitr_reconciler_and_chaos_dr.py": 90.0,
-    "tests/test_m4_01_vllm_sidecar_and_asi05.py": 75.0,
-    "tests/test_m5_01_02_zero_trust_iap_oidc_scim_audit_mcp.py": 75.0,
-    "tests/test_m4_02_specialization_distiller_peft.py": 65.0,
-    "tests/test_owasp_asi01_to_asi10_matrix.py": 60.0,
-    "tests/test_tier5_scale_statistical_adversarial.py": 55.0,
-    "tests/test_zero_spend_abstention.py": 55.0,
-    "tests/test_m2_schemathesis_openapi_fuzz.py": 55.0,
-    "tests/test_m5_adk_workflow.py": 45.0,
-    "tests/test_m8_fastapi_sse.py": 40.0,
-    "tests/test_m7_qlora_tuning.py": 35.0,
-    "tests/test_m7_teacher_distiller.py": 30.0,
-    "tests/test_l9_mixed_tenant_50_sse_mcp_concurrency.py": 30.0,
-    "tests/test_live_unscripted_semantic_eval.py": 25.0,
-    "tests/test_live_stack_e2e_smoke.py": 25.0,
+    "tests/test_backend_middleware_authenticity.py": 120.0,
+    "tests/test_zero_spend_abstention.py": 95.0,
+    "tests/test_release_readiness_and_seed_demo.py": 90.0,
+    "tests/test_m2_schemathesis_openapi_fuzz.py": 80.0,
+    "tests/test_m6_eval_harness.py": 70.0,
+    "tests/test_m5_01_02_zero_trust_iap_oidc_scim_audit_mcp.py": 65.0,
+    "tests/test_m8_fastapi_sse.py": 55.0,
+    "tests/test_m0_02_governance_and_eval_fixes.py": 45.0,
+    "tests/test_m6_01_containers_helm_tf_aibom.py": 35.0,
+    "tests/test_m2_code_engine.py": 30.0,
+    "tests/test_m6_02_pitr_reconciler_and_chaos_dr.py": 25.0,
+    "tests/test_m4_01_vllm_sidecar_and_asi05.py": 25.0,
+    "tests/test_m4_02_specialization_distiller_peft.py": 25.0,
+    "tests/test_owasp_asi01_to_asi10_matrix.py": 25.0,
+    "tests/test_tier5_scale_statistical_adversarial.py": 20.0,
+    "tests/test_m5_adk_workflow.py": 20.0,
+    "tests/test_m7_qlora_tuning.py": 20.0,
+    "tests/test_m7_teacher_distiller.py": 20.0,
+    "tests/test_l9_mixed_tenant_50_sse_mcp_concurrency.py": 20.0,
+    "tests/test_live_unscripted_semantic_eval.py": 20.0,
+    "tests/test_live_stack_e2e_smoke.py": 20.0,
     "tests/test_m1_03_gcs_embedder_halfvec.py": 20.0,
     "tests/test_adversarial_ast_rls.py": 20.0,
     "tests/test_postgres_m2_live.py": 20.0,
 }
 
 _PASSED_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\s+passed")
+_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"(\d+)\s+(passed|failed|skipped|errors?)\b")
 
 
 def discover_test_files(repo_root: Path) -> list[str]:
@@ -136,12 +139,12 @@ def build_batches(
     for f in heavy:
         batches.append(([f], estimates[f]))
 
-    med_size = 3 if mode == "unit-offline" else 4
+    med_size = 4 if mode == "full" else 3
     for idx in range(0, len(medium), med_size):
         chunk = medium[idx : idx + med_size]
         batches.append((chunk, sum(estimates[f] for f in chunk)))
 
-    fast_size = 8 if mode in ("unit-offline", "fast") else 10
+    fast_size = 12 if mode == "full" else 8
     for idx in range(0, len(fast), fast_size):
         chunk = fast[idx : idx + fast_size]
         batches.append((chunk, sum(estimates[f] for f in chunk)))
@@ -197,19 +200,20 @@ def _run_batch(
     batch_id: int,
     files: list[str],
     *,
-    marker_expr: str,
+    marker_expr: str | None,
     repo_root: Path,
     env: dict[str, str],
-) -> tuple[int, list[str], float, int, str, int]:
+) -> tuple[int, list[str], float, int, str, dict[str, int]]:
     cmd = [
         sys.executable,
         "-m",
         "pytest",
         *files,
-        "-m",
-        marker_expr,
+        "-rs",
         "--tb=short",
     ]
+    if marker_expr:
+        cmd.extend(["-m", marker_expr])
     t0 = time.monotonic()
     proc = subprocess.run(
         cmd,
@@ -221,9 +225,15 @@ def _run_batch(
     )
     elapsed = time.monotonic() - t0
     combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    passed_matches = _PASSED_RE.findall(combined)
-    passed_count = sum(int(m) for m in passed_matches)
-    return batch_id, files, elapsed, proc.returncode, combined, passed_count
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    tail = lines[-1] if lines else ""
+    counts = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0}
+    for n_str, kind in _SUMMARY_RE.findall(tail):
+        key = "errors" if kind.startswith("error") else kind
+        counts[key] += int(n_str)
+    if counts["passed"] == 0 and proc.returncode == 0:
+        counts["passed"] = sum(int(m) for m in _PASSED_RE.findall(combined))
+    return batch_id, files, elapsed, proc.returncode, combined, counts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -241,6 +251,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Maximum concurrent pytest worker processes.",
     )
     parser.add_argument(
+        "--include-live",
+        action="store_true",
+        default=False,
+        help="Include @pytest.mark.live tests when running --mode full or --mode files.",
+    )
+    parser.add_argument(
         "files",
         nargs="*",
         help="Explicit test files when --mode files is selected.",
@@ -252,15 +268,18 @@ def main(argv: list[str] | None = None) -> int:
     cache = _load_duration_cache(cache_path)
 
     all_files = discover_test_files(repo_root)
+    marker_expr: str | None
     if args.mode == "files":
         if not args.files:
             print("ERROR: --mode files requires at least one test file.", file=sys.stderr)
             return 2
         selected_files = [
-            Path(f).resolve().relative_to(repo_root).as_posix() if Path(f).is_absolute() else f
+            Path(f).resolve().relative_to(repo_root).as_posix()
+            if Path(f).is_absolute() and Path(f).resolve().is_relative_to(repo_root)
+            else f
             for f in args.files
         ]
-        marker_expr = "not live"
+        marker_expr = None if args.include_live else "not live"
     elif args.mode == "fast":
         selected_files = [
             f for f in all_files if estimate_file_duration(repo_root, f, cache) < 15.0
@@ -271,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         marker_expr = "not postgres and not live and not quant_dogfood"
     else:
         selected_files = all_files
-        marker_expr = "not live"
+        marker_expr = None if args.include_live else "not live"
 
     estimates = {f: estimate_file_duration(repo_root, f, cache) for f in selected_files}
     workers = max(1, int(args.workers))
@@ -292,10 +311,10 @@ def main(argv: list[str] | None = None) -> int:
 
     t_start = time.monotonic()
     completed_results: list[tuple[int, list[str], float, int]] = []
-    total_passed = 0
+    totals = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0}
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures: dict[Future[tuple[int, list[str], float, int, str, int]], int] = {}
+        futures: dict[Future[tuple[int, list[str], float, int, str, dict[str, int]]], int] = {}
         for idx, (chunk, _est) in enumerate(batches, start=1):
             fut = executor.submit(
                 _run_batch,
@@ -311,8 +330,10 @@ def main(argv: list[str] | None = None) -> int:
         while pending:
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             for fut in done:
-                batch_id, chunk, elapsed, rc, output, passed_count = fut.result()
-                total_passed += passed_count
+                batch_id, chunk, elapsed, rc, output, counts = fut.result()
+                for k in totals:
+                    totals[k] += counts[k]
+                passed_count = counts["passed"]
                 is_deselected_empty = rc == 5 and "deselected" in output.lower()
                 if rc != 0 and not is_deselected_empty:
                     for p_fut in pending:
@@ -324,6 +345,16 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     print(output, file=sys.stderr)
                     return rc if rc != 0 else 1
+                if counts["skipped"] > 0 or counts["failed"] > 0 or counts["errors"] > 0:
+                    for p_fut in pending:
+                        p_fut.cancel()
+                    print(
+                        f"\n[FAIL] Batch {batch_id}/{len(batches)} violated zero-skip/zero-fail "
+                        f"gate ({counts}): {' '.join(chunk)}",
+                        file=sys.stderr,
+                    )
+                    print(output, file=sys.stderr)
+                    return 1
                 if rc == 0 and passed_count == 0:
                     for p_fut in pending:
                         p_fut.cancel()
@@ -351,9 +382,10 @@ def main(argv: list[str] | None = None) -> int:
 
     _save_duration_cache(cache_path, cache)
     total_wall = time.monotonic() - t_start
+    total_passed = totals["passed"]
 
-    if total_passed == 0:
-        print("ERROR: Total passed tests across all batches was 0.", file=sys.stderr)
+    if total_passed == 0 or totals["skipped"] > 0 or totals["failed"] > 0 or totals["errors"] > 0:
+        print(f"ERROR: Batch gate totals violated zero-skip/zero-fail: {totals}", file=sys.stderr)
         return 1
 
     if args.mode == "full":

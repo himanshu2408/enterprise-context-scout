@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -26,6 +27,9 @@ from context_scout.schemas.contracts import (
 )
 
 logger = logging.getLogger(__name__)
+_STATIC_EVAL_REPO_ROOT = Path(__file__).resolve().parents[3]
+_EVAL_REPO_SNAPSHOT_LOCK = threading.Lock()
+_EVAL_REPO_SNAPSHOTS: dict[tuple[str, str, str], InMemoryRLSRepository] = {}
 
 
 class EvaluationGateThresholds(BaseModel):
@@ -70,6 +74,39 @@ def create_populated_in_memory_eval_repo(
     research_domain_id: str,
 ) -> InMemoryRLSRepository:
     """Creates an in-memory repository populated with all context scout source files."""
+    resolved_root = repo_root.resolve()
+    use_snapshot_cache = resolved_root == _STATIC_EVAL_REPO_ROOT
+    cache_key = (str(resolved_root), code_domain_id, research_domain_id)
+    if use_snapshot_cache:
+        with _EVAL_REPO_SNAPSHOT_LOCK:
+            cached_repo = _EVAL_REPO_SNAPSHOTS.get(cache_key)
+            if cached_repo is not None:
+                return cached_repo.clone_snapshot()
+
+    repo = _build_populated_in_memory_eval_repo(
+        settings=settings,
+        repo_root=repo_root,
+        code_domain_id=code_domain_id,
+        research_domain_id=research_domain_id,
+    )
+    if use_snapshot_cache:
+        with _EVAL_REPO_SNAPSHOT_LOCK:
+            existing = _EVAL_REPO_SNAPSHOTS.get(cache_key)
+            if existing is None:
+                _EVAL_REPO_SNAPSHOTS[cache_key] = repo
+                return repo.clone_snapshot()
+            return existing.clone_snapshot()
+    return repo
+
+
+def _build_populated_in_memory_eval_repo(
+    *,
+    settings: ScoutSettings,
+    repo_root: Path,
+    code_domain_id: str,
+    research_domain_id: str,
+) -> InMemoryRLSRepository:
+    """Builds an uncached in-memory repository populated with context scout source files."""
     repo = InMemoryRLSRepository()
     admin_principal = PrincipalContext(
         user_id="harness_seeder",
