@@ -1026,6 +1026,7 @@ class PostgresScoutGraphAdapter:
         published_after: date | None = None,
         published_before: date | None = None,
         title_query: str | None = None,
+        title_boost_query: str | None = None,
         include_stale: bool = False,
     ) -> list[tuple[DocChunkRecord, float, int]]:
         """Executes single-round-trip HNSW + ranked multi-branch FTS pool under FORCE RLS."""
@@ -1047,6 +1048,7 @@ class PostgresScoutGraphAdapter:
                 published_after=published_after,
                 published_before=published_before,
                 title_query=title_query,
+                title_boost_query=title_boost_query,
                 include_stale=include_stale,
             )
 

@@ -37,6 +37,7 @@ from context_scout.agents.workflow_pkg.side_effects_and_mermaid import (
     _build_server_side_effects,
     _detect_prd_jira_spec_drift,
     _snap_python_ast_pointer_bounds,
+    fetch_slice_ast_edges,
 )
 from context_scout.agents.workflow_pkg.stage_citations_and_budget import (
     _build_preflight_ledger,
@@ -198,7 +199,6 @@ class Graph2Mixin:
         principal: PrincipalContext = run_ctx["principal"]
         domain_id: str = run_ctx["domain_id"]
         run_ctx["g2_symbols"] = bound_repo.list_visible_ast_symbols(principal, domain_id)
-        run_ctx["g2_edges"] = bound_repo.list_visible_ast_edges(principal, domain_id)
 
     def _g2_specs_jira_prd(self, ctx: ADKContext) -> None:
         run_ctx = self._get_run_ctx(ctx)
@@ -748,11 +748,11 @@ class Graph2Mixin:
         g2_ast_edges: list[ASTEdgeRecord] = []
         g2_symbols_by_id: dict[uuid.UUID, ASTSymbolRecord] = {}
         try:
-            g2_ast_edges = list(run_bound_repo.list_visible_ast_edges(principal, domain_id))
-            g2_symbols_by_id = {
-                s.symbol_id: s
-                for s in run_bound_repo.list_visible_ast_symbols(principal, domain_id)
-            }
+            g2_syms = run_bound_repo.list_visible_ast_symbols(principal, domain_id)
+            g2_symbols_by_id = {s.symbol_id: s for s in g2_syms}
+            g2_ast_edges = fetch_slice_ast_edges(
+                run_bound_repo, principal, domain_id, hydrated_slices, g2_syms
+            )
         except Exception as exc:
             logger.debug("Skipping Graph 2 AST edges lookup (%s): %s", type(exc).__name__, exc)
         g2_side_effects_matrix = _build_server_side_effects(

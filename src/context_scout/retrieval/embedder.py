@@ -27,6 +27,7 @@ from context_scout.config import (
     ScoutSettings,
     validate_vertex_location,
 )
+from context_scout.retrieval.rerank_utils import gpu_lock_for_device
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -309,10 +310,6 @@ def resolve_torch_device() -> str:
             )
         return "cpu"
 
-    if os.environ.get("CONTEXT_SCOUT_USE_LIVE_MLX", "").strip() == "1":
-        # Avoid concurrent torch.mps + libmlx Metal command-buffer races on Apple Silicon.
-        return "cpu"
-
     try:
         import torch
 
@@ -400,9 +397,9 @@ class LocalSemanticEmbedder:
                     "torch_dtype": torch_dtype,
                 }
                 try:
-                    self._model = SentenceTransformer(
+                    loaded_model = SentenceTransformer(
                         self._model_id,
-                        device=self.device,
+                        device="cpu",
                         model_kwargs=model_kwargs,
                         trust_remote_code=False,
                         local_files_only=True,
@@ -414,12 +411,16 @@ class LocalSemanticEmbedder:
                         type(exc).__name__,
                         exc,
                     )
-                    self._model = SentenceTransformer(
+                    loaded_model = SentenceTransformer(
                         self._model_id,
-                        device=self.device,
+                        device="cpu",
                         model_kwargs=model_kwargs,
                         trust_remote_code=False,
                     )
+                if self.device in ("mps", "cuda"):
+                    with gpu_lock_for_device(self.device):
+                        loaded_model.to(self.device)
+                self._model = loaded_model
                 if hasattr(self._model, "max_seq_length"):
                     self._model.max_seq_length = 2048
                 _EMBEDDER_MODEL_CACHE[cache_key] = self._model
@@ -478,7 +479,7 @@ class LocalSemanticEmbedder:
         if is_query and not has_prompts and self._spec.query_instruction_prefix:
             encode_inputs = [f"{self._spec.query_instruction_prefix}{t}" for t in missing_texts]
 
-        with self._lock:
+        with gpu_lock_for_device(self.device), self._lock:
             kwargs: dict[str, Any] = {
                 "batch_size": batch_size,
                 "normalize_embeddings": True,

@@ -15,6 +15,7 @@ from context_scout.agents.workflow_pkg.side_effects_and_mermaid import (
     _build_architecture_mermaid,
     _build_server_side_effects,
     _snap_python_ast_pointer_bounds,
+    fetch_slice_ast_edges,
 )
 from context_scout.agents.workflow_pkg.stage_citations_and_budget import (
     _build_preflight_ledger,
@@ -380,8 +381,8 @@ class FederatedGateMixin:
                     "Skipping federated side_effects lookup (%s): %s", type(exc).__name__, exc
                 )
             try:
-                fed_ast_edges = list(
-                    bound_repo.list_visible_ast_edges(active_principal, code_domain)
+                fed_ast_edges = fetch_slice_ast_edges(
+                    bound_repo, active_principal, code_domain, hydrated_slices, visible_symbols
                 )
             except Exception as exc:
                 logger.debug(

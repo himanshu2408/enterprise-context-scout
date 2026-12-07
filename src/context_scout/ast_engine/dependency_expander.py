@@ -116,7 +116,20 @@ class ASTDependencyExpander:
             s.symbol_id: s for s in repo.list_visible_ast_symbols(principal, domain_id)
         }
         visible_files = {f.file_id: f for f in repo.list_visible_code_files(principal, domain_id)}
-        visible_edges = repo.list_visible_ast_edges(principal, domain_id)
+        if hasattr(repo, "list_visible_ast_edges_for_symbols"):
+            edge_sym_ids = [focus_symbol.symbol_id]
+            if focus_symbol.symbol_kind == "class":
+                cls_prefix = f"{focus_symbol.qualified_name}."
+                edge_sym_ids.extend(
+                    s.symbol_id
+                    for s in visible_symbols.values()
+                    if s.file_id == focus_symbol.file_id and s.qualified_name.startswith(cls_prefix)
+                )
+            visible_edges = repo.list_visible_ast_edges_for_symbols(
+                principal, domain_id, edge_sym_ids, include_target_matches=True
+            )
+        else:
+            visible_edges = repo.list_visible_ast_edges(principal, domain_id)
         focus_file_rec = visible_files.get(focus_symbol.file_id)
         focus_repo_name = focus_file_rec.repo_name if focus_file_rec is not None else None
 

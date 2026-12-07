@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -247,6 +247,92 @@ class BoundGraphPgMixin:
         except Exception as exc:
             logger.warning(
                 "PG17 ast_edges query failed for domain '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            return []
+
+    def _query_pg_ast_edges_for_symbols(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        source_symbol_ids: Sequence[UUID],
+        *,
+        edge_kinds: Sequence[str] | None = None,
+        include_target_matches: bool = False,
+    ) -> list[ASTEdgeRecord]:
+        clean_ids = list(dict.fromkeys(UUID(str(sid)) for sid in source_symbol_ids))
+        if not clean_ids:
+            return []
+        clean_kinds = [str(k).strip() for k in (edge_kinds or ()) if str(k).strip()]
+        kind_clause = "AND edge_kind = ANY(%s::text[])" if clean_kinds else ""
+        cols = (
+            "edge_id, domain_id, source_symbol_id, target_qualified_name, "
+            "target_symbol_id, edge_kind, allowed_scopes, "
+            "target_repo_qualified_id, is_cross_repo"
+        )
+        if include_target_matches:
+            sql = f"""
+                SELECT {cols}
+                FROM ast_edges
+                WHERE domain_id = %s
+                  AND source_symbol_id = ANY(%s::uuid[])
+                  {kind_clause}
+                UNION
+                SELECT {cols}
+                FROM ast_edges
+                WHERE domain_id = %s
+                  AND target_symbol_id = ANY(%s::uuid[])
+                  {kind_clause}
+            """
+            params: tuple[Any, ...] = (
+                (domain_id, clean_ids, clean_kinds, domain_id, clean_ids, clean_kinds)
+                if clean_kinds
+                else (domain_id, clean_ids, domain_id, clean_ids)
+            )
+        else:
+            sql = f"""
+                SELECT {cols}
+                FROM ast_edges
+                WHERE domain_id = %s
+                  AND source_symbol_id = ANY(%s::uuid[])
+                  {kind_clause}
+            """
+            params = (domain_id, clean_ids, clean_kinds) if clean_kinds else (domain_id, clean_ids)
+        try:
+            with self._pg_tx(principal) as conn:
+                rows = conn.execute(sql, params).fetchall()
+            return [
+                ASTEdgeRecord(
+                    edge_id=UUID(str(r[0])),
+                    domain_id=str(r[1]),
+                    source_symbol_id=UUID(str(r[2])),
+                    target_qualified_name=str(r[3]),
+                    target_symbol_id=UUID(str(r[4])) if r[4] is not None else None,
+                    edge_kind=str(r[5]),
+                    allowed_scopes=[str(s) for s in r[6]]
+                    if isinstance(r[6], (list, tuple))
+                    else [],
+                    target_repo_qualified_id=str(r[7]) if r[7] is not None else None,
+                    is_cross_repo=bool(r[8]),
+                    tenant_id=principal.tenant_id,
+                )
+                for r in rows
+            ]
+        except psycopg.Error as exc:
+            logger.warning(
+                "PG17 filtered ast_edges query failed for domain '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            raise RepositoryQueryError(
+                f"PG17 filtered ast_edges query failed for domain '{domain_id}': {exc}"
+            ) from exc
+        except Exception as exc:
+            logger.warning(
+                "PG17 filtered ast_edges query failed for domain '%s' (%s): %s",
                 domain_id,
                 type(exc).__name__,
                 exc,
@@ -695,6 +781,40 @@ class BoundGraphPgMixin:
         pg_edges = self._query_pg_ast_edges(principal, domain_id)
         self._edges_cache[inst_cache_key] = pg_edges
         return list(pg_edges)
+
+    def list_visible_ast_edges_for_symbols(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        source_symbol_ids: Sequence[UUID],
+        *,
+        edge_kinds: Sequence[str] | None = None,
+        include_target_matches: bool = False,
+    ) -> list[ASTEdgeRecord]:
+        """Fetches ast_edges only for specific source (and optionally target) symbol_ids."""
+        clean_ids = list(dict.fromkeys(UUID(str(sid)) for sid in source_symbol_ids))
+        if not clean_ids:
+            return []
+        kind_set = {str(k).strip() for k in (edge_kinds or ()) if str(k).strip()}
+        if not self._use_pg17() and hasattr(self._repo, "list_visible_ast_edges"):
+            id_set = set(clean_ids)
+            all_mem = self.list_visible_ast_edges(principal, domain_id)
+            return [
+                e
+                for e in all_mem
+                if (
+                    e.source_symbol_id in id_set
+                    or (include_target_matches and e.target_symbol_id in id_set)
+                )
+                and (not kind_set or e.edge_kind in kind_set)
+            ]
+        return self._query_pg_ast_edges_for_symbols(
+            principal,
+            domain_id,
+            clean_ids,
+            edge_kinds=list(kind_set) or None,
+            include_target_matches=include_target_matches,
+        )
 
     def list_visible_doc_chunks(
         self,

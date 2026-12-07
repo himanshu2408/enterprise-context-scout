@@ -119,32 +119,33 @@ def isolated_quant_pg_tenant(settings: ScoutSettings) -> Generator[UUID, None, N
             ),
         ),
     ]
+    prepared_chunks = [
+        DocChunkRecord(
+            chunk_id=uuid4(),
+            tenant_id=iso_tid,
+            domain_id="quant_research_scout",
+            doc_id=doc_id,
+            doc_title=title,
+            source_uri=f"https://arxiv.org/abs/{doc_id.split(':', 1)[-1]}",
+            market_scope=market,
+            published_date=date(2026, 1, 15),
+            authority_weight=1.0,
+            section_heading=sec,
+            contextual_header=f"Quant Seed [{market.value}]",
+            verbatim_content=body,
+            metadata_json={},
+            allowed_scopes=["public_quant"],
+            embedding=embedder.embed_text(f"{title} {sec} {body}", is_query=False),
+        )
+        for doc_id, title, market, sec, body in seed_rows
+    ]
     try:
         with (
             RLSConnectionManager(settings.db_app_url, use_pool=False) as mgr,
             mgr.scoped_transaction(seed_principal, enable_hnsw_iterative_scan=False) as conn,
         ):
-            for doc_id, title, market, sec, body in seed_rows:
-                repo.insert_doc_chunk(
-                    conn,
-                    DocChunkRecord(
-                        chunk_id=uuid4(),
-                        tenant_id=iso_tid,
-                        domain_id="quant_research_scout",
-                        doc_id=doc_id,
-                        doc_title=title,
-                        source_uri=f"https://arxiv.org/abs/{doc_id.split(':', 1)[-1]}",
-                        market_scope=market,
-                        published_date=date(2026, 1, 15),
-                        authority_weight=1.0,
-                        section_heading=sec,
-                        contextual_header=f"Quant Seed [{market.value}]",
-                        verbatim_content=body,
-                        metadata_json={},
-                        allowed_scopes=["public_quant"],
-                        embedding=embedder.embed_text(f"{title} {sec} {body}", is_query=False),
-                    ),
-                )
+            for chunk in prepared_chunks:
+                repo.insert_doc_chunk(conn, chunk)
         yield iso_tid
     finally:
         with psycopg.connect(settings.db_admin_url) as admin_conn:
@@ -401,12 +402,15 @@ def test_postgres_doc_chunks_persisted_and_3way_rrf_retrieval(
     ]
 
     embedder = get_embedding_provider(dimensions=768)
+    pre_embedded = [
+        (market, query_str, embedder.embed_text(query_str, is_query=True))
+        for market, query_str in test_queries
+    ]
     with (
         RLSConnectionManager(settings.db_app_url, use_pool=False) as mgr,
         mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=True) as conn,
     ):
-        for market, query_str in test_queries:
-            query_emb = embedder.embed_text(query_str, is_query=True)
+        for market, query_str, query_emb in pre_embedded:
             hits = repo.search_doc_chunks_hybrid_rrf(
                 conn=conn,
                 domain_id="quant_research_scout",

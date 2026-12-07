@@ -24,6 +24,11 @@ import httpx
 import yaml
 
 from context_scout.config import ModelGovernancePolicy, ScoutSettings
+from context_scout.retrieval.rerank_utils import (
+    format_reranker_pair,
+    gpu_lock_for_device,
+    resolve_reranker_max_length,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -819,9 +824,15 @@ class VLLMRerankerProvider:
 class SentenceTransformersRerankerProvider:
     """Local PyTorch/MPS/CUDA SentenceTransformers CrossEncoder reranker provider."""
 
-    def __init__(self, *, model_id: str = DEFAULT_RERANKER_MODEL) -> None:
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_RERANKER_MODEL,
+        max_length: int | None = None,
+    ) -> None:
         self._spec = resolve_reranker_model_spec(model_id)
         self._model_id = model_id.strip()
+        self._max_length = resolve_reranker_max_length(self._spec.max_length, max_length)
 
     @property
     def model_id(self) -> str:
@@ -832,7 +843,7 @@ class SentenceTransformersRerankerProvider:
         return "sentence-transformers"
 
     def _get_model(self) -> Any:
-        eff_max_len = min(self._spec.max_length, 1024)
+        eff_max_len = self._max_length
         cache_key = (self._model_id, eff_max_len)
         with _CROSS_ENCODER_LOCK:
             cached = _CROSS_ENCODER_CACHE.get(cache_key)
@@ -849,12 +860,15 @@ class SentenceTransformersRerankerProvider:
             model_kwargs = {"dtype": torch.float16} if device in {"mps", "cuda"} else None
             model = CrossEncoder(
                 self._model_id,
-                device=device,
+                device="cpu",
                 max_length=eff_max_len,
                 trust_remote_code=False,
                 activation_fn=torch.nn.Identity(),
                 model_kwargs=model_kwargs,
             )
+            if device in {"mps", "cuda"}:
+                with gpu_lock_for_device(device):
+                    model.to(device)
             _CROSS_ENCODER_CACHE[cache_key] = model
             return model
 
@@ -862,29 +876,44 @@ class SentenceTransformersRerankerProvider:
         docs = [str(d) for d in documents]
         if not docs:
             return []
-        formatted = (
-            f"<Instruct>: {self._spec.default_instruction}\n<Query>: {query}"
-            if self._spec.supports_instruction and self._spec.default_instruction
-            else query
+        is_qwen3 = self._spec.family == "Qwen3-Reranker" or (
+            self._spec.supports_instruction and bool(self._spec.default_instruction)
         )
+        pairs = [
+            format_reranker_pair(
+                query,
+                doc,
+                is_qwen3=is_qwen3,
+                instruction=self._spec.default_instruction,
+            )
+            for doc in docs
+        ]
         model = self._get_model()
-        pairs = [(formatted, doc) for doc in docs]
         indexed_pairs = sorted(enumerate(pairs), key=lambda item: len(item[1][1]))
         sorted_pairs = [p for _, p in indexed_pairs]
-        try:
-            sorted_preds = model.predict(sorted_pairs, batch_size=48, show_progress_bar=False)
-        except RuntimeError as exc:
-            err_l = str(exc).lower()
-            if "out of memory" in err_l or "mps" in err_l:
-                import torch
+        model_device = getattr(model, "device", None)
+        # Release the GPU mutual-exclusion lock between chunks so short query embeds
+        # are not starved by multi-second rerank passes under concurrent traffic.
+        sorted_preds: list[float] = []
+        chunk_size = 32
+        for start in range(0, len(sorted_pairs), chunk_size):
+            chunk = sorted_pairs[start : start + chunk_size]
+            with gpu_lock_for_device(model_device):
+                try:
+                    preds = model.predict(chunk, batch_size=chunk_size, show_progress_bar=False)
+                except RuntimeError as exc:
+                    err_l = str(exc).lower()
+                    if "out of memory" in err_l or "mps" in err_l:
+                        import torch
 
-                if hasattr(torch, "mps") and torch.backends.mps.is_available():
-                    torch.mps.empty_cache()
-                sorted_preds = model.predict(sorted_pairs, batch_size=8, show_progress_bar=False)
-            else:
-                raise
+                        if hasattr(torch, "mps") and torch.backends.mps.is_available():
+                            torch.mps.empty_cache()
+                        preds = model.predict(chunk, batch_size=8, show_progress_bar=False)
+                    else:
+                        raise
+            sorted_preds.extend(float(p) for p in list(preds))
         scores = [0.0] * len(docs)
-        for (orig_idx, _), pred in zip(indexed_pairs, list(sorted_preds), strict=True):
+        for (orig_idx, _), pred in zip(indexed_pairs, sorted_preds, strict=True):
             scores[orig_idx] = float(pred)
         if len(scores) != len(docs):
             raise ValueError(

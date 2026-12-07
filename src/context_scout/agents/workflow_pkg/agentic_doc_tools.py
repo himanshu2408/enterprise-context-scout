@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -173,11 +174,32 @@ _UNCLOSED_THOUGHT_TO_END_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _SAFE_META_LABEL_RE = re.compile(r"[^A-Za-z0-9_.\- :/|]+")
-
-_DOMAIN_SOURCE_TYPES_CACHE: OrderedDict[tuple[str, str, tuple[str, ...]], tuple[str, ...]] = (
-    OrderedDict()
+_MULTI_DOC_CUE_RE = re.compile(
+    r"(?<![\w-])(?:"
+    r"all\s+(?:the\s+)?[a-z]{3,}|every\s+[a-z]{3,}|each\s+(?:of\s+the\s+)?[a-z]{3,}|"
+    r"(?:complete|full|comprehensive)\s+list|list\s+(?:all|every|the\s+[a-z]{3,})|"
+    r"summarize\s+all|compare|comparison|differences?\s+between|"
+    r"across\s+(?:all|multiple|both|the)|how\s+many|total\s+number"
+    r")(?![\w-])",
+    re.IGNORECASE,
 )
-_MAX_SOURCE_CACHE_ENTRIES = 128
+
+_DOMAIN_SOURCE_TYPES_CACHE: OrderedDict[
+    tuple[str, str, frozenset[str], bool], tuple[float, tuple[str, ...]]
+] = OrderedDict()
+_MAX_SOURCE_CACHE_ENTRIES = 256
+_SOURCE_CACHE_TTL_SECONDS = 300.0
+
+
+def clear_domain_source_types_cache() -> None:
+    """Clears cached domain source_type discovery entries (for tests/re-ingest)."""
+    _DOMAIN_SOURCE_TYPES_CACHE.clear()
+
+
+def detect_multi_doc_cues(query: str) -> bool:
+    """Detects deterministic multi-document enumeration/comparison/aggregation cues."""
+    return bool(query and _MULTI_DOC_CUE_RE.search(query))
+
 
 FollowUpToolKind = Literal["hybrid", "lexical", "doc_window", "read_full_doc"]
 
@@ -386,6 +408,7 @@ def build_syntactic_query_probes(query: str) -> QueryProbePlan:
         exact_terms=tuple(dict.fromkeys(exact_terms)),
         phrase_queries=tuple(dict.fromkeys(phrases))[:4],
         websearch_probes=tuple(dict.fromkeys(p for p in probes if p.strip()))[:5],
+        multi_doc_enumeration=detect_multi_doc_cues(q),
     )
 
 
@@ -393,17 +416,24 @@ def resolve_domain_source_types(
     repo: Any,
     principal: PrincipalContext,
     domain_id: str,
+    *,
+    include_stale: bool = False,
 ) -> tuple[str, ...]:
-    """Queries DISTINCT source_type values visible in domain_id under RLS (cached per domain)."""
+    """Queries DISTINCT source_type values visible in domain_id under RLS (TTL+LRU cached)."""
     cache_key = (
         str(principal.tenant_id),
         domain_id,
-        tuple(sorted(principal.allowed_scopes)),
+        frozenset(principal.allowed_scopes),
+        bool(include_stale),
     )
+    now = time.monotonic()
     cached = _DOMAIN_SOURCE_TYPES_CACHE.get(cache_key)
     if cached is not None:
-        _DOMAIN_SOURCE_TYPES_CACHE.move_to_end(cache_key)
-        return cached
+        ts, vals = cached
+        if (now - ts) < _SOURCE_CACHE_TTL_SECONDS:
+            _DOMAIN_SOURCE_TYPES_CACHE.move_to_end(cache_key)
+            return vals
+        _DOMAIN_SOURCE_TYPES_CACHE.pop(cache_key, None)
 
     discovered: list[str] = []
     try:
@@ -418,7 +448,7 @@ def resolve_domain_source_types(
 
             pg_repo = PostgresRLSRepository()
             timeout_ms = max(
-                100,
+                10_000,
                 int(getattr(getattr(repo, "settings", None), "query_statement_timeout_ms", 5000)),
             )
             with repo.connection_manager.scoped_transaction(principal) as conn:
@@ -426,7 +456,9 @@ def resolve_domain_source_types(
                     "SELECT set_config('statement_timeout', %s, true);",
                     (f"{timeout_ms}ms",),
                 )
-                discovered = pg_repo.list_distinct_doc_source_types(conn, domain_id)
+                discovered = pg_repo.list_distinct_doc_source_types(
+                    conn, domain_id, include_stale=include_stale
+                )
         elif not discovered and hasattr(repo, "list_visible_doc_chunks"):
             chunks = repo.list_visible_doc_chunks(principal, domain_id)
             discovered = sorted(
@@ -447,7 +479,7 @@ def resolve_domain_source_types(
 
     result = tuple(dict.fromkeys(s for s in discovered if s))
     if result:
-        _DOMAIN_SOURCE_TYPES_CACHE[cache_key] = result
+        _DOMAIN_SOURCE_TYPES_CACHE[cache_key] = (now, result)
         while len(_DOMAIN_SOURCE_TYPES_CACHE) > _MAX_SOURCE_CACHE_ENTRIES:
             _DOMAIN_SOURCE_TYPES_CACHE.popitem(last=False)
     return result
@@ -733,7 +765,7 @@ def plan_hop1_probes_with_llm(
 
     pub_after = parse_date_candidate(data.get("published_after"))
     pub_before = parse_date_candidate(data.get("published_before"))
-    multi_enum = bool(data.get("multi_doc_enumeration", False))
+    multi_enum = bool(data.get("multi_doc_enumeration", False)) or base.multi_doc_enumeration
 
     merged_probes = list(dict.fromkeys([base.full_query, *lex_list, *base.websearch_probes]))[:6]
     merged_exact = list(dict.fromkeys([*lex_list, *base.exact_terms]))[:10]
@@ -1033,6 +1065,7 @@ def call_repo_candidate_pool(
     published_after: date | None = None,
     published_before: date | None = None,
     title_query: str | None = None,
+    title_boost_query: str | None = None,
 ) -> list[tuple[DocChunkRecord, float, int]]:
     """Calls repo.fetch_agentic_candidate_pool using capability inspection (zero class checks)."""
     fn = repo.fetch_agentic_candidate_pool
@@ -1051,6 +1084,8 @@ def call_repo_candidate_pool(
             kwargs["published_before"] = published_before
         if title_query:
             kwargs["title_query"] = title_query
+        if title_boost_query and "title_boost_query" in sig.parameters:
+            kwargs["title_boost_query"] = title_boost_query
 
     rows: list[tuple[DocChunkRecord, float, int]] = list(
         fn(principal, domain_id, query_embedding, list(websearch_probes), **kwargs)

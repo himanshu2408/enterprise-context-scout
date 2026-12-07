@@ -615,7 +615,15 @@ def test_qwen38_and_qwen35_registry_byo_mlx_routing_and_think_stripping() -> Non
     prev_mlx = sys.modules.get("mlx_lm")
     sys.modules["mlx_lm"] = fake_mlx
     try:
-        with patch.object(client, "_get_or_load_mlx_model", side_effect=_fake_get_or_load):
+        from contextlib import nullcontext
+
+        with (
+            patch(
+                "context_scout.tuning.train_mlx_lora.GPUMutualExclusionLock",
+                return_value=nullcontext(),
+            ),
+            patch.object(client, "_get_or_load_mlx_model", side_effect=_fake_get_or_load),
+        ):
             client._call_in_process_mlx("Hello", domain_id="bench_redwood_512k")
     finally:
         if had_prev_mlx and prev_mlx is not None:

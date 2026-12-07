@@ -7,7 +7,7 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Final
+from typing import Any, Final
 
 from context_scout.agents.conflict_detector import ConflictDetector
 from context_scout.agents.intent_router import (
@@ -246,6 +246,28 @@ def _build_server_side_effects(
         )
 
     return items
+
+
+def fetch_slice_ast_edges(
+    bound_repo: Any,
+    principal: Any,
+    domain_id: str,
+    hydrated_slices: Sequence[VerbatimCodeSlice],
+    visible_symbols: Sequence[ASTSymbolRecord],
+) -> list[ASTEdgeRecord]:
+    """Fetches AST edges scoped to hydrated_slices[:12] symbols via indexed lookup."""
+    if hasattr(bound_repo, "list_visible_ast_edges_for_symbols"):
+        sl_q = {s.qualified_symbol for s in hydrated_slices[:12] if s.qualified_symbol}
+        sl_short = {q.rsplit(".", 1)[-1] for q in sl_q}
+        sl_sym_ids = [
+            sym.symbol_id
+            for sym in visible_symbols
+            if sym.qualified_name in sl_q
+            or (sym.bare_name and sym.bare_name in sl_short)
+            or sym.qualified_name.rsplit(".", 1)[-1] in sl_short
+        ]
+        return list(bound_repo.list_visible_ast_edges_for_symbols(principal, domain_id, sl_sym_ids))
+    return list(bound_repo.list_visible_ast_edges(principal, domain_id))
 
 
 def _build_architecture_mermaid(
