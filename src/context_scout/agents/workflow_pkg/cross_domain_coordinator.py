@@ -753,9 +753,8 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
         )
         fed_llm_verified_sufficient = (
             fed_brief_mode in fed_live_modes
-            and fed_raw_verdict == "sufficient"
+            and fed_raw_verdict in ("sufficient", "partial")
             and fed_cits_verified
-            and not fed_floor_failed
         )
         if (
             fed_facets

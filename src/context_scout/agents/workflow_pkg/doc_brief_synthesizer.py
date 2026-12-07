@@ -245,16 +245,33 @@ class DocBriefSynthesizerMixin:
             "You are a local domain knowledge scout. Return only a valid JSON object "
             f"conforming to DomainKnowledgeBrief schema with keys: {schema_fields}."
         )
+        repair_suffix = (
+            "\n\nCRITICAL FORMAT REPAIR: Output ONLY a single valid JSON object "
+            "starting with '{' and ending with '}'. Zero <thought> blocks, zero "
+            "markdown fences, zero prose."
+        )
         if self.llm_backend is not None and self.llm_backend is not cast(Any, self):
             content = self.llm_backend.complete(
                 prompt=user_prompt,
                 domain_id=domain_id,
                 system_instruction=sys_msg,
-                max_tokens=1536,
+                max_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
                 principal=principal,
                 priority=priority,
             )
             parsed_spi = _parse_gemma4_domain_knowledge_brief(content, domain_id=domain_id)
+            if parsed_spi is None:
+                repaired_content = self.llm_backend.complete(
+                    prompt=f"{user_prompt}{repair_suffix}",
+                    domain_id=domain_id,
+                    system_instruction=sys_msg,
+                    max_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
+                    principal=principal,
+                    priority=priority,
+                )
+                parsed_spi = _parse_gemma4_domain_knowledge_brief(
+                    repaired_content, domain_id=domain_id
+                )
             if parsed_spi is None:
                 raise ValueError("Invalid DomainKnowledgeBrief JSON from LLMBackendSPI")
             return parsed_spi
@@ -263,35 +280,38 @@ class DocBriefSynthesizerMixin:
             domain_id, principal=principal
         )
         model_name = decision.lora_request if (uses_lora and decision.lora_request) else base_model
-        payload = {
-            "model": model_name,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a local domain knowledge scout. Return only a valid JSON object "
-                        f"conforming to DomainKnowledgeBrief schema with keys: {schema_fields}."
-                    ),
+
+        def _post_chat_completion(prompt_text: str) -> DomainKnowledgeBrief | None:
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": prompt_text},
+                ],
+                "temperature": 0.0,
+                "max_tokens": BRIEF_SYNTHESIS_MAX_TOKENS,
+            }
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.endpoint_url}/chat/completions",
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "ContextScout-LocalGemma",
                 },
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.0,
-            "max_tokens": 1536,
-        }
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.endpoint_url}/chat/completions",
-            data=data,
-            headers={"Content-Type": "application/json", "User-Agent": "ContextScout-LocalGemma"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-            content = str(body["choices"][0]["message"]["content"])
-            parsed = _parse_gemma4_domain_knowledge_brief(content, domain_id=domain_id)
-            if parsed is None:
-                raise ValueError("Invalid DomainKnowledgeBrief JSON from MLX server")
-            return parsed
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                raw_content = str(body["choices"][0]["message"]["content"])
+                return _parse_gemma4_domain_knowledge_brief(raw_content, domain_id=domain_id)
+
+        parsed = _post_chat_completion(user_prompt)
+        if parsed is None:
+            parsed = _post_chat_completion(f"{user_prompt}{repair_suffix}")
+        if parsed is None:
+            raise ValueError("Invalid DomainKnowledgeBrief JSON from MLX server")
+        return parsed
 
     @staticmethod
     def _extract_verified_doc_citations(

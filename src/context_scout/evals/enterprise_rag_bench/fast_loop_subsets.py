@@ -456,11 +456,20 @@ def resolve_prompt_fed_doc_ids(
     cached_entry: CachedLayerAEntry | None,
     *,
     multi_doc_mode: bool,
+    single_max_docs: int = 10,
+    model_id: str | None = None,
 ) -> list[str] | None:
-    """Returns distinct doc_ids actually fed into synthesis (top 5 single-doc, top 16 multi-doc)."""
+    """Returns distinct doc_ids fed into synthesis (budget-aligned single-doc, top 16 multi-doc)."""
     if cached_entry is None:
         return None
-    max_docs = 16 if multi_doc_mode else 5
+    eff_single = single_max_docs
+    if model_id is not None:
+        from context_scout.agents.workflow_pkg.doc_brief_synthesizer import (
+            _single_doc_hydration_budget,
+        )
+
+        eff_single = _single_doc_hydration_budget(model_id)[0]
+    max_docs = 16 if multi_doc_mode else max(1, int(eff_single))
     out: list[str] = []
     seen: set[str] = set()
     for chk in cached_entry.chunks:

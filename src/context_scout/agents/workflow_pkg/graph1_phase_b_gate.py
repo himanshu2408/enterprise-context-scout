@@ -549,7 +549,6 @@ class Graph1GateMixin:
             and raw_brief_verdict in ("sufficient", "partial")
             and bool(supporting_doc_citations)
             and final_report.citations_verified_100_pct
-            and not floor_failed
         )
         if (
             pack_facets
@@ -589,12 +588,12 @@ class Graph1GateMixin:
             )
         if (
             (not final_report.passed and not retrieval_gate_overridden)
-            or floor_failed
+            or (floor_failed and not llm_verified_sufficient)
             or effective_sufficiency == "insufficient"
         ):
-            if not final_report.passed:
+            if not final_report.passed and not retrieval_gate_overridden:
                 fail_reason = final_report.bounce_back_feedback or "Pre-Flight validation failed"
-            elif floor_failed:
+            elif floor_failed and not llm_verified_sufficient:
                 fail_reason = (
                     f"Calibrated retrieval relevance {calibrated_retrieval_score:.3f} is below "
                     f"floor {CALIBRATED_RELEVANCE_FLOOR:.2f} in '{domain_id}'. "
@@ -608,7 +607,10 @@ class Graph1GateMixin:
                 )
             diag_rrf = (
                 0.0
-                if (floor_failed or effective_sufficiency == "insufficient")
+                if (
+                    (floor_failed and not llm_verified_sufficient)
+                    or effective_sufficiency == "insufficient"
+                )
                 else final_report.normalized_rrf_score
             )
             diag_confidences = _compute_stage_confidences(

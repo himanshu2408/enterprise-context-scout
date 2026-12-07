@@ -1,13 +1,14 @@
 """Core Pydantic v2 contracts and deterministic scoring validators."""
 
 import json
+import logging
 import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Final, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from context_scout.config import (
     ClaimVerificationPolicy,
@@ -18,6 +19,7 @@ from context_scout.config import (
 )
 
 DEFAULT_TENANT_ID: Final[UUID] = UUID("00000000-0000-0000-0000-000000000001")
+logger = logging.getLogger(__name__)
 
 
 class RoleType(StrEnum):
@@ -399,57 +401,73 @@ def parse_domain_knowledge_brief_json(
     domain_id: str | None = None,
     normalize_scalars: bool = True,
 ) -> tuple[DomainKnowledgeBrief | None, bool]:
-    """Parses DomainKnowledgeBrief JSON with raw_decode; returns (brief, strict_raw_valid)."""
-    cleaned = raw_text.replace("<turn|>", "").replace("<eos>", "").strip()
+    """Parses final valid DomainKnowledgeBrief JSON; returns (brief, strict_raw_valid)."""
+    cleaned = re.sub(r"<\|channel>thought.*?<channel\|>", "", raw_text, flags=re.DOTALL)
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = cleaned.replace("<turn|>", "").replace("<eos>", "").strip()
     cleaned = re.sub(r"```(?:json)?\s*\n?(.*?)```", r"\1", cleaned, flags=re.DOTALL).strip()
-    first_brace = cleaned.find("{")
-    if first_brace == -1:
+    decoder = json.JSONDecoder(strict=False)
+    dict_candidates: list[dict[str, Any]] = []
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        pos = cleaned.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            parsed, end_offset = decoder.raw_decode(cleaned[pos:])
+            if isinstance(parsed, dict):
+                dict_candidates.append(parsed)
+            idx = pos + max(1, end_offset)
+        except json.JSONDecodeError:
+            idx = pos + 1
+    if not dict_candidates:
         return None, False
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(cleaned[first_brace:])
-    except json.JSONDecodeError:
+
+    for cand in reversed(dict_candidates):
+        try:
+            return DomainKnowledgeBrief.model_validate(cand), True
+        except (ValidationError, TypeError, ValueError) as exc:
+            logger.debug("Brief strict validation skipped (%s)", type(exc).__name__)
+            continue
+    if not normalize_scalars:
         return None, False
-    if not isinstance(obj, dict):
-        return None, False
 
-    try:
-        return DomainKnowledgeBrief.model_validate(obj), True
-    except Exception:
-        if not normalize_scalars:
-            return None, False
+    for cand in reversed(dict_candidates):
+        normalized: dict[str, Any] = dict(cand)
+        if not normalized.get("domain_id") and domain_id:
+            normalized["domain_id"] = domain_id
 
-    normalized: dict[str, Any] = dict(obj)
-    if not normalized.get("domain_id") and domain_id:
-        normalized["domain_id"] = domain_id
+        raw_meta = normalized.get("structured_metadata")
+        if isinstance(raw_meta, dict):
+            clean_meta: dict[str, str | float | int | bool] = {}
+            for k, v in raw_meta.items():
+                key_s = str(k)
+                if isinstance(v, (str, float, int, bool)):
+                    clean_meta[key_s] = v
+                elif isinstance(v, (list, tuple)):
+                    clean_meta[key_s] = ", ".join(str(item) for item in v if item is not None)
+            normalized["structured_metadata"] = clean_meta
 
-    raw_meta = normalized.get("structured_metadata")
-    if isinstance(raw_meta, dict):
-        clean_meta: dict[str, str | float | int | bool] = {}
-        for k, v in raw_meta.items():
-            key_s = str(k)
-            if isinstance(v, (str, float, int, bool)):
-                clean_meta[key_s] = v
-            elif isinstance(v, (list, tuple)):
-                clean_meta[key_s] = ", ".join(str(item) for item in v if item is not None)
-        normalized["structured_metadata"] = clean_meta
+        raw_cits = normalized.get("verified_citations")
+        if isinstance(raw_cits, list):
+            clean_cits: list[Any] = []
+            for vc in raw_cits:
+                if isinstance(vc, dict):
+                    vc_copy = dict(vc)
+                    if not vc_copy.get("version"):
+                        vc_copy["version"] = "1.0"
+                    clean_cits.append(vc_copy)
+                else:
+                    clean_cits.append(vc)
+            normalized["verified_citations"] = clean_cits
 
-    raw_cits = normalized.get("verified_citations")
-    if isinstance(raw_cits, list):
-        clean_cits: list[Any] = []
-        for vc in raw_cits:
-            if isinstance(vc, dict):
-                vc_copy = dict(vc)
-                if not vc_copy.get("version"):
-                    vc_copy["version"] = "1.0"
-                clean_cits.append(vc_copy)
-            else:
-                clean_cits.append(vc)
-        normalized["verified_citations"] = clean_cits
-
-    try:
-        return DomainKnowledgeBrief.model_validate(normalized), False
-    except Exception:
-        return None, False
+        try:
+            return DomainKnowledgeBrief.model_validate(normalized), False
+        except (ValidationError, TypeError, ValueError) as exc:
+            logger.debug("Brief normalized validation skipped (%s)", type(exc).__name__)
+            continue
+    return None, False
 
 
 class MissingItemRecord(BaseModel):
