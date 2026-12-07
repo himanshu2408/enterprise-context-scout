@@ -22,8 +22,6 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     FollowUpSearchAction,
     analyze_gaps_with_llm,
     build_syntactic_query_probes,
-    call_repo_candidate_pool,
-    call_repo_lexical_exact,
     extract_grammatical_content_tokens,
     plan_hop1_probes_with_llm,
     resolve_domain_source_types,
@@ -37,6 +35,16 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
 from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     extract_effective_doc_date as extract_effective_doc_date,
 )
+from context_scout.agents.workflow_pkg.agentic_tool_dispatch import (
+    FOLLOWUP_RERANK_POOL_CAP,
+    build_deterministic_followup_actions,
+    call_repo_candidate_pool,
+    call_repo_lexical_exact,
+    dispatch_followup_action,
+    evaluate_hop_confidence,
+    find_dangling_cross_refs,
+    score_hop_candidates_query_conditioned,
+)
 from context_scout.db.schema import DocChunkRecord
 from context_scout.schemas.contracts import PrincipalContext, compute_normalized_rrf
 
@@ -44,11 +52,11 @@ logger = logging.getLogger(__name__)
 
 # Standard Reciprocal Rank Fusion constant (Cormack et al., SIGIR 2009)
 _RRF_K = 60
-_HOP1_RRF_POOL_SIZE = 200
-_HOP1_RERANK_POOL_CAP = 180
+_HOP1_RRF_POOL_SIZE = 220
+_HOP1_RERANK_POOL_CAP = 200
 _EXACT_PIN_MAX_SLOTS = 24
 _SOURCE_RESERVE_CAP = 4
-_FOLLOWUP_RERANK_POOL_CAP = 72
+_FOLLOWUP_RERANK_POOL_CAP = FOLLOWUP_RERANK_POOL_CAP
 _MAX_HYDRATED_CHUNKS_PER_DOC = 3
 _EXACT_ID_TOKEN_RE = re.compile(
     r"\b(?:[A-Z]{2,8}-\d{1,6}|[A-Za-z]+[-_][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|"
@@ -110,6 +118,8 @@ class AgenticRetrievalResult:
     gap_failures: int = 0
     reranker_failures: int = 0
     injection_blocks: int = 0
+    llm_escalated: bool = False
+    confidence_gate_reason: str = ""
 
 
 def build_query_probes(query: str) -> QueryProbePlan:
@@ -130,6 +140,7 @@ class AgenticDocRetriever:
         llm_complete_fn: Callable[[str, int], str] | None = None,
         max_hops: int = 3,
         rerank_pool_cap: int | None = None,
+        confidence_gated: bool | None = None,
     ) -> None:
         self.repo = getattr(repo, "_repo", repo)
         self.reranker = reranker
@@ -138,6 +149,9 @@ class AgenticDocRetriever:
         self.llm_complete_fn = llm_complete_fn
         self.max_hops = max(1, min(int(max_hops), 3))
         self.rerank_pool_cap = _resolve_hop1_rerank_cap(rerank_pool_cap)
+        self.confidence_gated = (
+            (reranker is not None) if confidence_gated is None else bool(confidence_gated)
+        )
 
     def _safe_embed_many(
         self, texts: Sequence[str], cache: dict[str, list[float]]
@@ -292,6 +306,7 @@ class AgenticDocRetriever:
         action: FollowUpSearchAction,
         principal: PrincipalContext,
         domain_id: str,
+        primary_query: str,
         base_vec: list[float] | None,
         emb_cache: dict[str, list[float]],
         chunk_pool: dict[UUID, DocChunkRecord],
@@ -299,160 +314,21 @@ class AgenticDocRetriever:
         cos_by_id: dict[UUID, float],
         fts_rank_by_id: dict[UUID, int],
     ) -> list[DocChunkRecord]:
-        discovered: list[DocChunkRecord] = []
-        if action.tool == "read_full_doc" and action.doc_id:
-            known_doc_ids = {c.doc_id for c in chunk_pool.values()}
-            if action.doc_id not in known_doc_ids:
-                logger.warning(
-                    "Ignored read_full_doc request for doc_id=%r absent from candidate pool.",
-                    action.doc_id,
-                )
-                return []
-            if hasattr(self.repo, "fetch_full_documents_by_ids"):
-                by_doc = self.repo.fetch_full_documents_by_ids(
-                    principal,
-                    domain_id,
-                    [action.doc_id],
-                    max_chunks_per_doc=24,
-                )
-                for wc in by_doc.get(action.doc_id, ()):
-                    chunk_pool[wc.chunk_id] = wc
-                    discovered.append(wc)
-            elif hasattr(self.repo, "fetch_doc_chunk_windows"):
-                for wc in self.repo.fetch_doc_chunk_windows(
-                    principal,
-                    domain_id,
-                    [(action.doc_id, 0)],
-                    window_radius=12,
-                    max_chunks_per_doc=24,
-                ):
-                    chunk_pool[wc.chunk_id] = wc
-                    discovered.append(wc)
-            return discovered
-
-        if action.tool == "doc_window" and action.doc_id:
-            known_doc_ids = {c.doc_id for c in chunk_pool.values()}
-            if action.doc_id not in known_doc_ids:
-                logger.warning(
-                    "Ignored doc_window request for doc_id=%r absent from candidate pool.",
-                    action.doc_id,
-                )
-                return []
-            anchor_chunk = cur_top_map.get(action.doc_id) or next(
-                (c for c in chunk_pool.values() if c.doc_id == action.doc_id),
-                None,
-            )
-            eff_center_ord = (
-                action.center_ordinal
-                if action.center_ordinal is not None
-                else (anchor_chunk.chunk_ordinal if anchor_chunk is not None else 0)
-            )
-            if hasattr(self.repo, "fetch_doc_chunk_windows"):
-                for wc in self.repo.fetch_doc_chunk_windows(
-                    principal,
-                    domain_id,
-                    [(action.doc_id, eff_center_ord)],
-                    window_radius=2,
-                    max_chunks_per_doc=4,
-                ):
-                    chunk_pool[wc.chunk_id] = wc
-                    discovered.append(wc)
-            return discovered
-
-        if action.tool == "hybrid" and hasattr(self.repo, "fetch_agentic_candidate_pool"):
-            sub_vec = self._safe_embed(action.query, emb_cache) or base_vec
-            if sub_vec:
-                sub_plan = build_syntactic_query_probes(action.query)
-                rows: list[tuple[DocChunkRecord, float, int]] = []
-                try:
-                    rows = call_repo_candidate_pool(
-                        self.repo,
-                        principal,
-                        domain_id,
-                        sub_vec,
-                        sub_plan.websearch_probes,
-                        vec_limit=120,
-                        per_probe_limit=40,
-                        source_types=action.source_types or None,
-                        published_after=action.published_after,
-                        published_before=action.published_before,
-                        title_query=action.title_query,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "AgenticDocRetriever hybrid follow-up failed (%s): %s; retrying unfiltered",
-                        type(exc).__name__,
-                        exc,
-                    )
-                    rows = []
-                if not rows and (action.source_types or action.title_query):
-                    try:
-                        rows = call_repo_candidate_pool(
-                            self.repo,
-                            principal,
-                            domain_id,
-                            sub_vec,
-                            sub_plan.websearch_probes,
-                            vec_limit=120,
-                            per_probe_limit=40,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "AgenticDocRetriever unfiltered hybrid follow-up failed (%s): %s",
-                            type(exc).__name__,
-                            exc,
-                        )
-                        rows = []
-                discovered.extend(
-                    self._merge_pool_rows(rows, chunk_pool, cos_by_id, fts_rank_by_id)
-                )
-                return discovered
-
-        if hasattr(self.repo, "search_doc_chunks_lexical_exact"):
-            terms = extract_grammatical_content_tokens(action.query) or (
-                [action.query] if action.query else []
-            )
-            try:
-                lex_hits = call_repo_lexical_exact(
-                    self.repo,
-                    principal,
-                    domain_id,
-                    terms,
-                    source_types=action.source_types or None,
-                    published_after=action.published_after,
-                    published_before=action.published_before,
-                    title_query=action.title_query,
-                    top_k=25,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "AgenticDocRetriever lexical follow-up failed (%s): %s",
-                    type(exc).__name__,
-                    exc,
-                )
-                lex_hits = []
-            if not lex_hits and (action.source_types or action.title_query) and terms:
-                try:
-                    lex_hits = call_repo_lexical_exact(
-                        self.repo,
-                        principal,
-                        domain_id,
-                        terms,
-                        top_k=25,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "AgenticDocRetriever unfiltered lexical follow-up failed (%s): %s",
-                        type(exc).__name__,
-                        exc,
-                    )
-                    lex_hits = []
-            for idx, c in enumerate(lex_hits, start=1):
-                chunk_pool[c.chunk_id] = c
-                prev = fts_rank_by_id.get(c.chunk_id, -1)
-                fts_rank_by_id[c.chunk_id] = idx if prev <= 0 else min(prev, idx)
-                discovered.append(c)
-        return discovered
+        return dispatch_followup_action(
+            repo=self.repo,
+            action=action,
+            principal=principal,
+            domain_id=domain_id,
+            primary_query=primary_query,
+            base_vec=base_vec,
+            safe_embed_fn=self._safe_embed,
+            emb_cache=emb_cache,
+            chunk_pool=chunk_pool,
+            cur_top_map=cur_top_map,
+            cos_by_id=cos_by_id,
+            fts_rank_by_id=fts_rank_by_id,
+            merge_pool_rows_fn=self._merge_pool_rows,
+        )
 
     def _hydrate_windows(
         self,
@@ -625,9 +501,10 @@ class AgenticDocRetriever:
         t0 = time.perf_counter()
         active_llm = llm_complete_fn if llm_complete_fn is not None else self.llm_complete_fn
         available_source_types = resolve_domain_source_types(self.repo, principal, domain_id)
+        planner_llm = None if self.confidence_gated else active_llm
         plan, planner_calls, planner_failures = plan_hop1_probes_with_llm(
             query,
-            active_llm,
+            planner_llm,
             available_source_types=available_source_types,
         )
         gap_calls = 0
@@ -665,8 +542,8 @@ class AgenticDocRetriever:
                         domain_id,
                         base_vec,
                         plan.websearch_probes,
-                        vec_limit=300,
-                        per_probe_limit=50,
+                        vec_limit=360,
+                        per_probe_limit=55,
                         title_boost_query=title_boost,
                     ),
                 )
@@ -716,8 +593,8 @@ class AgenticDocRetriever:
                         domain_id,
                         base_vec,
                         fp,
-                        vec_limit=150 if plan.source_types else 120,
-                        per_probe_limit=50 if plan.source_types else 40,
+                        vec_limit=100,
+                        per_probe_limit=35,
                         source_types=plan.source_types or None,
                         published_after=plan.published_after,
                         published_before=plan.published_before,
@@ -846,26 +723,47 @@ class AgenticDocRetriever:
                 per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
                 per_src_reserved[src_k] = per_src_reserved.get(src_k, 0) + 1
 
-        # Pass 2: Preserve up to 3 chunks/doc for top-10 RRF anchor docs (e.g. multi-chunk HubSpot)
+        # Pass 2: Preserve up to 3 chunks/doc for top-10 RRF anchors + 2nd chunk for >=3-hit docs
         top_rrf_docs: list[str] = []
+        pool_doc_counts: dict[str, int] = defaultdict(int)
+        for c in hop1_sorted_all:
+            pool_doc_counts[c.doc_id] += 1
+        top_multi_hit_docs: list[str] = []
         for c in hop1_rrf_pool:
-            if c.doc_id not in top_rrf_docs:
+            if c.doc_id not in top_rrf_docs and len(top_rrf_docs) < 10:
                 top_rrf_docs.append(c.doc_id)
-                if len(top_rrf_docs) >= 10:
-                    break
+            if (
+                pool_doc_counts.get(c.doc_id, 0) >= 3
+                and c.doc_id not in top_multi_hit_docs
+                and len(top_multi_hit_docs) < 25
+            ):
+                top_multi_hit_docs.append(c.doc_id)
         top_rrf_doc_set = set(top_rrf_docs)
+        top_multi_hit_set = set(top_multi_hit_docs)
         for c in hop1_rrf_pool:
             if len(scored_chunks) >= rerank_cap:
                 break
-            if c.chunk_id in scored_chunks or c.doc_id not in top_rrf_doc_set:
+            if c.chunk_id in scored_chunks:
                 continue
-            if per_doc_hop1.get(c.doc_id, 0) < 3:
+            max_allowed = (
+                3 if c.doc_id in top_rrf_doc_set else (2 if c.doc_id in top_multi_hit_set else 0)
+            )
+            if per_doc_hop1.get(c.doc_id, 0) < max_allowed:
                 scored_chunks[c.chunk_id] = c
                 per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
 
-        # Pass 3: Maximize unique-doc breadth across top-200 RRF pool (1 chunk/doc first),
-        # then fill any remaining budget with 2nd/3rd chunks per doc.
-        for max_per_doc in (1, 2, 3):
+        # Pass 3: Maximize unique-doc breadth across entire Hop-1 pool (1 best chunk/doc first)
+        for c in hop1_sorted_all:
+            if len(scored_chunks) >= rerank_cap:
+                break
+            if c.chunk_id in scored_chunks:
+                continue
+            if per_doc_hop1.get(c.doc_id, 0) < 1:
+                scored_chunks[c.chunk_id] = c
+                per_doc_hop1[c.doc_id] = 1
+
+        # Pass 4: Fill remaining budget up to 2..3 chunks/doc across top-200 RRF pool
+        for max_per_doc in (2, 3):
             for c in hop1_rrf_pool:
                 if len(scored_chunks) >= rerank_cap:
                     break
@@ -880,10 +778,21 @@ class AgenticDocRetriever:
         )
         if hop1_rr_fail:
             reranker_failures += 1
+            if self.confidence_gated and planner_calls == 0 and active_llm is not None:
+                plan, p_calls, p_fails = plan_hop1_probes_with_llm(
+                    query,
+                    active_llm,
+                    available_source_types=available_source_types,
+                )
+                planner_calls += p_calls
+                planner_failures += p_fails
 
+        seen_chunk_ids: set[UUID] = set(ce_probs.keys())
         hops_used = 1
         multi_doc_mode = plan.multi_doc_enumeration
         hop_discovered_docs: list[str] = []
+        llm_escalated = False
+        confidence_gate_reason = "un_gated" if not self.confidence_gated else ""
 
         def _current_ranked_docs() -> tuple[list[str], dict[str, DocChunkRecord], dict[str, float]]:
             rrf_now = self._compute_pool_rrf(list(chunk_pool.values()), cos_by_id, fts_rank_by_id)
@@ -906,13 +815,33 @@ class AgenticDocRetriever:
         hop1_docs_order, _, _ = _current_ranked_docs()
         hop1_doc_set = set(hop1_docs_order)
 
-        # Hops 2..max_hops: Iterative Read-Gap-Search Loop
+        # Hops 2..max_hops: Confidence-Gated Selective Multi-Hop Loop
         for hop_idx in range(1, self.max_hops):
             cur_docs, cur_top_map, _ = _current_ranked_docs()
             if not cur_docs:
                 break
 
-            if active_llm is not None:
+            gate = evaluate_hop_confidence(
+                ranked_docs=cur_docs,
+                cur_top_map=cur_top_map,
+                ce_probs=ce_probs,
+                chunk_pool=chunk_pool,
+                plan=plan,
+                hop1_rr_fail=hop1_rr_fail,
+            )
+            if hop_idx == 1 and self.confidence_gated:
+                confidence_gate_reason = gate.reason
+                if not gate.escalate:
+                    break
+
+            use_llm_this_hop = (active_llm is not None) and (
+                not self.confidence_gated or gate.needs_llm
+            )
+            actions_to_run: list[FollowUpSearchAction] = []
+            hop_missing_info = ""
+
+            if use_llm_this_hop and active_llm is not None:
+                llm_escalated = True
                 gap_calls += 1
                 valid_pool_doc_ids = frozenset(c.doc_id for c in chunk_pool.values())
                 decision, g_fail, inj_blk = analyze_gaps_with_llm(
@@ -945,94 +874,232 @@ class AgenticDocRetriever:
                             cross_refs_followed=cross_refs_followed,
                         )
                         reranker_failures += rr_f
+                        seen_chunk_ids.update(ce_probs.keys())
                         if did_ref_hop:
                             hops_used = 2
                     break
 
                 if decision.multi_doc_set_query:
                     multi_doc_mode = True
-                if decision.sufficient or not decision.follow_ups:
+                force_det_followup = (
+                    decision.sufficient
+                    and hop_idx == 1
+                    and not cross_refs_followed
+                    and bool(gate.missing_cued_sources or gate.dangling_refs)
+                )
+                if decision.sufficient and not force_det_followup:
                     break
-
-                prior_seen_docs = set(cur_docs[: max(10, top_docs)])
-                unscored_hop_chunks: list[DocChunkRecord] = []
-                for action in decision.follow_ups[:3]:
-                    label = action.query or f"{action.tool}:{action.doc_id}"
-                    cross_refs_followed.append(label)
-                    if action.query:
-                        prior_queries.append(action.query)
-                    added = self._execute_followup_action(
-                        action=action,
-                        principal=principal,
-                        domain_id=domain_id,
-                        base_vec=base_vec,
-                        emb_cache=emb_cache,
-                        chunk_pool=chunk_pool,
-                        cur_top_map=cur_top_map,
-                        cos_by_id=cos_by_id,
-                        fts_rank_by_id=fts_rank_by_id,
+                if decision.follow_ups and not force_det_followup:
+                    actions_to_run = list(decision.follow_ups[:3])
+                    hop_missing_info = decision.missing_info
+                    has_discovery = any(
+                        a.tool not in ("read_doc_section", "doc_window", "read_full_doc")
+                        for a in actions_to_run
                     )
-                    for ch in added:
-                        if ch.chunk_id not in ce_probs:
-                            unscored_hop_chunks.append(ch)
-
-                if not unscored_hop_chunks:
-                    break
-
-                hops_used = hop_idx + 1
-                rrf_mid = self._compute_pool_rrf(
-                    list(chunk_pool.values()), cos_by_id, fts_rank_by_id
-                )
-
-                dedup_unscored = list({c.chunk_id: c for c in unscored_hop_chunks}.values())
-                dedup_unscored.sort(
-                    key=lambda ch: (
-                        1 if ch.doc_id not in prior_seen_docs else 0,
-                        rrf_mid.get(ch.chunk_id, 0.0),
-                    ),
-                    reverse=True,
-                )
-                selected_hop_chunks: list[DocChunkRecord] = []
-                hop_doc_cnt: dict[str, int] = {}
-                for ch in dedup_unscored:
-                    if len(selected_hop_chunks) >= _FOLLOWUP_RERANK_POOL_CAP:
+                    if (
+                        len(actions_to_run) < 3
+                        and not has_discovery
+                        and (multi_doc_mode or gate.missing_cued_sources or gate.dangling_refs)
+                    ):
+                        det_supp = build_deterministic_followup_actions(
+                            repo=self.repo,
+                            plan=plan,
+                            ranked_docs=cur_docs,
+                            cur_top_map=cur_top_map,
+                            gate=gate,
+                            already_followed=cross_refs_followed,
+                        )
+                        if det_supp:
+                            actions_to_run.append(det_supp[0])
+                else:
+                    actions_to_run = build_deterministic_followup_actions(
+                        repo=self.repo,
+                        plan=plan,
+                        ranked_docs=cur_docs,
+                        cur_top_map=cur_top_map,
+                        gate=gate,
+                        already_followed=cross_refs_followed,
+                    )
+                    if not actions_to_run:
                         break
-                    if hop_doc_cnt.get(ch.doc_id, 0) < 2:
-                        selected_hop_chunks.append(ch)
-                        hop_doc_cnt[ch.doc_id] = hop_doc_cnt.get(ch.doc_id, 0) + 1
-
-                # Score strictly against the primary user query so drifted subqueries
-                # cannot inflate final document relevance scores.
-                hop_ce, hop_rr_fail = self._score_candidates(
-                    plan.full_query, selected_hop_chunks, rrf_mid
-                )
-                if hop_rr_fail:
-                    reranker_failures += 1
-                for ch in selected_hop_chunks:
-                    scored_chunks[ch.chunk_id] = ch
-                    ce_probs[ch.chunk_id] = hop_ce.get(ch.chunk_id, 0.0)
-                    if ch.doc_id not in hop1_doc_set and ch.doc_id not in hop_discovered_docs:
-                        hop_discovered_docs.append(ch.doc_id)
             else:
-                if hop_idx > 1:
+                if not self.confidence_gated and hop_idx > 1:
                     break
-                did_ref_hop, rr_f = self._run_offline_cross_ref_followup(
+                actions_to_run = build_deterministic_followup_actions(
+                    repo=self.repo,
+                    plan=plan,
+                    ranked_docs=cur_docs,
+                    cur_top_map=cur_top_map,
+                    gate=gate,
+                    already_followed=cross_refs_followed,
+                )
+                if not actions_to_run:
+                    if hop_idx == 1:
+                        did_ref_hop, rr_f = self._run_offline_cross_ref_followup(
+                            principal=principal,
+                            domain_id=domain_id,
+                            full_query=plan.full_query,
+                            cur_docs=cur_docs,
+                            cur_top_map=cur_top_map,
+                            chunk_pool=chunk_pool,
+                            cos_by_id=cos_by_id,
+                            fts_rank_by_id=fts_rank_by_id,
+                            scored_chunks=scored_chunks,
+                            ce_probs=ce_probs,
+                            cross_refs_followed=cross_refs_followed,
+                        )
+                        reranker_failures += rr_f
+                        seen_chunk_ids.update(ce_probs.keys())
+                        if did_ref_hop:
+                            hops_used = 2
+                    break
+
+            prior_seen_docs = set(cur_docs[:10])
+            unscored_hop_chunks: list[DocChunkRecord] = []
+            hop_context_by_chunk_id: dict[UUID, str] = {}
+            for action in actions_to_run[:3]:
+                label = (
+                    action.query
+                    or action.pattern
+                    or (
+                        f"meta:{','.join(action.source_types)}"
+                        if action.tool == "list_docs_by_metadata" and action.source_types
+                        else (
+                            f"sec:{action.doc_id}"
+                            if action.tool == "read_doc_section" and action.doc_id
+                            else f"{action.tool}:{action.doc_id}"
+                        )
+                    )
+                )
+                cross_refs_followed.append(label)
+                if action.query:
+                    prior_queries.append(action.query)
+                added = self._execute_followup_action(
+                    action=action,
                     principal=principal,
                     domain_id=domain_id,
-                    full_query=plan.full_query,
-                    cur_docs=cur_docs,
-                    cur_top_map=cur_top_map,
+                    primary_query=plan.full_query,
+                    base_vec=base_vec,
+                    emb_cache=emb_cache,
                     chunk_pool=chunk_pool,
+                    cur_top_map=cur_top_map,
                     cos_by_id=cos_by_id,
                     fts_rank_by_id=fts_rank_by_id,
-                    scored_chunks=scored_chunks,
-                    ce_probs=ce_probs,
-                    cross_refs_followed=cross_refs_followed,
                 )
-                reranker_failures += rr_f
-                if did_ref_hop:
-                    hops_used = 2
+                hop_ctx = (
+                    action.query
+                    or action.pattern
+                    or action.section_query
+                    or action.title_query
+                    or hop_missing_info
+                )
+                for ch in added:
+                    if ch.chunk_id not in seen_chunk_ids:
+                        unscored_hop_chunks.append(ch)
+                        if hop_ctx and ch.chunk_id not in hop_context_by_chunk_id:
+                            hop_context_by_chunk_id[ch.chunk_id] = hop_ctx
+                    elif (
+                        self.confidence_gated
+                        and ch.doc_id not in prior_seen_docs
+                        and hop_ctx
+                        and ch.chunk_id not in hop_context_by_chunk_id
+                        and len(unscored_hop_chunks) < _FOLLOWUP_RERANK_POOL_CAP
+                    ):
+                        unscored_hop_chunks.append(ch)
+                        hop_context_by_chunk_id[ch.chunk_id] = hop_ctx
+
+            if not unscored_hop_chunks and hop_idx > 1:
                 break
+
+            hops_used = hop_idx + 1
+            rrf_mid = self._compute_pool_rrf(list(chunk_pool.values()), cos_by_id, fts_rank_by_id)
+
+            dedup_unscored = list({c.chunk_id: c for c in unscored_hop_chunks}.values())
+            dedup_unscored.sort(
+                key=lambda ch: (
+                    1 if ch.doc_id not in prior_seen_docs else 0,
+                    rrf_mid.get(ch.chunk_id, 0.0),
+                ),
+                reverse=True,
+            )
+            selected_hop_chunks: list[DocChunkRecord] = []
+            selected_cids: set[UUID] = set()
+            hop_doc_cnt: dict[str, int] = {}
+            for ch in dedup_unscored:
+                if len(selected_hop_chunks) >= _FOLLOWUP_RERANK_POOL_CAP:
+                    break
+                if hop_doc_cnt.get(ch.doc_id, 0) < 2:
+                    selected_hop_chunks.append(ch)
+                    selected_cids.add(ch.chunk_id)
+                    hop_doc_cnt[ch.doc_id] = hop_doc_cnt.get(ch.doc_id, 0) + 1
+
+            # Zero-DB-cost sweep of unscored chunk_pool tail & multi-chunk top-30 docs on Hop-2.
+            if hop_idx == 1 and len(selected_hop_chunks) < _FOLLOWUP_RERANK_POOL_CAP:
+                scored_doc_set = {c.doc_id for c in scored_chunks.values()}
+                unscored_pool_sorted = sorted(
+                    (
+                        c
+                        for c in chunk_pool.values()
+                        if c.chunk_id not in seen_chunk_ids and c.chunk_id not in selected_cids
+                    ),
+                    key=lambda c: rrf_mid.get(c.chunk_id, 0.0),
+                    reverse=True,
+                )
+                tail_doc_added = 0
+                for ch in unscored_pool_sorted:
+                    if (
+                        len(selected_hop_chunks) >= _FOLLOWUP_RERANK_POOL_CAP
+                        or tail_doc_added >= 16
+                    ):
+                        break
+                    if ch.doc_id not in scored_doc_set and hop_doc_cnt.get(ch.doc_id, 0) == 0:
+                        selected_hop_chunks.append(ch)
+                        selected_cids.add(ch.chunk_id)
+                        hop_doc_cnt[ch.doc_id] = 1
+                        tail_doc_added += 1
+
+                top_multi_docs = {
+                    d
+                    for d in cur_docs[:30]
+                    if d in cur_top_map and ce_probs.get(cur_top_map[d].chunk_id, 0.0) >= 0.55
+                }
+                subchunk_added = 0
+                for ch in unscored_pool_sorted:
+                    if (
+                        len(selected_hop_chunks) >= _FOLLOWUP_RERANK_POOL_CAP
+                        or subchunk_added >= 10
+                    ):
+                        break
+                    if ch.doc_id in top_multi_docs and hop_doc_cnt.get(ch.doc_id, 0) < 2:
+                        selected_hop_chunks.append(ch)
+                        selected_cids.add(ch.chunk_id)
+                        hop_doc_cnt[ch.doc_id] = hop_doc_cnt.get(ch.doc_id, 0) + 1
+                        subchunk_added += 1
+
+            if not selected_hop_chunks:
+                break
+
+            hop_ce, hop_rr_fail = score_hop_candidates_query_conditioned(
+                reranker=self.reranker,
+                full_query=plan.full_query,
+                chunks=selected_hop_chunks,
+                prior_by_id=rrf_mid,
+                hop_context_by_chunk_id=hop_context_by_chunk_id,
+            )
+            if hop_rr_fail:
+                reranker_failures += 1
+            for ch in selected_hop_chunks:
+                seen_chunk_ids.add(ch.chunk_id)
+                scored_chunks[ch.chunk_id] = ch
+                ce_probs[ch.chunk_id] = hop_ce.get(ch.chunk_id, 0.0)
+                if ch.doc_id not in hop1_doc_set and ch.doc_id not in hop_discovered_docs:
+                    hop_discovered_docs.append(ch.doc_id)
+
+            if not use_llm_this_hop:
+                # Only continue to Hop 3 in $0 deterministic mode if new dangling refs emerged.
+                next_docs, next_top_map, _ = _current_ranked_docs()
+                if not find_dangling_cross_refs(next_docs, next_top_map, chunk_pool):
+                    break
 
         # Final calibrated per-chunk and per-document scoring against the primary user query
         final_rrf = self._compute_pool_rrf(list(chunk_pool.values()), cos_by_id, fts_rank_by_id)
@@ -1107,4 +1174,6 @@ class AgenticDocRetriever:
             gap_failures=gap_failures,
             reranker_failures=reranker_failures,
             injection_blocks=injection_blocks,
+            llm_escalated=llm_escalated,
+            confidence_gate_reason=confidence_gate_reason,
         )

@@ -1052,6 +1052,99 @@ class PostgresScoutGraphAdapter:
                 include_stale=include_stale,
             )
 
+    def grep_chunks(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        pattern: str,
+        *,
+        is_regex: bool = False,
+        case_sensitive: bool = False,
+        source_types: Sequence[str] | None = None,
+        doc_ids: Sequence[str] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
+        top_k: int = 20,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """Executes O(n)-validated literal/RE2 grep over doc_chunks under Forced RLS."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            self._apply_query_statement_timeout(conn)
+            return repo.grep_chunks(
+                conn=conn,
+                domain_id=domain_id,
+                pattern=pattern,
+                is_regex=is_regex,
+                case_sensitive=case_sensitive,
+                source_types=source_types,
+                doc_ids=doc_ids,
+                published_after=published_after,
+                published_before=published_before,
+                top_k=top_k,
+                include_stale=include_stale,
+            )
+
+    def list_docs_by_metadata(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        *,
+        source_types: Sequence[str] | None = None,
+        title_query: str | None = None,
+        query_tokens: Sequence[str] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
+        limit: int = 30,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """Lists distinct visible documents matching metadata/FTS filters under Forced RLS."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            self._apply_query_statement_timeout(conn)
+            return repo.list_docs_by_metadata(
+                conn=conn,
+                domain_id=domain_id,
+                source_types=source_types,
+                title_query=title_query,
+                query_tokens=query_tokens,
+                published_after=published_after,
+                published_before=published_before,
+                limit=limit,
+                include_stale=include_stale,
+            )
+
+    def read_doc_section(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        doc_id: str,
+        *,
+        section_query: str | None = None,
+        start_ordinal: int = 0,
+        max_chunks: int = 12,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """Reads ordered section-matched chunks for doc_id under Forced RLS."""
+        from context_scout.db.repositories import PostgresRLSRepository
+
+        repo = PostgresRLSRepository()
+        with scoped_db_session(self.connection_manager, principal) as conn:
+            self._apply_query_statement_timeout(conn)
+            return repo.read_doc_section(
+                conn=conn,
+                domain_id=domain_id,
+                doc_id=doc_id,
+                section_query=section_query,
+                start_ordinal=start_ordinal,
+                max_chunks=max_chunks,
+                include_stale=include_stale,
+            )
+
 
 __all__ = [
     "MAX_PAYLOAD_BYTES",
