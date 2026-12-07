@@ -551,6 +551,7 @@ class _PgDocAgenticToolsMixin:
         f_params: list[Any] = []
 
         if eff_title:
+            title_scan_cap = min(gin_cap, 4000)
             mat_ctes.append(
                 f"""_fts_mt AS MATERIALIZED (
                     SELECT dc.chunk_id, dc.doc_title, dc.section_heading,
@@ -562,11 +563,16 @@ class _PgDocAgenticToolsMixin:
                       AND dc.authority_weight > 0.0
                       {f_meta_sql}
                       AND dc.fts_doc @@ plainto_tsquery('english', %s)
-                      AND to_tsvector(
-                          'english',
-                          COALESCE(dc.doc_title, '') || ' ' || COALESCE(dc.section_heading, '')
-                      ) @@ plainto_tsquery('english', %s)
                     LIMIT %s
+                ),
+                _fts_mt_title AS MATERIALIZED (
+                    SELECT m.chunk_id, m.doc_title, m.section_heading,
+                           m.fts_doc, m.authority_weight
+                    FROM _fts_mt m
+                    WHERE to_tsvector(
+                        'english',
+                        COALESCE(m.doc_title, '') || ' ' || COALESCE(m.section_heading, '')
+                    ) @@ plainto_tsquery('english', %s)
                 )"""
             )
             mat_params.extend(
@@ -575,8 +581,8 @@ class _PgDocAgenticToolsMixin:
                     bool(include_stale),
                     *f_meta_params,
                     eff_title,
+                    title_scan_cap,
                     eff_title,
-                    gin_cap,
                 ]
             )
             fts_unions.append(
@@ -595,7 +601,7 @@ class _PgDocAgenticToolsMixin:
                                + ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
                            ) * m.authority_weight AS f_score,
                            0 AS b_prio
-                    FROM _fts_mt m
+                    FROM _fts_mt_title m
                     ORDER BY f_score DESC, m.chunk_id ASC
                     LIMIT {f_lim}
                 )"""

@@ -177,9 +177,11 @@ _SAFE_META_LABEL_RE = re.compile(r"[^A-Za-z0-9_.\- :/|]+")
 _MULTI_DOC_CUE_RE = re.compile(
     r"(?<![\w-])(?:"
     r"all\s+(?:the\s+)?[a-z]{3,}|every\s+[a-z]{3,}|each\s+(?:of\s+the\s+)?[a-z]{3,}|"
-    r"(?:complete|full|comprehensive)\s+list|list\s+(?:all|every|the\s+[a-z]{3,})|"
+    r"(?:complete|full|comprehensive)\s+(?:list|required|set|process|steps)|"
+    r"list\s+(?:all|every|the\s+[a-z]{3,})|"
     r"summarize\s+all|compare|comparison|differences?\s+between|"
-    r"across\s+(?:all|multiple|both|the)|how\s+many|total\s+number"
+    r"across\s+(?:all|multiple|both|the)|how\s+many|total\s+number|"
+    r"(?:highest|largest|most|fewest|lowest)\s+(?:number|count)\s+of|end-to-end\s+process"
     r")(?![\w-])",
     re.IGNORECASE,
 )
@@ -201,7 +203,15 @@ def detect_multi_doc_cues(query: str) -> bool:
     return bool(query and _MULTI_DOC_CUE_RE.search(query))
 
 
-FollowUpToolKind = Literal["hybrid", "lexical", "doc_window", "read_full_doc"]
+FollowUpToolKind = Literal[
+    "hybrid",
+    "lexical",
+    "doc_window",
+    "read_full_doc",
+    "grep_chunks",
+    "list_docs_by_metadata",
+    "read_doc_section",
+]
 
 
 @dataclass(frozen=True)
@@ -244,6 +254,11 @@ class FollowUpSearchAction:
     title_query: str | None = None
     doc_id: str | None = None
     center_ordinal: int | None = None
+    pattern: str | None = None
+    is_regex: bool = False
+    section_query: str | None = None
+    start_ordinal: int = 0
+    doc_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -363,7 +378,7 @@ def extract_grammatical_content_tokens(text: str) -> list[str]:
 def build_syntactic_query_probes(query: str) -> QueryProbePlan:
     """Clean zero-hack syntactic probe builder used as baseline and offline fallback."""
     q = " ".join(query.split()).strip()
-    phrases = list(_QUOTED_RE.findall(q))
+    phrases = [ph.strip() for ph in _QUOTED_RE.findall(q) if 1 <= len(ph.split()) <= 6]
     cap_phrases = re.findall(r"\b([A-Z][A-Za-z0-9]{1,}(?:\s+[A-Z][A-Za-z0-9]{1,})+)\b", q)
     added_cap = 0
     for raw_cp in cap_phrases:
@@ -396,8 +411,17 @@ def build_syntactic_query_probes(query: str) -> QueryProbePlan:
         probes.append(f'"{ph}"')
     if tokens:
         probes.append(" ".join(tokens[:5]))
+        if len(tokens) >= 4:
+            concise_p = " ".join(tokens[:3])
+            if concise_p not in probes:
+                probes.append(concise_p)
+        if len(tokens) >= 7:
+            tail_p = " ".join(tokens[-4:])
+            if tail_p not in probes:
+                probes.append(tail_p)
     if identifiers and len(tokens) >= 2:
-        anchor_probe = " ".join(dict.fromkeys([*identifiers[:3], *tokens[:3]]))
+        anchor_tail = tokens[-3:] if len(tokens) >= 7 else tokens[:3]
+        anchor_probe = " ".join(dict.fromkeys([*identifiers[:3], *anchor_tail]))
         if anchor_probe not in probes:
             probes.append(anchor_probe)
 
@@ -593,7 +617,8 @@ _SOURCE_MODALITY_CUES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (
         re.compile(
             r"(?<![\w-])(?:meeting\s+transcript|call\s+transcript|meeting\s+recording|"
-            r"meeting\s+notes|planning\s+call|sales\s+call|sync\s+call|standup\s+call)(?![\w-])",
+            r"meeting\s+notes|planning\s+call|sales\s+call|kickoff\s+call|"
+            r"sync\s+call|standup\s+call)(?![\w-])",
             re.IGNORECASE,
         ),
         ("zoom", "gong", "meet", "transcript"),
@@ -608,7 +633,8 @@ _SOURCE_MODALITY_CUES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     ),
     (
         re.compile(
-            r"(?<![\w-])(?:jira|support\s+ticket|incident\s+ticket|bug\s+ticket)(?![\w-])",
+            r"(?<![\w-])(?:jira|support\s+tickets?|incident\s+tickets?|"
+            r"bug\s+tickets?|bug\s+reports?)(?![\w-])",
             re.IGNORECASE,
         ),
         ("jira",),
@@ -889,18 +915,26 @@ def analyze_gaps_with_llm(
         "across ALL matching documents),\n"
         '  "multi_doc_set_query": boolean,\n'
         '  "missing_info": short string,\n'
-        '  "follow_ups": list of 0-3 objects: for search use '
-        '{"tool": "hybrid"|"lexical", "query": "specific missing entity/topic keywords", '
-        '"source_types": [], "title_query": null}; for reading neighbor chunks of a '
-        "retrieved doc above use "
-        '{"tool": "doc_window", "doc_id": "<retrieved doc_id>", "center_ordinal": 0}.\n'
+        '  "follow_ups": list of 0-3 objects using typed read-only tools:\n'
+        '    - {"tool": "hybrid"|"lexical", "query": "missing entity/topic keywords", '
+        '"source_types": [], "title_query": null}\n'
+        '    - {"tool": "grep_chunks", "pattern": "exact ID/phrase or O(n) RE2 regex", '
+        '"is_regex": false, "source_types": []}\n'
+        '    - {"tool": "list_docs_by_metadata", "query": "topic keywords", '
+        '"source_types": [], "title_query": null, "published_after": null, '
+        '"published_before": null}\n'
+        '    - {"tool": "read_doc_section", "doc_index": 1, '
+        '"section_query": "section keywords", "start_ordinal": 0}\n'
+        '    - {"tool": "doc_window", "doc_index": 1, "center_ordinal": 0}.\n'
         "Follow-up strategy when NOT sufficient:\n"
-        "- If the query uses plain-English paraphrases that did not match top snippets, write a "
-        "`hybrid` follow-up using concrete engineering/enterprise synonyms and technical jargon "
-        "that the target doc would actually use.\n"
-        "- If the query implies a specific channel (email->gmail, call/transcript->zoom/meet, "
-        "chat->slack, ticket->jira/linear, code/PR->github) or needs a missing source modality, "
-        "set `source_types` from the available list on a `hybrid` follow-up.\n"
+        "- NEVER invent company, product, or ticket names absent from query/snippets; use real "
+        "technical synonyms (e.g., MSA/redline/SLA, batch/ingestion) via `hybrid`.\n"
+        "- If an exact ticket key, PR ref, error code, or config symbol is missing, use "
+        "`grep_chunks`.\n"
+        "- If the query asks for all/multiple items or implies a channel not yet in top-10 "
+        "(email->gmail, call/transcript->zoom/meet, chat->slack, ticket->jira/linear, "
+        "code/PR->github), use `list_docs_by_metadata` or `hybrid` with `source_types`.\n"
+        "- For `read_doc_section`/`doc_window`, prefer integer `doc_index` (1..10) over hex IDs.\n"
         "Do NOT repeat already-tried queries.\n"
         + (f"{src_coverage_line}\n" if src_coverage_line else "")
         + f"Already tried: {tried_str}\n"
@@ -920,52 +954,49 @@ def analyze_gaps_with_llm(
     multi_set = bool(data.get("multi_doc_set_query", False))
     missing_info = str(data.get("missing_info") or "").strip()
 
+    from context_scout.db.repos.pg_doc_agentic_search_tools import validate_grep_pattern
+    from context_scout.retrieval.zoekt.query_builder import RE2SyntaxError
+
     tried_norm = {" ".join(p.lower().split()) for p in prior_queries}
     actions: list[FollowUpSearchAction] = []
     injection_blocks = 0
+    section_read_count = 0
     raw_fups = data.get("follow_ups")
+    valid_tools = {
+        "hybrid",
+        "lexical",
+        "doc_window",
+        "read_full_doc",
+        "grep_chunks",
+        "list_docs_by_metadata",
+        "read_doc_section",
+    }
     if isinstance(raw_fups, Sequence) and not isinstance(raw_fups, (str, bytes)):
-        for item in raw_fups[:3]:
+        for item in raw_fups[:4]:
+            if len(actions) >= 3:
+                break
             if not isinstance(item, Mapping):
                 continue
             raw_tool = str(item.get("tool") or "hybrid").strip().lower()
-            tool: FollowUpToolKind = (
-                "lexical"
-                if raw_tool == "lexical"
-                else (
-                    "doc_window"
-                    if raw_tool == "doc_window"
-                    else ("read_full_doc" if raw_tool == "read_full_doc" else "hybrid")
-                )
-            )
+            tool: FollowUpToolKind = raw_tool if raw_tool in valid_tools else "hybrid"  # type: ignore[assignment]
             q_str = " ".join(str(item.get("query") or "").split()).strip()
             raw_doc_id = item.get("doc_id")
             doc_id_raw = str(raw_doc_id).strip() if raw_doc_id is not None else ""
             doc_id = (
                 doc_id_raw if doc_id_raw and doc_id_raw.lower() not in {"null", "none"} else None
             )
-
-            if tool in ("doc_window", "read_full_doc"):
-                if doc_id is None:
-                    continue
-                if doc_id not in valid_pool_doc_ids:
-                    logger.warning(
-                        "Blocked %s follow-up targeting unpooled doc_id=%r",
-                        tool,
-                        doc_id,
-                    )
-                    injection_blocks += 1
-                    continue
-            else:
-                if not q_str or q_str.lower() in tried_norm:
-                    continue
-                if _is_adversarial_search_text(q_str):
-                    logger.warning(
-                        "Blocked adversarial follow-up search query in hop %d.",
-                        hop_index + 1,
-                    )
-                    injection_blocks += 1
-                    continue
+            raw_doc_idx = item.get("doc_index")
+            if doc_id is not None and re.fullmatch(r"\[?\d{1,2}\]?", doc_id):
+                raw_doc_idx = int(doc_id.strip("[]"))
+                doc_id = None
+            if (
+                doc_id is None
+                and isinstance(raw_doc_idx, (int, float))
+                and not isinstance(raw_doc_idx, bool)
+            ):
+                slot_idx = int(raw_doc_idx)
+                if 1 <= slot_idx <= min(10, len(ranked_docs)):
+                    doc_id = ranked_docs[slot_idx - 1]
 
             t_raw = str(item.get("title_query") or "").strip()
             t_query: str | None = t_raw if t_raw and t_raw.lower() not in {"null", "none"} else None
@@ -988,12 +1019,96 @@ def analyze_gaps_with_llm(
 
             p_after = parse_date_candidate(item.get("published_after"))
             p_before = parse_date_candidate(item.get("published_before"))
+
+            pattern_val: str | None = None
+            is_regex_val = bool(item.get("is_regex", False))
+            section_val: str | None = None
+            start_ord_val = 0
+            doc_ids_val: list[str] = []
+
+            if tool in ("doc_window", "read_full_doc", "read_doc_section"):
+                if doc_id is None:
+                    continue
+                if doc_id not in valid_pool_doc_ids:
+                    logger.warning(
+                        "Blocked %s follow-up targeting unpooled doc_id=%r",
+                        tool,
+                        doc_id,
+                    )
+                    injection_blocks += 1
+                    continue
+                if tool == "read_doc_section":
+                    sec_raw = str(item.get("section_query") or q_str or "").strip()
+                    if sec_raw and sec_raw.lower() not in {"null", "none"}:
+                        if _is_adversarial_search_text(sec_raw):
+                            logger.warning(
+                                "Blocked adversarial section_query in hop %d.", hop_index + 1
+                            )
+                            injection_blocks += 1
+                            continue
+                        section_val = sec_raw[:120]
+                    s_ord_raw = item.get("start_ordinal")
+                    if isinstance(s_ord_raw, (int, float)) and not isinstance(s_ord_raw, bool):
+                        start_ord_val = max(0, int(s_ord_raw))
+            elif tool == "grep_chunks":
+                raw_pat = str(item.get("pattern") or q_str or "").strip()
+                if not raw_pat:
+                    continue
+                if _is_adversarial_search_text(raw_pat):
+                    logger.warning("Blocked adversarial grep pattern in hop %d.", hop_index + 1)
+                    injection_blocks += 1
+                    continue
+                try:
+                    pattern_val = validate_grep_pattern(raw_pat, is_regex=is_regex_val)
+                except (RE2SyntaxError, ValueError) as exc:
+                    logger.warning(
+                        "Blocked unsafe grep_chunks pattern in hop %d (%s): %s",
+                        hop_index + 1,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    injection_blocks += 1
+                    continue
+                raw_dids = item.get("doc_ids")
+                if isinstance(raw_dids, Sequence) and not isinstance(raw_dids, (str, bytes)):
+                    for did_item in raw_dids[:12]:
+                        sd = str(did_item or "").strip()
+                        if sd and sd not in valid_pool_doc_ids:
+                            injection_blocks += 1
+                        elif sd:
+                            doc_ids_val.append(sd)
+            elif tool == "list_docs_by_metadata":
+                if q_str and _is_adversarial_search_text(q_str):
+                    logger.warning(
+                        "Blocked adversarial list_docs_by_metadata query in hop %d.",
+                        hop_index + 1,
+                    )
+                    injection_blocks += 1
+                    continue
+                if not (srcs or t_query or p_after or p_before or q_str):
+                    continue
+            else:
+                if not q_str or q_str.lower() in tried_norm:
+                    continue
+                if _is_adversarial_search_text(q_str):
+                    logger.warning(
+                        "Blocked adversarial follow-up search query in hop %d.",
+                        hop_index + 1,
+                    )
+                    injection_blocks += 1
+                    continue
+
             ord_raw = item.get("center_ordinal")
             c_ord: int | None = (
                 max(0, int(ord_raw))
                 if isinstance(ord_raw, (int, float)) and not isinstance(ord_raw, bool)
                 else None
             )
+
+            if tool in ("doc_window", "read_full_doc", "read_doc_section"):
+                if section_read_count >= 1:
+                    continue
+                section_read_count += 1
 
             actions.append(
                 FollowUpSearchAction(
@@ -1005,6 +1120,11 @@ def analyze_gaps_with_llm(
                     title_query=t_query,
                     doc_id=doc_id,
                     center_ordinal=c_ord,
+                    pattern=pattern_val,
+                    is_regex=is_regex_val,
+                    section_query=section_val,
+                    start_ordinal=start_ord_val,
+                    doc_ids=tuple(dict.fromkeys(doc_ids_val)),
                 )
             )
             if q_str:
@@ -1031,7 +1151,7 @@ def analyze_gaps_with_llm(
     if not actions:
         return (
             GapAnalysisDecision(
-                sufficient=True,
+                sufficient=bool(sufficient),
                 multi_doc_set_query=multi_set,
                 missing_info=missing_info,
                 rejected_doc_ids=tuple(rejected_ids),
@@ -1052,123 +1172,9 @@ def analyze_gaps_with_llm(
     )
 
 
-def call_repo_candidate_pool(
-    repo: Any,
-    principal: PrincipalContext,
-    domain_id: str,
-    query_embedding: list[float],
-    websearch_probes: Sequence[str],
-    *,
-    vec_limit: int = 300,
-    per_probe_limit: int = 50,
-    source_types: Sequence[str] | None = None,
-    published_after: date | None = None,
-    published_before: date | None = None,
-    title_query: str | None = None,
-    title_boost_query: str | None = None,
-) -> list[tuple[DocChunkRecord, float, int]]:
-    """Calls repo.fetch_agentic_candidate_pool using capability inspection (zero class checks)."""
-    fn = repo.fetch_agentic_candidate_pool
-    sig = inspect.signature(fn)
-    kwargs: dict[str, Any] = {
-        "vec_limit": vec_limit,
-        "per_probe_limit": per_probe_limit,
-    }
-    uses_ranked_fts = "title_query" in sig.parameters
-    if uses_ranked_fts:
-        if source_types:
-            kwargs["source_types"] = list(source_types)
-        if published_after is not None:
-            kwargs["published_after"] = published_after
-        if published_before is not None:
-            kwargs["published_before"] = published_before
-        if title_query:
-            kwargs["title_query"] = title_query
-        if title_boost_query and "title_boost_query" in sig.parameters:
-            kwargs["title_boost_query"] = title_boost_query
+def __getattr__(name: str) -> Any:
+    if name in {"call_repo_candidate_pool", "call_repo_lexical_exact"}:
+        from context_scout.agents.workflow_pkg import agentic_tool_dispatch
 
-    rows: list[tuple[DocChunkRecord, float, int]] = list(
-        fn(principal, domain_id, query_embedding, list(websearch_probes), **kwargs)
-    )
-    out: list[tuple[DocChunkRecord, float, int]] = []
-    src_set = {s.strip().lower() for s in (source_types or ()) if s.strip()}
-    t_toks = [t.lower() for t in extract_grammatical_content_tokens(title_query or "")]
-
-    for rec, cos_v, f_val in rows:
-        if not uses_ranked_fts:
-            if src_set and rec.source_type.lower() not in src_set:
-                continue
-            if (
-                published_after is not None
-                and rec.published_date is not None
-                and rec.published_date < published_after
-            ):
-                continue
-            if (
-                published_before is not None
-                and rec.published_date is not None
-                and rec.published_date > published_before
-            ):
-                continue
-            if t_toks:
-                t_hay = f"{rec.doc_title} {rec.section_heading}".lower()
-                if not all(tok in t_hay for tok in t_toks):
-                    continue
-            norm_f_rank = -1 if (f_val < 0 or f_val >= 99) else max(1, int(f_val) + 1)
-        else:
-            norm_f_rank = -1 if f_val <= 0 else int(f_val)
-        out.append((rec, float(cos_v), norm_f_rank))
-    return out
-
-
-def call_repo_lexical_exact(
-    repo: Any,
-    principal: PrincipalContext,
-    domain_id: str,
-    exact_terms: Sequence[str],
-    *,
-    phrase_queries: Sequence[str] = (),
-    source_types: Sequence[str] | None = None,
-    published_after: date | None = None,
-    published_before: date | None = None,
-    title_query: str | None = None,
-    top_k: int = 20,
-) -> list[DocChunkRecord]:
-    """Calls repo.search_doc_chunks_lexical_exact safely via signature inspection."""
-    fn = repo.search_doc_chunks_lexical_exact
-    sig = inspect.signature(fn)
-    kwargs: dict[str, Any] = {
-        "phrase_queries": list(phrase_queries),
-        "top_k": top_k,
-    }
-    if source_types:
-        kwargs["source_types"] = list(source_types)
-    if "published_after" in sig.parameters:
-        if published_after is not None:
-            kwargs["published_after"] = published_after
-        if published_before is not None:
-            kwargs["published_before"] = published_before
-    else:
-        if published_after is not None:
-            kwargs["date_from"] = published_after
-        if published_before is not None:
-            kwargs["date_to"] = published_before
-
-    supports_title = "title_query" in sig.parameters
-    if supports_title and title_query:
-        kwargs["title_query"] = title_query
-
-    terms = list(exact_terms)
-    if not terms and title_query:
-        terms = extract_grammatical_content_tokens(title_query) or [title_query]
-
-    chunks: list[DocChunkRecord] = list(fn(principal, domain_id, terms, **kwargs))
-    if title_query and not supports_title:
-        t_toks = [t.lower() for t in extract_grammatical_content_tokens(title_query)]
-        if t_toks:
-            chunks = [
-                c
-                for c in chunks
-                if any(t in f"{c.doc_title} {c.section_heading}".lower() for t in t_toks)
-            ]
-    return chunks
+        return getattr(agentic_tool_dispatch, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

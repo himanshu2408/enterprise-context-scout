@@ -872,54 +872,75 @@ class SentenceTransformersRerankerProvider:
             _CROSS_ENCODER_CACHE[cache_key] = model
             return model
 
-    def score_pairs(self, query: str, documents: Sequence[str]) -> list[float]:
-        docs = [str(d) for d in documents]
-        if not docs:
+    def _score_formatted_pairs(
+        self,
+        raw_pairs: Sequence[tuple[str, str]],
+        *,
+        single_lock: bool = False,
+    ) -> list[float]:
+        items = [(str(q), str(d)) for q, d in raw_pairs]
+        if not items:
             return []
         is_qwen3 = self._spec.family == "Qwen3-Reranker" or (
             self._spec.supports_instruction and bool(self._spec.default_instruction)
         )
         pairs = [
             format_reranker_pair(
-                query,
+                q,
                 doc,
                 is_qwen3=is_qwen3,
                 instruction=self._spec.default_instruction,
             )
-            for doc in docs
+            for q, doc in items
         ]
         model = self._get_model()
         indexed_pairs = sorted(enumerate(pairs), key=lambda item: len(item[1][1]))
         sorted_pairs = [p for _, p in indexed_pairs]
         model_device = getattr(model, "device", None)
-        # Release the GPU mutual-exclusion lock between chunks so short query embeds
-        # are not starved by multi-second rerank passes under concurrent traffic.
+
+        def _predict_chunk(chunk: list[tuple[str, str]]) -> list[float]:
+            try:
+                preds = model.predict(chunk, batch_size=len(chunk), show_progress_bar=False)
+            except RuntimeError as exc:
+                err_l = str(exc).lower()
+                if "out of memory" in err_l or "mps" in err_l:
+                    import torch
+
+                    if hasattr(torch, "mps") and torch.backends.mps.is_available():
+                        torch.mps.empty_cache()
+                    preds = model.predict(chunk, batch_size=8, show_progress_bar=False)
+                else:
+                    raise
+            return [float(p) for p in list(preds)]
+
         sorted_preds: list[float] = []
         chunk_size = 32
-        for start in range(0, len(sorted_pairs), chunk_size):
-            chunk = sorted_pairs[start : start + chunk_size]
+        if single_lock:
             with gpu_lock_for_device(model_device):
-                try:
-                    preds = model.predict(chunk, batch_size=chunk_size, show_progress_bar=False)
-                except RuntimeError as exc:
-                    err_l = str(exc).lower()
-                    if "out of memory" in err_l or "mps" in err_l:
-                        import torch
+                for start in range(0, len(sorted_pairs), chunk_size):
+                    sorted_preds.extend(_predict_chunk(sorted_pairs[start : start + chunk_size]))
+        else:
+            # Release the GPU mutual-exclusion lock between chunks so short query embeds
+            # are not starved by multi-second rerank passes under concurrent traffic.
+            for start in range(0, len(sorted_pairs), chunk_size):
+                with gpu_lock_for_device(model_device):
+                    sorted_preds.extend(_predict_chunk(sorted_pairs[start : start + chunk_size]))
 
-                        if hasattr(torch, "mps") and torch.backends.mps.is_available():
-                            torch.mps.empty_cache()
-                        preds = model.predict(chunk, batch_size=8, show_progress_bar=False)
-                    else:
-                        raise
-            sorted_preds.extend(float(p) for p in list(preds))
-        scores = [0.0] * len(docs)
+        scores = [0.0] * len(items)
         for (orig_idx, _), pred in zip(indexed_pairs, sorted_preds, strict=True):
             scores[orig_idx] = float(pred)
-        if len(scores) != len(docs):
+        if len(scores) != len(items):
             raise ValueError(
-                f"CrossEncoder score mismatch: expected {len(docs)}, got {len(scores)}"
+                f"CrossEncoder score mismatch: expected {len(items)}, got {len(scores)}"
             )
         return [_logit_to_prob(s) for s in scores]
+
+    def score_pairs(self, query: str, documents: Sequence[str]) -> list[float]:
+        return self._score_formatted_pairs([(query, str(d)) for d in documents], single_lock=False)
+
+    def score_pair_tuples(self, pairs: Sequence[tuple[str, str]]) -> list[float]:
+        """Scores heterogeneous (query, document) pairs in one batched pass under one GPU lock."""
+        return self._score_formatted_pairs(pairs, single_lock=True)
 
     def rerank(
         self,
@@ -1032,6 +1053,9 @@ class LocalDeterministicCrossReranker:
 
     def score_pairs(self, query: str, documents: Sequence[str]) -> list[float]:
         return [self._score_pair_raw(query, str(doc)) for doc in documents]
+
+    def score_pair_tuples(self, pairs: Sequence[tuple[str, str]]) -> list[float]:
+        return [self._score_pair_raw(str(q), str(d)) for q, d in pairs]
 
     def rerank(
         self,

@@ -736,6 +736,169 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
         out.sort(key=lambda item: item[1], reverse=True)
         return out
 
+    def grep_chunks(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        pattern: str,
+        *,
+        is_regex: bool = False,
+        case_sensitive: bool = False,
+        source_types: Sequence[str] | None = None,
+        doc_ids: Sequence[str] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
+        top_k: int = 20,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """In-memory mirror of O(n)-validated grep_chunks under principal RLS."""
+        from context_scout.db.repos.pg_doc_agentic_search_tools import validate_grep_pattern
+        from context_scout.retrieval.zoekt.query_builder import compile_re2
+
+        validated = validate_grep_pattern(pattern, is_regex=is_regex, case_sensitive=case_sensitive)
+        compiled_rx = (
+            compile_re2(validated, case_insensitive=not case_sensitive) if is_regex else None
+        )
+        src_set = {str(s).strip().lower() for s in (source_types or ()) if str(s).strip()}
+        doc_set = {str(d).strip() for d in (doc_ids or ()) if str(d).strip()}
+        needle = validated if case_sensitive else validated.lower()
+        hits: list[DocChunkRecord] = []
+        for d in self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale):
+            if d.authority_weight <= 0.0 or d.is_low_signal:
+                continue
+            if doc_set and d.doc_id not in doc_set:
+                continue
+            if src_set and d.source_type.lower() not in src_set:
+                continue
+            if (
+                published_after is not None
+                and d.published_date is not None
+                and d.published_date < published_after
+            ):
+                continue
+            if (
+                published_before is not None
+                and d.published_date is not None
+                and d.published_date > published_before
+            ):
+                continue
+            hay = f"{d.doc_title} {d.section_heading} {d.verbatim_content}"
+            if compiled_rx is not None:
+                matched = compiled_rx.contains(hay)
+            else:
+                matched = needle in (hay if case_sensitive else hay.lower())
+            if matched:
+                hits.append(d)
+        hits.sort(
+            key=lambda c: (
+                -float(c.authority_weight),
+                -(c.published_date.toordinal() if c.published_date else 0),
+                c.doc_id,
+                c.chunk_ordinal,
+            )
+        )
+        return hits[: max(1, min(int(top_k), 60))]
+
+    def list_docs_by_metadata(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        *,
+        source_types: Sequence[str] | None = None,
+        title_query: str | None = None,
+        query_tokens: Sequence[str] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
+        limit: int = 30,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """In-memory mirror of list_docs_by_metadata under principal RLS."""
+        src_set = {str(s).strip().lower() for s in (source_types or ()) if str(s).strip()}
+        title_toks = [t.lower() for t in str(title_query or "").split() if len(t) >= 2]
+        q_toks = [t.lower() for t in (query_tokens or ()) if len(str(t).strip()) >= 2][:6]
+        by_doc: dict[str, DocChunkRecord] = {}
+        doc_rank: dict[str, int] = {}
+        for d in self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale):
+            if d.authority_weight <= 0.0 or d.is_low_signal:
+                continue
+            if src_set and d.source_type.lower() not in src_set:
+                continue
+            if (
+                published_after is not None
+                and d.published_date is not None
+                and d.published_date < published_after
+            ):
+                continue
+            if (
+                published_before is not None
+                and d.published_date is not None
+                and d.published_date > published_before
+            ):
+                continue
+            ov_score = 0
+            if title_toks:
+                t_hay = f"{d.doc_title} {d.section_heading}".lower()
+                if not all(tok in t_hay for tok in title_toks):
+                    continue
+            elif q_toks:
+                b_hay = f"{d.doc_title} {d.contextual_header} {d.verbatim_content}".lower()
+                ov_score = sum(1 for tok in q_toks if tok in b_hay)
+                if ov_score == 0:
+                    continue
+            prev = by_doc.get(d.doc_id)
+            prev_rank = doc_rank.get(d.doc_id, -1)
+            if (
+                prev is None
+                or ov_score > prev_rank
+                or (
+                    ov_score == prev_rank
+                    and (d.chunk_ordinal, str(d.chunk_id))
+                    < (prev.chunk_ordinal, str(prev.chunk_id))
+                )
+            ):
+                by_doc[d.doc_id] = d
+                doc_rank[d.doc_id] = ov_score
+        ordered = sorted(
+            by_doc.values(),
+            key=lambda c: (
+                -doc_rank.get(c.doc_id, 0),
+                -float(c.authority_weight),
+                -(c.published_date.toordinal() if c.published_date else 0),
+                c.doc_id,
+            ),
+        )
+        return ordered[: max(1, min(int(limit), 80))]
+
+    def read_doc_section(
+        self,
+        principal: PrincipalContext,
+        domain_id: str,
+        doc_id: str,
+        *,
+        section_query: str | None = None,
+        start_ordinal: int = 0,
+        max_chunks: int = 12,
+        include_stale: bool = False,
+    ) -> list[DocChunkRecord]:
+        """In-memory mirror of read_doc_section under principal RLS."""
+        from context_scout.db.repos.pg_doc_agentic_search_tools import select_doc_section_chunks
+
+        clean_did = str(doc_id or "").strip()
+        if not clean_did:
+            return []
+        min_ord = max(0, int(start_ordinal))
+        chunks = sorted(
+            (
+                c
+                for c in self.list_visible_doc_chunks(
+                    principal, domain_id, include_stale=include_stale
+                )
+                if c.doc_id == clean_did and c.chunk_ordinal >= min_ord
+            ),
+            key=lambda c: (c.chunk_ordinal, str(c.chunk_id)),
+        )
+        return select_doc_section_chunks(chunks, section_query=section_query, max_chunks=max_chunks)
+
     def search_doc_chunks_hybrid_rrf(
         self,
         principal: PrincipalContext,
