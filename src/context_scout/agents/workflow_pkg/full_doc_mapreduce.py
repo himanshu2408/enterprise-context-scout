@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -198,9 +199,9 @@ def _smart_bound_document_text(
     """Retain full text up to max_chars; otherwise head + query-anchor windows + tail."""
     if len(clean_text) <= max_chars:
         return clean_text
-    head_budget = max(4_000, max_chars // 3)
-    tail_budget = max(4_000, max_chars // 3)
-    mid_budget = max(2_000, max_chars - head_budget - tail_budget)
+    head_budget = max(400, max_chars // 3)
+    tail_budget = max(400, max_chars // 3)
+    mid_budget = max(200, max_chars - head_budget - tail_budget)
     head = clean_text[:head_budget]
     tail = clean_text[-tail_budget:]
     middle = clean_text[head_budget:-tail_budget]
@@ -216,7 +217,7 @@ def _smart_bound_document_text(
                 hit_positions.append(pos)
         if hit_positions:
             hit_positions.sort()
-            win_size = max(1_200, mid_budget // min(len(hit_positions), 3))
+            win_size = min(mid_budget, max(400, mid_budget // min(len(hit_positions), 3)))
             parts: list[str] = []
             used = 0
             last_end = -1
@@ -290,6 +291,7 @@ def format_reconstructed_full_docs_for_synthesis(
     max_chars_top_docs: int = 9_500,
     max_chars_later_docs: int = 4_000,
     max_total_chars: int = 44_000,
+    top_doc_count: int = 4,
     nonce: str | None = None,
 ) -> list[str]:
     """Format reconstructed full documents in cross-encoder rank order with nonce framing."""
@@ -312,7 +314,11 @@ def format_reconstructed_full_docs_for_synthesis(
     formatted: list[str] = []
     used = 0
     for idx, did in enumerate(ordered_doc_ids):
-        doc_budget = max_chars_top_docs if idx < 4 else max_chars_later_docs
+        doc_budget = max_chars_top_docs if idx < top_doc_count else max_chars_later_docs
+        if idx >= top_doc_count and max_total_chars > used:
+            docs_left = max(1, len(ordered_doc_ids) - idx)
+            fair_budget = max(1_200, ((max_total_chars - used) // docs_left) - 1_050)
+            doc_budget = min(doc_budget, fair_budget)
         rec = reconstruct_and_parse_enterprise_doc(
             did,
             grouped[did],
@@ -550,6 +556,31 @@ def _quote_overlaps_chunk(quote_low: str, chunk: DocChunkRecord) -> bool:
     return shared >= min(2, len(q_toks))
 
 
+def repair_citation_fuzzy_ids(
+    cit: DocCitationSpan,
+    by_id: Mapping[str, DocChunkRecord],
+    by_doc: Mapping[str, Sequence[DocChunkRecord]],
+    slicer: DeterministicSlicer,
+) -> tuple[DocChunkRecord | None, list[DocChunkRecord]]:
+    """Repairs mangled chunk_id UUID or doc_id via get_close_matches if verbatim-verified."""
+    cid, did = str(cit.chunk_id or "").strip(), str(cit.doc_id or "").strip()
+    quote, vq = str(cit.verbatim_quote or "").strip(), slicer.verify_quote
+    if cid and cid not in by_id and quote:
+        cands = [
+            k for k in by_id if len(cid) >= 8 and k.startswith(cid[:8])
+        ] + difflib.get_close_matches(cid, list(by_id), n=3, cutoff=0.78)
+        for cand in dict.fromkeys(cands):
+            if vq(
+                quote=quote, source_text=by_id[cand].verbatim_content, is_doc_prose=True
+            ).is_valid:
+                return by_id[cand], []
+    if did and did in by_doc:
+        return None, list(by_doc[did])
+    if did and (close_d := difflib.get_close_matches(did, list(by_doc), n=2, cutoff=0.78)):
+        return None, [ch for md in close_d for ch in by_doc[md]]
+    return None, []
+
+
 def _anchor_quotes_to_chunks(
     *,
     kb: DomainKnowledgeBrief,
@@ -582,7 +613,19 @@ def _anchor_quotes_to_chunks(
             continue
         quote_text = str(cit.verbatim_quote or "").strip()
         quote_low = quote_text.lower()
-        cand_pool = chunks_by_doc.get(cit.doc_id, []) if cit.doc_id else []
+        fuzzy_chunk, cand_pool = repair_citation_fuzzy_ids(cit, chunks_by_id, chunks_by_doc, slicer)
+        if fuzzy_chunk is not None and str(fuzzy_chunk.chunk_id) not in seen_cids:
+            repaired_span = DocCitationSpan(
+                chunk_id=str(fuzzy_chunk.chunk_id),
+                doc_id=fuzzy_chunk.doc_id,
+                doc_title=fuzzy_chunk.doc_title,
+                source_uri=fuzzy_chunk.source_uri,
+                section_heading=fuzzy_chunk.section_heading or "Main",
+                verbatim_quote=quote_text,
+            )
+            verified.append(repaired_span)
+            seen_cids.add(str(fuzzy_chunk.chunk_id))
+            continue
         matched_chunk: DocChunkRecord | None = None
         if quote_low and len(quote_low) >= 12:
             needle = quote_low[:60]
@@ -657,7 +700,7 @@ def synthesize_mapreduce_domain_brief(
         grouped.keys(),
         key=lambda did: (-float(doc_scores.get(did, 0.0)), first_seen_idx[did]),
     )
-    max_docs = 10 if multi_doc_mode is not False else 6
+    max_docs = 14 if multi_doc_mode is not False else 6
     query_terms = [w for w in re.findall(r"[A-Za-z0-9_-]{3,}", user_prompt)]
     reconstructed: list[ReconstructedDocument] = []
     for did in ordered_doc_ids[:max_docs]:
@@ -710,7 +753,7 @@ def synthesize_mapreduce_domain_brief(
     reduce_nonce = generate_untrusted_nonce()
     evidence_lines: list[str] = []
     chunks_fed = 0
-    for item in surviving[:8]:
+    for item in surviving[:10]:
         rep_chunk = item.chunks[0]
         chunks_fed += len(item.chunks)
         facts_str = "\n".join(f"- {f}" for f in item.extracted_facts[:12]) or "- (no facts)"
@@ -745,12 +788,12 @@ def synthesize_mapreduce_domain_brief(
         "- Synthesize ONLY from the verified per-document facts above.\n"
         "- Keep `exact` documents authoritative; do NOT blend numbers, SLAs, or policies from "
         "unrelated projects/customers.\n"
-        "- Preserve exact dates, numbers, and any explicit negative constraints or exclusions.\n"
-        "- Keep each `verified_citations[].verbatim_quote` to a short exact substring from "
-        "`exact_quotes` or the document text.\n"
-        "- When `sufficiency_verdict` is 'sufficient' or 'partial', include at least one entry "
-        "in `verified_citations` using the exact `chunk_id` and `doc_id` from the Verified "
-        "Document Evidence blocks above.\n"
+        "- Preserve exact dates, numbers, and any explicit negative constraints, scope "
+        "qualifiers, or exclusions; when multiple dated versions exist, cite the latest "
+        "authoritative decision.\n"
+        "- Keep `verified_citations` to 1-5 short exact substrings (`<= 180` chars each; "
+        "at least 1 per matching doc) using the exact `chunk_id` and `doc_id` from the "
+        "Verified Document Evidence blocks above.\n"
         "- Set `sufficiency_verdict` to 'insufficient' with `verified_citations: []` if the "
         "evidence does not answer the question."
     )

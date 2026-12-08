@@ -61,8 +61,8 @@ DEFAULT_EXPORT_DOC_MAX_WITH_SCORES = 12
 DEFAULT_EXPORT_DOC_MAX_FALLBACK = 3
 DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN = 0.03
 DEFAULT_EXPORT_SINGLE_DOC_MAX = 3
-DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR = 0.35
-DEFAULT_EXPORT_MULTI_DOC_CITED_MAX = 6
+DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR = 0.62
+DEFAULT_EXPORT_MULTI_DOC_CITED_MAX = 4
 
 _FACT_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -417,7 +417,7 @@ def select_export_document_ids(
                 threshold = max(relevance_floor, top_score - single_doc_tie_margin)
                 cap = max(max_docs_single_cited, len(out))
             elif verified and multi_doc_mode:
-                threshold = multi_doc_cited_floor
+                threshold = max(multi_doc_cited_floor, top_score - 0.14)
                 cap = min(max_docs_with_scores, max(max_docs_multi_cited, len(out)))
             else:
                 threshold = max(relevance_floor, relative_floor_ratio * top_score)
@@ -459,27 +459,35 @@ def resolve_prompt_fed_doc_ids(
     single_max_docs: int = 10,
     model_id: str | None = None,
 ) -> list[str] | None:
-    """Returns distinct doc_ids fed into synthesis (budget-aligned single-doc, top 16 multi-doc)."""
+    """Returns distinct doc_ids fed into synthesis (margin-adaptive single-doc, 16 multi-doc)."""
     if cached_entry is None:
         return None
-    eff_single = single_max_docs
-    if model_id is not None:
-        from context_scout.agents.workflow_pkg.doc_brief_synthesizer import (
-            _single_doc_hydration_budget,
-        )
+    from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
+        resolve_adaptive_single_max_docs,
+    )
 
-        eff_single = _single_doc_hydration_budget(model_id)[0]
+    eff_single = resolve_adaptive_single_max_docs(
+        cached_entry.doc_scores,
+        model_id=model_id or "",
+        multi_doc_mode=False,
+        default_unscored=single_max_docs,
+    )
     max_docs = 16 if multi_doc_mode else max(1, int(eff_single))
-    out: list[str] = []
+    seen_order: list[str] = []
     seen: set[str] = set()
     for chk in cached_entry.chunks:
         did = str(getattr(chk, "doc_id", "") or "").strip()
         if did and did not in seen:
-            if len(out) >= max_docs:
-                break
             seen.add(did)
-            out.append(did)
-    return out
+            seen_order.append(did)
+    if cached_entry.doc_scores:
+        first_idx = {did: idx for idx, did in enumerate(seen_order)}
+        ordered = sorted(
+            seen_order,
+            key=lambda did: (-float(cached_entry.doc_scores.get(did, 0.0)), first_idx[did]),
+        )
+        return ordered[:max_docs]
+    return seen_order[:max_docs]
 
 
 def resolve_erb_layer_a_cache_path(

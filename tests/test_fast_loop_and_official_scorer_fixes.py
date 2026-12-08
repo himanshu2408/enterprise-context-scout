@@ -494,8 +494,8 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert docs_with_scores == ["doc-1", "doc-2"]
 
-    # Option 1: multi_doc_mode=True supplements uncited docs >= 0.35 (preserving 0.40-0.65 2nd-hop)
-    # up to max(len(verified), 6), while preserving >6 (up to 12) when LLM genuinely cites them!
+    # PR-4: multi_doc_mode=True tightens uncited padding to max(0.62, top_score - 0.14) up to
+    # max(len(verified), 4), while preserving >4 (up to 12) when LLM genuinely cites them!
     assert DEFAULT_EXPORT_DOC_MAX_WITH_SCORES == 12
     nine_doc_scores = {f"doc-{i}": round(0.80 - 0.05 * i, 2) for i in range(1, 10)}
     nine_doc_scores["doc-noise"] = 0.20
@@ -506,8 +506,8 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
         retriever_doc_scores=nine_doc_scores,
         multi_doc_mode=True,
     )
-    assert docs_multi_supp[0] == "doc-2" and len(docs_multi_supp) == 6
-    assert "doc-6" in docs_multi_supp and "doc-noise" not in docs_multi_supp
+    assert docs_multi_supp == ["doc-2", "doc-1", "doc-3"]
+    assert "doc-6" not in docs_multi_supp and "doc-noise" not in docs_multi_supp
     docs_eight_cited = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=[f"doc-{i}" for i in range(1, 9)],
