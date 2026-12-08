@@ -7,6 +7,7 @@ import {
   SSEErrorData,
   SSEStageEvent,
   SSEStageUpdateData,
+  SSETokenDeltaData,
 } from "../types/contracts";
 import { clearCachedAuthSession, resolveAuthHeaders } from "./client";
 
@@ -67,6 +68,11 @@ function dispatchSSEFrame(
       callbacks.onEvent({
         event: "stage_update",
         data: dataObj as unknown as SSEStageUpdateData,
+      });
+    } else if (resolvedType === "token_delta") {
+      callbacks.onEvent({
+        event: "token_delta",
+        data: dataObj as unknown as SSETokenDeltaData,
       });
     } else if (resolvedType === "bounce_back") {
       callbacks.onEvent({

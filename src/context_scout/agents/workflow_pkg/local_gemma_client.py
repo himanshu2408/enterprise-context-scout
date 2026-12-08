@@ -31,11 +31,13 @@ from context_scout.agents.llm_backend import (
 from context_scout.agents.mlx_process_cache import get_process_mlx_cache
 from context_scout.agents.workflow_pkg.code_pointer_fallback import CodePointerFallbackMixin
 from context_scout.agents.workflow_pkg.doc_brief_synthesizer import DocBriefSynthesizerMixin
+from context_scout.agents.workflow_pkg.mlx_streaming_cache import stream_mlx_with_cache
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     _CLIENT_ACTIVE_DOMAINS,
     _CLIENT_GPU_DEGRADED,
     _CLIENT_LAST_CHUNKS_FED,
     _PROCESS_MLX_CACHE,
+    _STREAM_CONTEXT,
     DEFAULT_LOCAL_GEMMA_MODEL,
     MAX_SAFE_KV_SIZE,
     ModelUnavailableError,
@@ -44,6 +46,7 @@ from context_scout.agents.workflow_pkg.models_and_parsing import (
     _resolve_default_domain,
     _strip_gemma4_thought_blocks,
     clear_process_mlx_cache,
+    resolve_mlx_model_for_speed_tier,
 )
 from context_scout.config import ModelGovernancePolicy
 from context_scout.schemas.contracts import (
@@ -611,7 +614,12 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             domain_id, principal=principal, runtime_backend="mlx_lm"
         )
         _cand = (_base_model or self.model_id or "").strip()
-        if _cand.startswith("mlx-community/"):
+        stream_ctx = _STREAM_CONTEXT.get()
+        if stream_ctx is not None:
+            mlx_model_id = resolve_mlx_model_for_speed_tier(
+                _cand, stream_ctx.speed_tier, adapter_path=adapter_path
+            )
+        elif _cand.startswith("mlx-community/"):
             mlx_model_id = _cand
         elif _cand in ("Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"):
             mlx_model_id = "mlx-community/Qwen3.8-27B-4bit"
@@ -620,7 +628,9 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         elif str(self.model_id or "").startswith("mlx-community/"):
             mlx_model_id = str(self.model_id)
         else:
-            mlx_model_id = "mlx-community/gemma-4-26b-a4b-it-4bit"
+            mlx_model_id = resolve_mlx_model_for_speed_tier(
+                _cand, "accurate", adapter_path=adapter_path
+            )
         cache_key = f"{mlx_model_id}:{domain_id or 'base'}:{adapter_path or 'base_only'}"
 
         lock_timeout_s = max(float(self.timeout_seconds), 60.0)
@@ -662,20 +672,38 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
                     add_generation_prompt=True,
                 )
 
-            gen_kwargs: dict[str, Any] = {
-                "prompt": formatted,
-                "max_tokens": max_tokens,
-                "verbose": False,
-            }
+            sampler = None
             try:
                 from mlx_lm.sample_utils import make_sampler
 
                 # Pure greedy decoding (temp=0.0, no repetition_penalty distortion) prevents
                 # 4-bit quantized subword glitches on repeated technical terms.
-                gen_kwargs["sampler"] = make_sampler(temp=0.0)
+                sampler = make_sampler(temp=0.0)
             except Exception as exc:
                 logger.debug("mlx_lm.sample_utils unavailable (%s)", type(exc).__name__)
 
+            if hasattr(mlx_lm, "stream_generate"):
+                return stream_mlx_with_cache(
+                    model=model,
+                    tokenizer=tokenizer,
+                    formatted_prompt=formatted,
+                    mlx_model_id=mlx_model_id,
+                    adapter_path=adapter_path,
+                    domain_id=domain_id,
+                    principal=principal,
+                    max_tokens=max_tokens,
+                    max_kv_size=self.max_kv_size,
+                    stream_generate_fn=mlx_lm.stream_generate,
+                    sampler=sampler,
+                )
+
+            gen_kwargs: dict[str, Any] = {
+                "prompt": formatted,
+                "max_tokens": max_tokens,
+                "verbose": False,
+            }
+            if sampler is not None:
+                gen_kwargs["sampler"] = sampler
             try:
                 raw = str(mlx_lm.generate(model, tokenizer, **gen_kwargs))
             except TypeError:

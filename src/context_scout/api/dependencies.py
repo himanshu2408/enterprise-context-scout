@@ -26,6 +26,14 @@ if TYPE_CHECKING:
     from context_scout.agents.scout_workflow import LocalGemmaClient
 
 from context_scout.agents.domain_registry import DomainRegistry
+from context_scout.api.singletons import (
+    get_reranker_singleton,
+    get_session_manager_singleton,
+    get_workflow_singleton,
+    init_app_singletons,
+    reset_app_singletons,
+    shutdown_app_singletons,
+)
 from context_scout.config import (
     ScoutSettings,
     get_normalized_environment,
@@ -1066,6 +1074,25 @@ def get_local_gemma_client() -> LocalGemmaClient:
             if _local_gemma_client is None:
                 from context_scout.agents.scout_workflow import LocalGemmaClient
 
+                settings = ScoutSettings()
                 registry = get_domain_registry()
-                _local_gemma_client = LocalGemmaClient(adapter_pool=registry.adapter_pool)
+                _local_gemma_client = LocalGemmaClient(
+                    endpoint_url=settings.local_mlx_endpoint,
+                    model_id=settings.primary_model_id,
+                    max_kv_size=min(settings.local_max_kv_tokens, 32_768),
+                    adapter_pool=registry.adapter_pool,
+                    timeout_seconds=settings.local_mlx_timeout_seconds,
+                    use_live_mlx=settings.use_live_mlx,
+                    domain_registry=registry,
+                )
     return _local_gemma_client
+
+
+__all__ = [
+    "get_reranker_singleton",
+    "get_session_manager_singleton",
+    "get_workflow_singleton",
+    "init_app_singletons",
+    "reset_app_singletons",
+    "shutdown_app_singletons",
+]

@@ -1083,7 +1083,7 @@ def get_reranker_provider(
     settings: ScoutSettings | None = None,
     *,
     model_id: str | None = None,
-    provider_mode: Literal["local", "vllm", "tei", "sentence-transformers"] | None = None,
+    provider_mode: Literal["auto", "local", "vllm", "tei", "sentence-transformers"] | None = None,
     endpoint_url: str | None = None,
     api_key: str | None = None,
     api_mode: Literal["auto", "rerank", "score"] | None = None,
@@ -1096,6 +1096,14 @@ def get_reranker_provider(
     resolved_endpoint = endpoint_url if endpoint_url is not None else cfg.reranker_endpoint_url
     resolved_api_key = api_key if api_key is not None else cfg.reranker_api_key
     resolved_api_mode = api_mode or cfg.reranker_api_mode
+
+    if resolved_mode == "auto":
+        if resolved_endpoint and resolved_endpoint.strip():
+            resolved_mode = "vllm"
+        elif cfg.use_live_mlx or cfg.normalized_environment in {"production", "staging"}:
+            resolved_mode = "sentence-transformers"
+        else:
+            resolved_mode = "local"
 
     if resolved_mode in {"vllm", "tei"} or (resolved_endpoint and resolved_endpoint.strip()):
         if not resolved_endpoint or not resolved_endpoint.strip():
