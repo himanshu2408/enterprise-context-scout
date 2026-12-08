@@ -541,7 +541,7 @@ def test_cold_vs_cached_multi_doc_mode_parity_seam() -> None:
         multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=cached_entry),
     )
     assert cold_out[2] == warm_out[2]
-    assert len(cold_out[2]) == 6
+    assert len(cold_out[2]) == 4
 
 
 def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) -> None:

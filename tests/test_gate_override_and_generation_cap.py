@@ -131,5 +131,4 @@ def test_brief_synthesis_generation_cap_is_not_the_old_2560_for_both_attempts() 
             pre_retrieved_chunks=[ch],
         )
     assert kb is not None
-    assert len(caps) == 2
-    assert all(c == BRIEF_SYNTHESIS_MAX_TOKENS for c in caps)
+    assert caps == [BRIEF_SYNTHESIS_MAX_TOKENS, 384]
