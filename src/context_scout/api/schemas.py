@@ -205,6 +205,7 @@ class ScoutStreamRequest(BaseModel):
     normalized_rrf_score: float | None = Field(default=None, ge=0.0, le=1.0)
     max_bounce_backs: int = Field(default=1, ge=0, le=3)
     source_filter: Literal["all", "code", "wiki", "jira"] = "all"
+    speed_tier: Literal["accurate", "fast"] = "accurate"
 
     @field_validator("query", "domain_id")
     @classmethod
@@ -275,6 +276,18 @@ class SSEBounceBackEvent(BaseModel):
     paid_tokens_spent: int = 0
     cost_usd: float = 0.0
     details: str = "$0 local bounce-back loop triggered to resolve missing symbols"
+    timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+
+class SSETokenDeltaEvent(BaseModel):
+    """Live Stage-3 synthesis token delta emitted over Server-Sent Events."""
+
+    event_type: Literal["token_delta"] = "token_delta"
+    stage: int = 3
+    delta: str
+    model_id: str | None = None
+    speed_tier: Literal["accurate", "fast"] = "accurate"
+    token_index: int = 0
     timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 

@@ -316,9 +316,20 @@ export interface ScoutTokenSavingsBreakdown {
 
 export type SSEEventType =
   | "stage_update"
+  | "token_delta"
   | "bounce_back"
   | "context_pack_ready"
   | "error";
+
+export interface SSETokenDeltaData {
+  event_type?: "token_delta";
+  stage?: number;
+  delta: string;
+  model_id?: string | null;
+  speed_tier?: "accurate" | "fast";
+  token_index?: number;
+  timestamp?: string;
+}
 
 export interface SSEStageUpdateData {
   event_type?: "stage_update";
@@ -367,6 +378,7 @@ export interface SSEErrorData {
 
 export type SSEStageEvent =
   | { event: "stage_update"; data: SSEStageUpdateData }
+  | { event: "token_delta"; data: SSETokenDeltaData }
   | { event: "bounce_back"; data: SSEBounceBackData }
   | { event: "context_pack_ready"; data: SSEContextPackReadyData }
   | { event: "error"; data: SSEErrorData };
@@ -516,6 +528,7 @@ export interface ScoutQueryRequest {
   max_bounce_backs?: number;
   session_id?: string;
   branch_id?: string;
+  speed_tier?: "accurate" | "fast";
 }
 
 export interface ScoutQueryResponse {

@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import anyio
 import psycopg.errors
@@ -29,6 +29,7 @@ from context_scout.agents.scout_workflow import (
     LocalGemmaClient,
     ScoutWorkflow,
 )
+from context_scout.agents.workflow_pkg.models_and_parsing import stream_execution_context
 from context_scout.api.dependencies import (
     get_domain_registry,
     get_local_gemma_client,
@@ -36,6 +37,7 @@ from context_scout.api.dependencies import (
     get_repo_root,
     get_repository,
     get_telemetry_tracer,
+    get_workflow_singleton,
 )
 from context_scout.api.schemas import (
     ScoutQueryResponse,
@@ -45,6 +47,7 @@ from context_scout.api.schemas import (
     SSEContextPackReadyEvent,
     SSEErrorEvent,
     SSEStageEvent,
+    SSETokenDeltaEvent,
 )
 from context_scout.db.repositories import InMemoryRLSRepository, PostgresRLSRepository
 from context_scout.schemas.contracts import (
@@ -298,6 +301,7 @@ def _record_scout_metrics_and_audit(
 @router.post("/scout/query", response_model=ScoutQueryResponse)
 def query_scout(
     request: ScoutStreamRequest,
+    http_request: Request,
     principal: Annotated[PrincipalContext, Depends(get_principal_context)],
     registry: Annotated[DomainRegistry, Depends(get_domain_registry)],
     repo: Annotated[Any, Depends(get_repository)],
@@ -361,43 +365,54 @@ def query_scout(
                 active_trace_id,
             )
         try:
-            if request.domain_id == "federated_all":
-                coordinator = FederatedScoutCoordinator(
-                    registry=registry,
-                    repo=repo,
-                    local_client=local_client,
-                    federated_domain_id=request.domain_id,
-                )
-                result = coordinator.run(
-                    user_prompt=request.query,
-                    principal=principal,
-                    trace_id=active_trace_id,
-                    normalized_rrf_score=None,
-                    doc_chunks=None,
-                    max_bounce_backs=request.max_bounce_backs,
-                    source_filter=request.source_filter,
-                    session_id=request.session_id,
-                    branch_id=request.branch_id or request.snapshot_id,
-                    graph_mode=request.graph_mode,
-                )
-            else:
-                workflow = ScoutWorkflow(
-                    registry=registry,
-                    repo=repo,
-                    local_client=local_client,
-                )
-                result = workflow.run(
-                    user_prompt=request.query,
-                    principal=principal,
-                    domain_id=request.domain_id,
-                    trace_id=active_trace_id,
-                    normalized_rrf_score=None,
-                    max_bounce_backs=request.max_bounce_backs,
-                    source_filter=request.source_filter,
-                    session_id=request.session_id,
-                    branch_id=request.branch_id or request.snapshot_id,
-                    graph_mode=request.graph_mode,
-                )
+            with stream_execution_context(
+                on_token_delta=None,
+                principal=principal,
+                session_id=request.session_id,
+                speed_tier=request.speed_tier,
+                emit_token_deltas=False,
+            ):
+                if request.domain_id == "federated_all":
+                    coordinator = get_workflow_singleton(
+                        FederatedScoutCoordinator,
+                        http_request=http_request,
+                        registry=registry,
+                        repo=repo,
+                        local_client=local_client,
+                        federated_domain_id=request.domain_id,
+                    )
+                    result = coordinator.run(
+                        user_prompt=request.query,
+                        principal=principal,
+                        trace_id=active_trace_id,
+                        normalized_rrf_score=None,
+                        doc_chunks=None,
+                        max_bounce_backs=request.max_bounce_backs,
+                        source_filter=request.source_filter,
+                        session_id=request.session_id,
+                        branch_id=request.branch_id or request.snapshot_id,
+                        graph_mode=request.graph_mode,
+                    )
+                else:
+                    workflow = get_workflow_singleton(
+                        ScoutWorkflow,
+                        http_request=http_request,
+                        registry=registry,
+                        repo=repo,
+                        local_client=local_client,
+                    )
+                    result = workflow.run(
+                        user_prompt=request.query,
+                        principal=principal,
+                        domain_id=request.domain_id,
+                        trace_id=active_trace_id,
+                        normalized_rrf_score=None,
+                        max_bounce_backs=request.max_bounce_backs,
+                        source_filter=request.source_filter,
+                        session_id=request.session_id,
+                        branch_id=request.branch_id or request.snapshot_id,
+                        graph_mode=request.graph_mode,
+                    )
         except (ValueError, psycopg.errors.DataError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -601,45 +616,73 @@ async def stream_scout(
                         active_trace_id,
                     )
                 if is_federated:
-                    coordinator = FederatedScoutCoordinator(
+                    coordinator = get_workflow_singleton(
+                        FederatedScoutCoordinator,
+                        http_request=http_request,
                         registry=registry,
                         repo=repo,
                         local_client=local_client,
                         federated_domain_id=request.domain_id,
                     )
-                    return await asyncio.to_thread(
-                        coordinator.run,
-                        user_prompt=request.query,
-                        principal=principal,
-                        trace_id=active_trace_id,
-                        normalized_rrf_score=None,
-                        doc_chunks=None,
-                        max_bounce_backs=request.max_bounce_backs,
-                        on_stage_event=push_stage_event,
-                        source_filter=request.source_filter,
-                        session_id=request.session_id,
-                        branch_id=request.branch_id or request.snapshot_id,
-                        graph_mode=request.graph_mode,
-                    )
-                workflow = ScoutWorkflow(
+
+                    def _run_fed() -> ImplementationContextPack | InsufficientContextDiagnostic:
+                        with stream_execution_context(
+                            on_token_delta=push_stage_event,
+                            principal=principal,
+                            session_id=request.session_id,
+                            speed_tier=request.speed_tier,
+                        ):
+                            return cast(
+                                ImplementationContextPack | InsufficientContextDiagnostic,
+                                coordinator.run(
+                                    user_prompt=request.query,
+                                    principal=principal,
+                                    trace_id=active_trace_id,
+                                    normalized_rrf_score=None,
+                                    doc_chunks=None,
+                                    max_bounce_backs=request.max_bounce_backs,
+                                    on_stage_event=push_stage_event,
+                                    source_filter=request.source_filter,
+                                    session_id=request.session_id,
+                                    branch_id=request.branch_id or request.snapshot_id,
+                                    graph_mode=request.graph_mode,
+                                ),
+                            )
+
+                    return await asyncio.to_thread(_run_fed)
+                workflow = get_workflow_singleton(
+                    ScoutWorkflow,
+                    http_request=http_request,
                     registry=registry,
                     repo=repo,
                     local_client=local_client,
                 )
-                return await asyncio.to_thread(
-                    workflow.run,
-                    user_prompt=request.query,
-                    principal=principal,
-                    domain_id=request.domain_id,
-                    trace_id=active_trace_id,
-                    normalized_rrf_score=None,
-                    max_bounce_backs=request.max_bounce_backs,
-                    on_stage_event=push_stage_event,
-                    source_filter=request.source_filter,
-                    session_id=request.session_id,
-                    branch_id=request.branch_id or request.snapshot_id,
-                    graph_mode=request.graph_mode,
-                )
+
+                def _run_single() -> ImplementationContextPack | InsufficientContextDiagnostic:
+                    with stream_execution_context(
+                        on_token_delta=push_stage_event,
+                        principal=principal,
+                        session_id=request.session_id,
+                        speed_tier=request.speed_tier,
+                    ):
+                        return cast(
+                            ImplementationContextPack | InsufficientContextDiagnostic,
+                            workflow.run(
+                                user_prompt=request.query,
+                                principal=principal,
+                                domain_id=request.domain_id,
+                                trace_id=active_trace_id,
+                                normalized_rrf_score=None,
+                                max_bounce_backs=request.max_bounce_backs,
+                                on_stage_event=push_stage_event,
+                                source_filter=request.source_filter,
+                                session_id=request.session_id,
+                                branch_id=request.branch_id or request.snapshot_id,
+                                graph_mode=request.graph_mode,
+                            ),
+                        )
+
+                return await asyncio.to_thread(_run_single)
             finally:
                 if not loop.is_closed():
                     with contextlib.suppress(RuntimeError):
@@ -769,6 +812,14 @@ async def stream_scout(
                     else:
                         failed_stages.add(stage_num)
 
+                elif ev_type == "token_delta":
+                    td = SSETokenDeltaEvent(
+                        delta=str(ev.get("delta") or ""),
+                        model_id=str(ev["model_id"]) if ev.get("model_id") else None,
+                        speed_tier=("fast" if ev.get("speed_tier") == "fast" else "accurate"),
+                        token_index=int(ev.get("token_index") or 0),
+                    )
+                    yield f"event: token_delta\ndata: {td.model_dump_json()}\n\n"
                 elif ev_type == "bounce_back":
                     bounce_emitted = True
                     fb = str(

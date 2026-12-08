@@ -256,4 +256,52 @@ describe("PR-2 Web-UI auth, SSE buffering/abort, strict Mermaid, and mock 401/40
     expect(code).not.toContain("<script>");
     expect(code).not.toContain("click A");
   });
+
+  it("parses token_delta SSE frames cleanly alongside stage_update events", async () => {
+    const baseFetch = installMockApiFetch();
+    const encoder = new TextEncoder();
+    const ssePayload =
+      'event: token_delta\ndata: {"event_type":"token_delta","delta":"hello ","speed_tier":"fast","token_index":1}\n\n' +
+      'event: stage_update\ndata: {"stage":3,"stage_name":"Stage 3","status":"completed","details":"done"}\n\n';
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ssePayload));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/v1/scout/stream")) {
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return baseFetch(input, init);
+      })
+    );
+
+    const received: SSEStageEvent[] = [];
+    await new Promise<void>((resolve) => {
+      streamScoutWorkflow({
+        request: {
+          domain_id: "code_architecture_scout",
+          query: "Stream tokens",
+          speed_tier: "fast",
+        },
+        principal: TEST_ENGINEER_PRINCIPAL,
+        onEvent: (ev) => received.push(ev),
+        onError: () => resolve(),
+        onComplete: () => resolve(),
+      });
+    });
+
+    expect(received.map((e) => e.event)).toEqual(["token_delta", "stage_update"]);
+    if (received[0]?.event === "token_delta") {
+      expect(received[0].data.delta).toBe("hello ");
+      expect(received[0].data.speed_tier).toBe("fast");
+    }
+  });
 });

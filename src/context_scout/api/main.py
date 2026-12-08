@@ -20,6 +20,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from context_scout.api.dependencies import (
     _REQUEST_PRINCIPAL_SLOT,
     authenticate_headers,
+    init_app_singletons,
+    shutdown_app_singletons,
     validate_auth_secret,
 )
 from context_scout.api.routes import api_router
@@ -70,7 +72,11 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Upfront fail-closed validation: abort server startup if secret is insecure or unconfigured
         validate_auth_secret()
-        yield
+        init_app_singletons(app)
+        try:
+            yield
+        finally:
+            shutdown_app_singletons(app)
 
     app = FastAPI(
         title="Enterprise Context Scout API",

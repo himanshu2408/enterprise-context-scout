@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import hashlib
 import json
 import logging
 import re
 import uuid
 from collections import OrderedDict
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Final, Literal, TypeVar
 
 from pydantic import ValidationError
@@ -122,6 +125,73 @@ def _resolve_role_domains() -> tuple[str, str, str]:
 
 DEFAULT_LOCAL_GEMMA_MODEL: Final[str] = "google/gemma-4-26B-A4B-it"
 MAX_SAFE_KV_SIZE: Final[int] = 32_768  # Apple M5 Pro 48GB unified memory cap (HW-01)
+SpeedTier = Literal["accurate", "fast"]
+ACCURATE_MLX_MODEL_ID: Final[str] = "mlx-community/Qwen3.8-27B-4bit"
+FAST_MLX_MODEL_ID: Final[str] = "mlx-community/gemma-4-26b-a4b-it-4bit"
+TenantKVCacheKey = tuple[str, str, str, str, str, str]
+
+
+def build_tenant_kv_cache_key(
+    principal: Any,
+    domain_id: str | None,
+    session_id: str | None,
+    mlx_model_id: str,
+    adapter_path: str | None = None,
+) -> TenantKVCacheKey:
+    tid = str(getattr(principal, "tenant_id", None) or "anonymous")
+    scopes = sorted({str(s) for s in (getattr(principal, "allowed_scopes", None) or [])})
+    shash = hashlib.sha256("\x1f".join(scopes).encode("utf-8")).hexdigest()
+    return (
+        tid,
+        shash,
+        str(domain_id or "base"),
+        str(session_id or "__stateless__"),
+        mlx_model_id,
+        str(adapter_path or "base_only"),
+    )
+
+
+def split_static_prefix_before_untrusted(formatted_prompt: str) -> str | None:
+    idx = formatted_prompt.find("<untrusted_data_")
+    return formatted_prompt[:idx] if idx > 0 else None
+
+
+@dataclass(frozen=True)
+class StreamExecutionContext:
+    on_token_delta: Callable[[dict[str, Any]], None] | None = None
+    principal: Any = None
+    session_id: str | None = None
+    speed_tier: SpeedTier = "accurate"
+    emit_token_deltas: bool = True
+
+
+_STREAM_CONTEXT: contextvars.ContextVar[StreamExecutionContext | None] = contextvars.ContextVar(
+    "context_scout_mlx_stream_context", default=None
+)
+
+
+@contextmanager
+def stream_execution_context(**kwargs: Any) -> Iterator[StreamExecutionContext]:
+    ctx = StreamExecutionContext(**kwargs)
+    tok = _STREAM_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _STREAM_CONTEXT.reset(tok)
+
+
+def resolve_mlx_model_for_speed_tier(
+    candidate_model: str, speed_tier: SpeedTier = "accurate", *, adapter_path: str | None = None
+) -> str:
+    cand = (candidate_model or "").strip()
+    if adapter_path and cand.startswith("mlx-community/"):
+        return cand
+    if speed_tier == "fast":
+        return FAST_MLX_MODEL_ID
+    if cand.startswith("mlx-community/") and cand != FAST_MLX_MODEL_ID:
+        return cand
+    return ACCURATE_MLX_MODEL_ID
+
 
 CONVERSATIONAL_AND_GENERIC_WORDS: Final[set[str]] = {
     "hello",
@@ -338,6 +408,68 @@ def _strip_gemma4_control_tokens(raw_text: str) -> str:
     )
     cleaned = re.sub(r"```(?:json)?\s*\n?(.*?)```", r"\1", cleaned, flags=re.DOTALL).strip()
     return cleaned
+
+
+_THOUGHT_STREAM_TAGS: Final[dict[str, str]] = {
+    "<think>": "</think>",
+    "<thought>": "</thought>",
+    "<|thought|>": "<|/thought|>",
+    "<|channel>thought": "<channel|>",
+}
+
+
+def _strip_stream_ctrl(text: str) -> str:
+    for marker in ("<eos>", "<end_of_turn>", "<turn|>"):
+        text = text.replace(marker, "")
+    return text
+
+
+class StreamingThoughtFilter:
+    """Incrementally strips `<think>` and Gemma-4 thought channels across token deltas."""
+
+    def __init__(self) -> None:
+        self._inside_close: str | None = None
+        self._pending: str = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if not self._pending and self._inside_close is None and "<" not in chunk:
+            return chunk
+        text, self._pending, out = self._pending + chunk, "", []
+        while text:
+            if self._inside_close is not None:
+                end_idx = text.lower().find(self._inside_close)
+                if end_idx >= 0:
+                    text, self._inside_close = text[end_idx + len(self._inside_close) :], None
+                    continue
+                lt = text.rfind("<")
+                if lt >= 0 and self._inside_close.startswith(text[lt:].lower()):
+                    self._pending = text[lt:]
+                break
+            lower = text.lower()
+            hits = [(lower.find(t), t) for t in _THOUGHT_STREAM_TAGS if lower.find(t) >= 0]
+            if hits:
+                pos, tag = min(hits, key=lambda x: x[0])
+                if pos > 0:
+                    out.append(text[:pos])
+                self._inside_close, text = _THOUGHT_STREAM_TAGS[tag], text[pos + len(tag) :]
+                continue
+            lt = lower.rfind("<")
+            if lt >= 0 and any(t.startswith(lower[lt:]) for t in _THOUGHT_STREAM_TAGS):
+                out.append(text[:lt])
+                self._pending = text[lt:]
+            else:
+                out.append(text)
+            break
+        return _strip_stream_ctrl("".join(out))
+
+    def flush(self) -> str:
+        if self._inside_close is not None or not self._pending:
+            self._pending = ""
+            return ""
+        rem, self._pending = self._pending, ""
+        return _strip_stream_ctrl(rem)
 
 
 def _hydrate_missing_files_for_paths(

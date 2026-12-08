@@ -204,6 +204,8 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
 
   const [query, setQuery] = useState<string>("");
   const [mode, setMode] = useState<"stream" | "rest">("stream");
+  const [speedTier, setSpeedTier] = useState<"accurate" | "fast">("accurate");
+  const [streamedPreview, setStreamedPreview] = useState<string>("");
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [timelineExpanded, setTimelineExpanded] = useState<boolean>(true);
   const [expandedStageId, setExpandedStageId] = useState<number | null>(null);
@@ -277,6 +279,7 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
       setShieldSafe(false);
       setAbstainedDiagnostic(null);
       setApiError(null);
+      setStreamedPreview("");
       setExpandedStageId(null);
     }
   }, [scopeResetVersion, pipelineStages]);
@@ -303,6 +306,7 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
     setShieldSafe(false);
     setAbstainedDiagnostic(null);
     setApiError(null);
+    setStreamedPreview("");
     setTimelineExpanded(true);
     setExpandedStageId(null);
   };
@@ -425,6 +429,13 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
           return st;
         })
       );
+      return;
+    }
+
+    if (evt.event === "token_delta") {
+      if (evt.data.delta) {
+        setStreamedPreview((prev) => `${prev}${evt.data.delta}`);
+      }
       return;
     }
 
@@ -645,6 +656,7 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
       domain_id: selectedDomain,
       query: trimmedQuery,
       source_filter: sourceFilter,
+      ...(speedTier !== "accurate" ? { speed_tier: speedTier } : {}),
       ...(activeSessionId ? { session_id: activeSessionId } : {}),
       ...(selectedBranchId ? { branch_id: selectedBranchId } : {}),
     };
@@ -892,6 +904,18 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
           >
             Fast REST Sync
           </button>
+          <button
+            type="button"
+            className={`mode-btn ${speedTier === "fast" ? "mode-btn-active" : ""}`}
+            onClick={() =>
+              setSpeedTier((prev) => (prev === "accurate" ? "fast" : "accurate"))
+            }
+            disabled={isRunning}
+            title="Toggle between Qwen3.8-27B (accurate) and Gemma-4-26B MoE (fast)"
+            data-testid="speed-tier-btn"
+          >
+            {speedTier === "fast" ? "Tier: Fast (MoE)" : "Tier: Accurate"}
+          </button>
         </div>
       </div>
 
@@ -1007,6 +1031,21 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
             <strong>Request Failed (Fail-Closed)</strong>
           </div>
           <p className="alert-banner-body">{apiError}</p>
+        </div>
+      )}
+
+      {streamedPreview && isRunning && (
+        <div
+          className="alert-banner alert-banner-info"
+          data-testid="live-token-delta-preview"
+        >
+          <div className="alert-banner-header">
+            <Loader2 size={15} className="spin" />
+            <strong>Live Synthesis Stream ($0 Local MLX)</strong>
+          </div>
+          <pre className="alert-banner-body" style={{ whiteSpace: "pre-wrap" }}>
+            {streamedPreview.slice(-1200)}
+          </pre>
         </div>
       )}
 

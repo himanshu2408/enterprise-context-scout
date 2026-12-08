@@ -635,8 +635,8 @@ class ScoutSettings(BaseSettings):
     embedding_endpoint_url: str | None = Field(default=None)
     embedding_api_key: str | None = Field(default=None)
     reranker_model_id: str = Field(default="BAAI/bge-reranker-v2-m3")
-    reranker_provider: Literal["local", "vllm", "tei", "sentence-transformers"] = Field(
-        default="local"
+    reranker_provider: Literal["auto", "local", "vllm", "tei", "sentence-transformers"] = Field(
+        default="auto"
     )
     reranker_endpoint_url: str | None = Field(default=None)
     reranker_api_key: str | None = Field(default=None)
@@ -661,6 +661,21 @@ class ScoutSettings(BaseSettings):
     embedding_dimensions: int = Field(default=768, ge=128, le=4096)
     local_max_kv_tokens: int = Field(default=32_768, ge=4_096, le=131_072)
     local_mlx_endpoint: str = Field(default="http://127.0.0.1:8000/v1")
+    use_live_mlx: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "use_live_mlx",
+            "CONTEXT_SCOUT_USE_LIVE_MLX",
+            "SCOUT_USE_LIVE_MLX",
+        ),
+        description="Enables live in-process Apple Silicon MLX inference.",
+    )
+    local_mlx_timeout_seconds: float = Field(
+        default=120.0,
+        ge=5.0,
+        le=600.0,
+        description="Timeout in seconds for live MLX generation and GPU lock acquisition.",
+    )
     zoekt_endpoint_url: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
