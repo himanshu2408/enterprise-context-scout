@@ -20,6 +20,7 @@ from context_scout.agents.mlx_process_cache import get_helper_mlx_cache, get_pro
 from context_scout.config import ModelGovernancePolicy, ScoutSettings
 from context_scout.db.repos.pg_doc_agentic_tools import (
     _build_quorum_anchor_tsquery,
+    _build_scope_gin_where,
     _build_title_anchor_tsquery,
     _extract_tsquery_tokens,
 )
@@ -275,6 +276,7 @@ def test_pr_b_quorum_and_title_tsquery_builders() -> None:
         "dom_x",
         [0.1] * 768,
         ["alpha one", "bravo two", "charlie three"],
+        source_types=["confluence"],
         title_query="Redwood Gateway Failover",
     )
     pool_sql, pool_params = next((s, p) for s, p in executed if "_fts_mt" in s)
@@ -282,7 +284,39 @@ def test_pr_b_quorum_and_title_tsquery_builders() -> None:
     assert "SELECT dc.chunk_id, dc.doc_title, dc.section_heading" in mt_block
     assert "SELECT m.chunk_id, m.doc_title, m.section_heading" in mt_block
     assert "dc.fts_doc," not in mt_block and "m.fts_doc" not in mt_block
-    assert 400 in pool_params and 350 in pool_params and 1200 in pool_params
+    assert "LOWER(btrim(dc.source_type)) = ANY(%s::text[])" in mt_block
+    assert "AND NOT dc.is_stale" in mt_block
+    assert "OR NOT dc.is_stale" not in pool_sql
+    assert "_fts_m1_ids AS MATERIALIZED" in pool_sql
+    assert "_fts_mq_ids AS MATERIALIZED" in pool_sql
+    assert "v_hnsw AS MATERIALIZED" in pool_sql
+    v_hnsw_block = pool_sql.split("v_hnsw AS MATERIALIZED", 1)[1].split("v AS (", 1)[0]
+    assert "source_type) =" not in v_hnsw_block and "WHERE" in v_hnsw_block
+    assert "published_date" not in v_hnsw_block.split("FROM", 1)[1]
+    assert 400 in pool_params and 350 in pool_params and 600 in pool_params
+
+    executed.clear()
+    PostgresRLSRepository().fetch_agentic_candidate_pool(
+        cast(Any, _RecordingConn()),
+        "dom_x",
+        [0.1] * 768,
+        ["alpha one"],
+    )
+    unfilt_sql = next(s for s, _ in executed if "_fts_m1" in s)
+    assert "v_hnsw AS MATERIALIZED" not in unfilt_sql
+
+    class _ScopeConn:
+        def __init__(self, val: str) -> None:
+            self.val = val
+
+        def execute(self, _sql: str) -> Any:
+            return types.SimpleNamespace(fetchone=lambda: (self.val,))
+
+    s_sql, s_params = _build_scope_gin_where(cast(Any, _ScopeConn("public_eng,team_x")), alias="dc")
+    assert s_sql == "AND dc.allowed_scopes && %s::text[]" and s_params == [["public_eng", "team_x"]]
+    assert _build_scope_gin_where(
+        cast(Any, _ScopeConn("system:connector_ingest,public_eng")), alias="dc"
+    ) == ("", [])
 
 
 def test_pr_b_qwen3_untrained_head_guard_and_auto_routing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,7 +371,7 @@ def test_pr_b_mlx_qwen3_batched_logits_truncation_helper_cache_and_lock(
 
     monkeypatch.setattr("context_scout.retrieval.rerank_utils.GPUMutualExclusionLock", _SpyLock)
     get_helper_mlx_cache().clear()
-    get_process_mlx_cache().clear()
+    proc_misses_before = int(get_process_mlx_cache().stats()["misses"])
     try:
         provider = MLXQwen3CausalRerankerProvider(
             model_id="mlx-community/Qwen3-Reranker-0.6B-4bit", max_length=160, batch_size=8
@@ -378,7 +412,7 @@ def test_pr_b_mlx_qwen3_batched_logits_truncation_helper_cache_and_lock(
         m_load.assert_called_once_with("mlx-community/Qwen3-Reranker-0.6B-4bit")
         assert cache_calls["limit"] == 256 * 1024 * 1024
         assert cache_calls["cleared"] == 1
-        assert get_process_mlx_cache().stats()["misses"] == 0
+        assert int(get_process_mlx_cache().stats()["misses"]) == proc_misses_before
         assert locked == ["enter", "exit"]
         assert fake["batch_shapes"] == [
             (8, 160),
@@ -688,6 +722,112 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
             assert gin_ms < 50.0, f"GIN EXPLAIN exceeded 50ms: {gin_ms:.2f}ms"
             assert "idx_doc_chunks_fts" in gin_text
             assert '"Node Type": "Seq Scan"' not in gin_text
+
+            # Verify arrayoverlap LEAKPROOF pushes scopes & source_type indexes
+            lp_row = conn.execute(
+                "SELECT proleakproof FROM pg_proc "
+                "WHERE oid = 'pg_catalog.arrayoverlap(anyarray, anyarray)'::regprocedure;"
+            ).fetchone()
+            assert lp_row and lp_row[0] is True
+            scope_rows = conn.execute(
+                """
+                EXPLAIN (ANALYZE, FORMAT JSON)
+                SELECT dc.chunk_id
+                FROM doc_chunks dc
+                WHERE dc.allowed_scopes && ARRAY['exec_restricted']::text[];
+                """
+            ).fetchall()
+            sc_obj: Any = (
+                json.loads(scope_rows[0][0])
+                if isinstance(scope_rows[0][0], str)
+                else scope_rows[0][0]
+            )
+            sc_ms = float(cast(list[dict[str, Any]], sc_obj)[0]["Execution Time"])
+            sc_text = json.dumps(sc_obj)
+            assert sc_ms < 50.0, f"Scopes EXPLAIN exceeded 50ms: {sc_ms:.2f}ms"
+            assert "idx_doc_chunks_scopes" in sc_text
+            assert '"Node Type": "Seq Scan"' not in sc_text
+            assert '"Node Type": "Parallel Seq Scan"' not in sc_text
+
+            src_rows = conn.execute(
+                """
+                EXPLAIN (ANALYZE, FORMAT JSON)
+                SELECT dc.chunk_id
+                FROM doc_chunks dc
+                WHERE dc.domain_id = %s
+                  AND NOT dc.is_stale
+                  AND dc.allowed_scopes && ARRAY['public_eng']::text[]
+                  AND dc.source_type IS NOT NULL
+                  AND btrim(dc.source_type) <> ''
+                  AND LOWER(btrim(dc.source_type)) = ANY(ARRAY['confluence']::text[]);
+                """,
+                (dom,),
+            ).fetchall()
+            ss_raw = src_rows[0][0]
+            ss_obj: Any = json.loads(ss_raw) if isinstance(ss_raw, str) else ss_raw
+            ss_ms = float(cast(list[dict[str, Any]], ss_obj)[0]["Execution Time"])
+            ss_text = json.dumps(ss_obj)
+            assert ss_ms < 50.0, f"SourceType EXPLAIN exceeded 50ms: {ss_ms:.2f}ms"
+            assert "idx_doc_chunks_source_type" in ss_text
+            assert '"Node Type": "Seq Scan"' not in ss_text
+            assert '"Node Type": "Parallel Seq Scan"' not in ss_text
+
+            # Verify 2-stage v_hnsw keeps idx_doc_chunks_halfvec_768 under metadata filter
+            conn.execute("RESET enable_indexscan;")
+            conn.execute("SET LOCAL enable_sort = off;")
+            v_hnsw_rows = conn.execute(
+                """
+                EXPLAIN (ANALYZE, FORMAT JSON)
+                WITH v_hnsw AS MATERIALIZED (
+                    SELECT chunk_id, source_type, published_date
+                    FROM doc_chunks
+                    WHERE domain_id = %s
+                      AND NOT is_stale
+                      AND NOT is_low_signal
+                      AND authority_weight > 0.0
+                      AND vector_dims(embedding_halfvec) = 768
+                    ORDER BY embedding_halfvec::halfvec(768) <=> %s::halfvec(768) ASC
+                    LIMIT 5
+                ),
+                v AS (
+                    SELECT chunk_id
+                    FROM v_hnsw
+                    WHERE TRUE
+                      AND source_type IS NOT NULL
+                      AND btrim(source_type) <> ''
+                      AND LOWER(btrim(source_type)) = ANY(ARRAY['confluence']::text[])
+                    LIMIT 5
+                )
+                SELECT chunk_id FROM v;
+                """,
+                (dom, "[" + ",".join(f"{float(v):.6f}" for v in q_vec) + "]"),
+            ).fetchall()
+            vh_raw = v_hnsw_rows[0][0]
+            vh_obj: Any = json.loads(vh_raw) if isinstance(vh_raw, str) else vh_raw
+            vh_ms = float(cast(list[dict[str, Any]], vh_obj)[0]["Execution Time"])
+            vh_text = json.dumps(vh_obj)
+            assert vh_ms < 1000.0, f"v_hnsw EXPLAIN exceeded 1000ms: {vh_ms:.2f}ms"
+            assert "idx_doc_chunks_halfvec_768" in vh_text
+            assert "idx_doc_chunks_source_type" not in vh_text
+            assert '"Node Type": "Seq Scan"' not in vh_text
+
+            # Verify 0-row source_type guard & metadata search under FORCE RLS
+            assert (
+                repo.fetch_agentic_candidate_pool(
+                    conn, dom, q_vec, [long_query], source_types=["nonexistent_source_xyz"]
+                )
+                == []
+            )
+            meta_hits = repo.list_docs_by_metadata(
+                conn,
+                dom,
+                source_types=["confluence"],
+                query_tokens=["Redwood", "Gateway", "RedisCluster", "failover", "timeouts"],
+            )
+            meta_ids = {r.doc_id for r in meta_hits}
+            assert "doc_quorum_hit" in meta_ids
+            assert "doc_secret_scope" not in meta_ids
+            assert "doc_tenant_b" not in meta_ids
     finally:
         mgr.close()
         with psycopg.connect(settings.db_admin_url) as adm:

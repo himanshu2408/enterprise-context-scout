@@ -392,6 +392,76 @@ def _merge_ordinal_intervals(centers: Sequence[int], radius: int) -> list[tuple[
     return merged
 
 
+def _build_stale_where(*, alias: str, include_stale: bool) -> str:
+    if include_stale:
+        return ""
+    prefix = f"{alias}." if alias else ""
+    return f"AND NOT {prefix}is_stale"
+
+
+def _read_principal_scopes(conn: Connection[tuple[object, ...]]) -> list[str]:
+    """Reads app.principal_scopes once per call for GIN allowed_scopes pre-filtering."""
+    cur = conn.execute("SELECT NULLIF(current_setting('app.principal_scopes', true), '');")
+    row = cur.fetchone() if hasattr(cur, "fetchone") else None
+    raw = str(row[0] or "").strip() if row and row[0] else ""
+    if not raw:
+        return []
+    scopes = [s.strip() for s in raw.split(",") if s.strip()]
+    if not scopes or "system:connector_ingest" in scopes:
+        return []
+    return scopes
+
+
+def _format_scope_gin_where(scopes: Sequence[str], *, alias: str) -> tuple[str, list[Any]]:
+    if not scopes:
+        return ("", [])
+    prefix = f"{alias}." if alias else ""
+    return (f"AND {prefix}allowed_scopes && %s::text[]", [list(scopes)])
+
+
+def _build_scope_gin_where(
+    conn: Connection[tuple[object, ...]], *, alias: str
+) -> tuple[str, list[Any]]:
+    """Emits an additive GIN allowed_scopes pre-filter when app.principal_scopes is bounded."""
+    return _format_scope_gin_where(_read_principal_scopes(conn), alias=alias)
+
+
+def _filter_existing_source_types(
+    conn: Connection[tuple[object, ...]],
+    domain_id: str,
+    source_types: Sequence[str] | None,
+    *,
+    include_stale: bool,
+    scopes: Sequence[str] | None = None,
+) -> list[str] | None:
+    """Narrows source_types via idx_doc_chunks_source_type; returns None if unconstrained."""
+    src_list = [str(s).strip().lower() for s in (source_types or ()) if str(s).strip()]
+    if not src_list:
+        return None
+    if include_stale or not hasattr(conn, "info"):
+        return src_list
+    eff_scopes = _read_principal_scopes(conn) if scopes is None else list(scopes)
+    scope_sql, scope_params = _format_scope_gin_where(eff_scopes, alias="dc")
+    rows = conn.execute(
+        f"""
+        SELECT st
+        FROM unnest(%s::text[]) AS st
+        WHERE EXISTS (
+            SELECT 1
+            FROM doc_chunks dc
+            WHERE dc.domain_id = %s
+              AND NOT dc.is_stale
+              {scope_sql}
+              AND dc.source_type IS NOT NULL
+              AND btrim(dc.source_type) <> ''
+              AND LOWER(btrim(dc.source_type)) = st
+        );
+        """,
+        (src_list, domain_id, *scope_params),
+    ).fetchall()
+    return [str(r[0]) for r in rows if r and r[0]]
+
+
 def _build_metadata_where(
     *,
     alias: str,
@@ -404,7 +474,11 @@ def _build_metadata_where(
     params: list[Any] = []
     src_list = [str(s).strip().lower() for s in (source_types or ()) if str(s).strip()]
     if src_list:
-        clauses.append(f"AND LOWER({prefix}source_type) = ANY(%s::text[])")
+        clauses.append(
+            f"AND {prefix}source_type IS NOT NULL "
+            f"AND btrim({prefix}source_type) <> '' "
+            f"AND LOWER(btrim({prefix}source_type)) = ANY(%s::text[])"
+        )
         params.append(src_list)
     if published_after is not None:
         clauses.append(
@@ -574,6 +648,12 @@ class _PgDocAgenticToolsMixin:
             return []
 
         conn.execute("SET LOCAL jit = off;")
+        scopes = _read_principal_scopes(conn)
+        eff_source_types = _filter_existing_source_types(
+            conn, domain_id, source_types, include_stale=include_stale, scopes=scopes
+        )
+        if eff_source_types is not None and not eff_source_types:
+            return []
         gin_cap = max(
             100,
             min(
@@ -587,9 +667,11 @@ class _PgDocAgenticToolsMixin:
         per_branch_cap = max(30, min(limit_k * 3, 120))
         phrase_list = [p.strip() for p in phrase_queries if p and p.strip()][:4]
 
+        stale_sql = _build_stale_where(alias="dc", include_stale=include_stale)
+        scope_sql, scope_params = _format_scope_gin_where(scopes, alias="dc")
         meta_sql, meta_params = _build_metadata_where(
             alias="dc",
-            source_types=source_types,
+            source_types=eff_source_types,
             published_after=eff_after,
             published_before=eff_before,
         )
@@ -616,9 +698,10 @@ class _PgDocAgenticToolsMixin:
                     SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {scope_sql}
                       {meta_sql}
                       {title_filter_sql}
                       AND dc.fts_doc @@ plainto_tsquery('english', %s)
@@ -628,7 +711,7 @@ class _PgDocAgenticToolsMixin:
             mat_params.extend(
                 [
                     domain_id,
-                    bool(include_stale),
+                    *scope_params,
                     *meta_params,
                     *title_filter_params,
                     p_str,
@@ -788,6 +871,12 @@ class _PgDocAgenticToolsMixin:
         if q_dim < 128 or q_dim > 4096:
             raise ValueError(f"Query embedding dimension must be in [128, 4096], got {q_dim}")
         conn.execute("SET LOCAL jit = off;")
+        scopes = _read_principal_scopes(conn)
+        eff_source_types = _filter_existing_source_types(
+            conn, domain_id, source_types, include_stale=include_stale, scopes=scopes
+        )
+        if eff_source_types is not None and not eff_source_types:
+            return []
         gin_cap = max(
             100,
             min(
@@ -809,15 +898,19 @@ class _PgDocAgenticToolsMixin:
         )
         eff_title = clean_title or clean_boost_title
 
+        v_scope_sql, v_scope_params = _format_scope_gin_where(scopes, alias="")
+        f_scope_sql, f_scope_params = _format_scope_gin_where(scopes, alias="dc")
+        v_stale_sql = _build_stale_where(alias="", include_stale=include_stale)
+        f_stale_sql = _build_stale_where(alias="dc", include_stale=include_stale)
         v_meta_sql, v_meta_params = _build_metadata_where(
             alias="",
-            source_types=source_types,
+            source_types=eff_source_types,
             published_after=published_after,
             published_before=published_before,
         )
         f_meta_sql, f_meta_params = _build_metadata_where(
             alias="dc",
-            source_types=source_types,
+            source_types=eff_source_types,
             published_after=published_after,
             published_before=published_before,
         )
@@ -836,9 +929,10 @@ class _PgDocAgenticToolsMixin:
                            dc.authority_weight
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {f_stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {f_scope_sql}
                       {f_meta_sql}
                       AND dc.fts_doc @@ to_tsquery('english', %s)
                     LIMIT %s
@@ -856,7 +950,7 @@ class _PgDocAgenticToolsMixin:
             mat_params.extend(
                 [
                     domain_id,
-                    bool(include_stale),
+                    *f_scope_params,
                     *f_meta_params,
                     title_anchor_tsq,
                     title_scan_cap,
@@ -882,28 +976,41 @@ class _PgDocAgenticToolsMixin:
             )
             f_params.append(title_anchor_tsq)
 
-        branch_scan_cap = min(gin_cap, 1200) if len(probes) >= 3 else gin_cap
         for b_idx, pq_str in enumerate(probes, start=1):
             cte_name = f"_fts_m{b_idx}"
             is_phrase, inner_phrase = _extract_quoted_phrase(pq_str)
             ts_fn = "phraseto_tsquery" if is_phrase else "plainto_tsquery"
             ts_arg = inner_phrase if is_phrase else pq_str
+            ids_cap = min(gin_cap, 400) if is_phrase else min(gin_cap, 600)
+            phrase_join_filter = (
+                "AND phraseto_tsquery('english', %s) @@ dc.fts_doc" if is_phrase else ""
+            )
             mat_ctes.append(
-                f"""{cte_name} AS MATERIALIZED (
-                    SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
+                f"""{cte_name}_ids AS MATERIALIZED (
+                    SELECT dc.chunk_id
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {f_stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {f_scope_sql}
                       {f_meta_sql}
-                      AND dc.fts_doc @@ {ts_fn}('english', %s)
+                      AND dc.fts_doc @@ plainto_tsquery('english', %s)
                     LIMIT %s
+                ),
+                {cte_name} AS MATERIALIZED (
+                    SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
+                    FROM {cte_name}_ids ids
+                    JOIN doc_chunks dc ON dc.chunk_id = ids.chunk_id
+                    WHERE dc.domain_id = %s
+                      {phrase_join_filter}
                 )"""
             )
             mat_params.extend(
-                [domain_id, bool(include_stale), *f_meta_params, ts_arg, branch_scan_cap]
+                [domain_id, *f_scope_params, *f_meta_params, ts_arg, ids_cap, domain_id]
             )
+            if is_phrase:
+                mat_params.append(ts_arg)
             fts_unions.append(
                 f"""(
                     SELECT m.chunk_id,
@@ -924,20 +1031,34 @@ class _PgDocAgenticToolsMixin:
             quorum_prio = len(probes) + 1
             quorum_scan_cap = min(gin_cap, 350)
             mat_ctes.append(
-                f"""_fts_mq AS MATERIALIZED (
-                    SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
+                f"""_fts_mq_ids AS MATERIALIZED (
+                    SELECT dc.chunk_id
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {f_stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {f_scope_sql}
                       {f_meta_sql}
                       AND dc.fts_doc @@ to_tsquery('english', %s)
                     LIMIT %s
+                ),
+                _fts_mq AS MATERIALIZED (
+                    SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
+                    FROM _fts_mq_ids ids
+                    JOIN doc_chunks dc ON dc.chunk_id = ids.chunk_id
+                    WHERE dc.domain_id = %s
                 )"""
             )
             mat_params.extend(
-                [domain_id, bool(include_stale), *f_meta_params, quorum_tsq, quorum_scan_cap]
+                [
+                    domain_id,
+                    *f_scope_params,
+                    *f_meta_params,
+                    quorum_tsq,
+                    quorum_scan_cap,
+                    domain_id,
+                ]
             )
             fts_unions.append(
                 f"""(
@@ -958,20 +1079,45 @@ class _PgDocAgenticToolsMixin:
             if fts_unions
             else "SELECT NULL::uuid AS chunk_id, 0.0::float8 AS f_score, 99 AS b_prio WHERE FALSE"
         )
-        sql = f"""
-            WITH {mat_prefix}
+        if v_meta_sql:
+            hnsw_oversample = min(max(v_lim * 3, 360), 500)
+            v_cte_sql = f"""
+            v_hnsw AS MATERIALIZED (
+                SELECT chunk_id, source_type, published_date
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  {v_stale_sql}
+                  AND NOT is_low_signal
+                  AND authority_weight > 0.0
+                  {v_scope_sql}
+                  AND vector_dims(embedding_halfvec) = {q_dim}
+                ORDER BY embedding_halfvec::halfvec({q_dim}) <=> %s::halfvec({q_dim}) ASC
+                LIMIT {hnsw_oversample}
+            ),
+            v AS (
+                SELECT chunk_id
+                FROM v_hnsw
+                WHERE TRUE {v_meta_sql}
+                LIMIT {v_lim}
+            )"""
+            v_params: list[Any] = [domain_id, *v_scope_params, vec_lit, *v_meta_params]
+        else:
+            v_cte_sql = f"""
             v AS (
                 SELECT chunk_id
                 FROM doc_chunks
                 WHERE domain_id = %s
-                  AND (%s OR NOT is_stale)
+                  {v_stale_sql}
                   AND NOT is_low_signal
                   AND authority_weight > 0.0
-                  {v_meta_sql}
+                  {v_scope_sql}
                   AND vector_dims(embedding_halfvec) = {q_dim}
                 ORDER BY embedding_halfvec::halfvec({q_dim}) <=> %s::halfvec({q_dim}) ASC
                 LIMIT {v_lim}
-            ),
+            )"""
+            v_params = [domain_id, *v_scope_params, vec_lit]
+        sql = f"""
+            WITH {mat_prefix}{v_cte_sql},
             f AS (
                 SELECT chunk_id,
                        ROW_NUMBER() OVER (
@@ -1003,10 +1149,7 @@ class _PgDocAgenticToolsMixin:
         """
         params: tuple[Any, ...] = (
             *mat_params,
-            domain_id,
-            bool(include_stale),
-            *v_meta_params,
-            vec_lit,
+            *v_params,
             *f_params,
             vec_lit,
             vec_lit,
