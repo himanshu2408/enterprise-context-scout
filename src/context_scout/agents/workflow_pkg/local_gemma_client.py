@@ -28,7 +28,11 @@ from context_scout.agents.llm_backend import (
     RedisGPUQuotaManager,
     detect_adapter_weight_format,
 )
-from context_scout.agents.mlx_process_cache import get_process_mlx_cache
+from context_scout.agents.mlx_process_cache import (
+    get_helper_mlx_cache,
+    get_process_mlx_cache,
+    is_compact_helper_mlx_model,
+)
 from context_scout.agents.workflow_pkg.code_pointer_fallback import CodePointerFallbackMixin
 from context_scout.agents.workflow_pkg.doc_brief_synthesizer import DocBriefSynthesizerMixin
 from context_scout.agents.workflow_pkg.mlx_streaming_cache import stream_mlx_with_cache
@@ -39,6 +43,7 @@ from context_scout.agents.workflow_pkg.models_and_parsing import (
     _PROCESS_MLX_CACHE,
     _STREAM_CONTEXT,
     DEFAULT_LOCAL_GEMMA_MODEL,
+    FAST_MLX_MODEL_ID,
     MAX_SAFE_KV_SIZE,
     ModelUnavailableError,
     _decode_gemma4_json,
@@ -347,9 +352,16 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         cache_key: str,
         adapter_path: str | None,
         loader_fn: Callable[..., Any] | None = None,
+        *,
+        use_helper_slot: bool = False,
     ) -> tuple[Any, Any]:
-        """Loads at most MAX_LOADED_MLX_MODELS (~15 GB) across the entire process."""
-        return get_process_mlx_cache().get_or_load(
+        """Loads primary (>=10B) and helper (<=4.5B) MLX weights in separate 1-slot caches."""
+        cache = (
+            get_helper_mlx_cache()
+            if (use_helper_slot or is_compact_helper_mlx_model(mlx_model_id))
+            else get_process_mlx_cache()
+        )
+        return cache.get_or_load(
             model_id=mlx_model_id,
             adapter_path=adapter_path,
             loader_fn=loader_fn,
@@ -604,33 +616,42 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         max_tokens: int = 768,
         *,
         principal: PrincipalContext | None = None,
+        use_helper_model: bool = False,
+        model_id_override: str | None = None,
     ) -> str:
         """Executes in-process Metal inference via mlx_lm with GPUMutualExclusionLock."""
         import mlx_lm
 
         from context_scout.tuning.train_mlx_lora import GPUMutualExclusionLock
 
-        _base_model, adapter_path, uses_lora, _route = self._resolve_domain_adapter(
-            domain_id, principal=principal, runtime_backend="mlx_lm"
-        )
-        _cand = (_base_model or self.model_id or "").strip()
-        stream_ctx = _STREAM_CONTEXT.get()
-        if stream_ctx is not None:
-            mlx_model_id = resolve_mlx_model_for_speed_tier(
-                _cand, stream_ctx.speed_tier, adapter_path=adapter_path
-            )
-        elif _cand.startswith("mlx-community/"):
-            mlx_model_id = _cand
-        elif _cand in ("Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"):
-            mlx_model_id = "mlx-community/Qwen3.8-27B-4bit"
-        elif _cand == "google/gemma-4-E4B-it":
-            mlx_model_id = "mlx-community/gemma-4-e4b-it-4bit"
-        elif str(self.model_id or "").startswith("mlx-community/"):
-            mlx_model_id = str(self.model_id)
+        adapter_path: str | None = None
+        uses_lora = False
+        if model_id_override and model_id_override.strip():
+            mlx_model_id = model_id_override.strip()
+        elif use_helper_model:
+            mlx_model_id = FAST_MLX_MODEL_ID
         else:
-            mlx_model_id = resolve_mlx_model_for_speed_tier(
-                _cand, "accurate", adapter_path=adapter_path
+            _base_model, adapter_path, uses_lora, _route = self._resolve_domain_adapter(
+                domain_id, principal=principal, runtime_backend="mlx_lm"
             )
+            _cand = (_base_model or self.model_id or "").strip()
+            stream_ctx = _STREAM_CONTEXT.get()
+            if stream_ctx is not None:
+                mlx_model_id = resolve_mlx_model_for_speed_tier(
+                    _cand, stream_ctx.speed_tier, adapter_path=adapter_path
+                )
+            elif _cand.startswith("mlx-community/"):
+                mlx_model_id = _cand
+            elif _cand in ("Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"):
+                mlx_model_id = "mlx-community/Qwen3.8-27B-4bit"
+            elif _cand == "google/gemma-4-E4B-it":
+                mlx_model_id = "mlx-community/gemma-4-e4b-it-4bit"
+            elif str(self.model_id or "").startswith("mlx-community/"):
+                mlx_model_id = str(self.model_id)
+            else:
+                mlx_model_id = resolve_mlx_model_for_speed_tier(
+                    _cand, "accurate", adapter_path=adapter_path
+                )
         cache_key = f"{mlx_model_id}:{domain_id or 'base'}:{adapter_path or 'base_only'}"
 
         lock_timeout_s = max(float(self.timeout_seconds), 60.0)
@@ -640,6 +661,7 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
                 cache_key=cache_key,
                 adapter_path=adapter_path,
                 loader_fn=mlx_lm.load,
+                use_helper_slot=is_compact_helper_mlx_model(mlx_model_id),
             )
 
             user_text = prompt

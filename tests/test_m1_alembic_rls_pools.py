@@ -166,6 +166,7 @@ def test_m1_squawk_zero_violations_and_idempotent_upgrade() -> None:
         "0026_m8_doc_chunks_conc_idx",
         "0027_m8_validate_vec_chk",
         "0028_m8_leakproof_title_fts",
+        "0029_m8_source_type_idx",
     ]
 
     scan_dirs = (
@@ -1094,6 +1095,77 @@ def test_m1_migrations_runner_role_escaping_and_nologin_privileges(
     assert "PASSWORD" not in role_stmts[1]
 
 
+def test_ecs296_migrations_runner_skips_matching_role_and_retries_concurrent_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-296: Skips redundant ALTER ROLE when pg_authid matches; retries concurrent updates."""
+    from typing import Any
+    from unittest.mock import patch
+
+    from context_scout.db.migrations_runner import run_alembic_upgrade
+
+    settings = ScoutSettings()
+    executed_queries: list[str] = []
+    fail_once = {"flag": True}
+
+    class _FakeConn:
+        def __init__(self, role_matches: bool) -> None:
+            self._role_matches = role_matches
+
+        def __enter__(self) -> _FakeConn:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, query: Any, params: Any = None) -> Any:
+            del params
+            sql_txt = str(query)
+            executed_queries.append(sql_txt)
+            if "ALTER ROLE scout_app_user" in sql_txt and fail_once["flag"]:
+                fail_once["flag"] = False
+                raise psycopg.errors.InternalError("tuple concurrently updated")
+
+            class _Res:
+                def __init__(self, matches: bool) -> None:
+                    self._matches = matches
+
+                def fetchone(self) -> tuple[object, ...]:
+                    if "FROM pg_authid" in sql_txt:
+                        return (
+                            (True, False, False, False, False, False, True)
+                            if self._matches
+                            else (True, False, False, False, False, False, False)
+                        )
+                    return (1,)
+
+            return _Res(self._role_matches)
+
+        def commit(self) -> None:
+            return None
+
+    monkeypatch.setenv("SCOUT_DB_APP_URL", "postgresql://scout_app_user:secret@127.0.0.1:54329/db")
+    with (
+        patch("context_scout.db.migrations_runner.command.upgrade"),
+        patch("context_scout.db.migrations_runner._reconcile_m1_halfvec_spaces"),
+        patch("context_scout.db.migrations_runner.time.sleep"),
+    ):
+        with patch(
+            "context_scout.db.migrations_runner.psycopg.connect",
+            return_value=_FakeConn(role_matches=True),
+        ):
+            run_alembic_upgrade(admin_db_url=settings.db_admin_url, app_role_password=None)
+        assert not any("ALTER ROLE scout_app_user" in q for q in executed_queries)
+
+        with patch(
+            "context_scout.db.migrations_runner.psycopg.connect",
+            return_value=_FakeConn(role_matches=False),
+        ):
+            run_alembic_upgrade(admin_db_url=settings.db_admin_url, app_role_password=None)
+        role_attempts = [q for q in executed_queries if "ALTER ROLE scout_app_user" in q]
+        assert len(role_attempts) == 2
+
+
 def test_pr7_three_way_schema_parity_sql_alembic_dataclasses() -> None:
     """PR-7 (ECS-150): Proves 100% 3-way parity between SQL DDL, PG17 0024, and schema.py."""
     import re
@@ -1161,6 +1233,16 @@ def test_pr7_three_way_schema_parity_sql_alembic_dataclasses() -> None:
             assert len(ref_rls) == 23
             assert tmp_rls == ref_rls
             assert all(row[1] and row[2] for row in tmp_rls)
+
+            idx_q = """
+                SELECT indexname
+                FROM pg_indexes
+                WHERE schemaname = 'public'
+                  AND tablename = 'doc_chunks'
+                  AND indexname = 'idx_doc_chunks_source_type';
+            """
+            assert ref_conn.execute(idx_q).fetchall() == [("idx_doc_chunks_source_type",)]
+            assert tmp_conn.execute(idx_q).fetchall() == [("idx_doc_chunks_source_type",)]
     finally:
         with psycopg.connect(maintenance_url, autocommit=True) as mconn:
             mconn.execute(

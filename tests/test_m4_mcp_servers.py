@@ -98,6 +98,70 @@ def quant_isolated_tenant() -> Generator[UUID, None, None]:
             )
         admin_conn.commit()
 
+    # Pre-parse AST and pre-compute all embeddings outside scoped_transaction (ECS-295)
+    # so cold MPS init never triggers IdleInTransactionSessionTimeout on PG17.
+    parsed_files: list[tuple[UUID, str, str, list[Any], list[Any]]] = []
+    sym_embed_texts: list[str] = []
+    for py_file in sorted(strategies_dir.glob("*.py")):
+        if py_file.name == "__init__.py":
+            continue
+        rel_path = py_file.relative_to(root).as_posix()
+        content = py_file.read_text(encoding="utf-8")
+        symbols, edges = extractor.parse_source(content, "python", file_path=rel_path)
+        parsed_files.append((uuid4(), rel_path, content, list(symbols), list(edges)))
+        for sym in symbols:
+            sym_embed_texts.append(f"{sym.signature_skeleton} {sym.docstring}")
+
+    issue_embed_texts = [
+        f"{issue['title']!s} {issue['section']!s} {issue['content']!s}"
+        for issue in GITHUB_ISSUES_SEED
+    ]
+    quant_docs = [
+        (
+            "arxiv:2211.07080",
+            "Intraday Momentum and Microstructure Friction on NSE Nifty 50",
+            "IN_NSE",
+            "Abstract",
+            (
+                "Intraday momentum and order flow microstructure strategies on NSE "
+                "Nifty 50 require >= 18 bps friction.\n\n"
+                r"$$\alpha_t = \frac{P_t - \text{VWAP}_t}{\sigma_t}$$"
+                "\n\n"
+                r"\begin{equation}\text{OFI}_t = q_t^b - q_{t-1}^b\end{equation}"
+            ),
+        ),
+        (
+            "arxiv:2607.18001",
+            "XETRA DAX Statistical Arbitrage and Order Book Liquidity",
+            "DE_XETRA",
+            "Empirical Evaluation",
+            (
+                "Statistical arbitrage and momentum order book liquidity models on "
+                "Deutsche Boerse XETRA DAX clear a 12 bps transaction cost floor."
+            ),
+        ),
+        (
+            "arxiv:2502.07393",
+            "US Equity Order Book Imbalance and Momentum",
+            "US_EQUITY",
+            "Abstract",
+            (
+                "Limit order book imbalance and momentum execution strategies on US "
+                "NYSE and NASDAQ equities clear >= 5 bps execution costs."
+            ),
+        ),
+    ]
+    quant_embed_texts = [f"{title} {sec} {body}" for _doc_id, title, _mkt, sec, body in quant_docs]
+    all_embed_texts = sym_embed_texts + issue_embed_texts + quant_embed_texts
+    all_embeddings = (
+        embedder.embed_batch(all_embed_texts, is_query=False) if all_embed_texts else []
+    )
+    sym_embeddings = all_embeddings[: len(sym_embed_texts)]
+    issue_embeddings = all_embeddings[
+        len(sym_embed_texts) : len(sym_embed_texts) + len(issue_embed_texts)
+    ]
+    quant_embeddings = all_embeddings[len(sym_embed_texts) + len(issue_embed_texts) :]
+
     principal = PrincipalContext(
         user_id="test_m4_iso_seeder",
         role=RoleType.ENGINEER,
@@ -111,12 +175,8 @@ def quant_isolated_tenant() -> Generator[UUID, None, None]:
         ):
             sym_map: dict[str, UUID] = {}
             edges_buf: list[Any] = []
-            for py_file in sorted(strategies_dir.glob("*.py")):
-                if py_file.name == "__init__.py":
-                    continue
-                rel_path = py_file.relative_to(root).as_posix()
-                content = py_file.read_text(encoding="utf-8")
-                file_id = uuid4()
+            sym_idx = 0
+            for file_id, rel_path, content, symbols, edges in parsed_files:
                 repo.insert_code_file(
                     conn,
                     CodeFileRecord(
@@ -133,7 +193,6 @@ def quant_isolated_tenant() -> Generator[UUID, None, None]:
                         line_count=len(content.splitlines()),
                     ),
                 )
-                symbols, edges = extractor.parse_source(content, "python", file_path=rel_path)
                 for sym in symbols:
                     sid = uuid4()
                     sym_map[sym.qualified_name] = sid
@@ -151,11 +210,10 @@ def quant_isolated_tenant() -> Generator[UUID, None, None]:
                             signature_skeleton=sym.signature_skeleton,
                             contextual_summary=sym.contextual_summary,
                             allowed_scopes=["public_eng"],
-                            embedding=embedder.embed_text(
-                                f"{sym.signature_skeleton} {sym.docstring}", is_query=False
-                            ),
+                            embedding=sym_embeddings[sym_idx],
                         ),
                     )
+                    sym_idx += 1
                 edges_buf.extend(edges)
             for edge in edges_buf:
                 src_id = sym_map.get(edge.source_qualified_name)
@@ -173,7 +231,7 @@ def quant_isolated_tenant() -> Generator[UUID, None, None]:
                             allowed_scopes=["public_eng"],
                         ),
                     )
-            for issue in GITHUB_ISSUES_SEED:
+            for issue, issue_emb in zip(GITHUB_ISSUES_SEED, issue_embeddings, strict=True):
                 num = int(str(issue["issue_number"]))
                 title = str(issue["title"])
                 section = str(issue["section"])
@@ -199,47 +257,12 @@ def quant_isolated_tenant() -> Generator[UUID, None, None]:
                             "labels": issue["labels"],
                         },
                         allowed_scopes=["public_eng"],
-                        embedding=embedder.embed_text(
-                            f"{title} {section} {content}", is_query=False
-                        ),
+                        embedding=issue_emb,
                     ),
                 )
-            quant_docs = [
-                (
-                    "arxiv:2211.07080",
-                    "Intraday Momentum and Microstructure Friction on NSE Nifty 50",
-                    "IN_NSE",
-                    "Abstract",
-                    (
-                        "Intraday momentum and order flow microstructure strategies on NSE "
-                        "Nifty 50 require >= 18 bps friction.\n\n"
-                        r"$$\alpha_t = \frac{P_t - \text{VWAP}_t}{\sigma_t}$$"
-                        "\n\n"
-                        r"\begin{equation}\text{OFI}_t = q_t^b - q_{t-1}^b\end{equation}"
-                    ),
-                ),
-                (
-                    "arxiv:2607.18001",
-                    "XETRA DAX Statistical Arbitrage and Order Book Liquidity",
-                    "DE_XETRA",
-                    "Empirical Evaluation",
-                    (
-                        "Statistical arbitrage and momentum order book liquidity models on "
-                        "Deutsche Boerse XETRA DAX clear a 12 bps transaction cost floor."
-                    ),
-                ),
-                (
-                    "arxiv:2502.07393",
-                    "US Equity Order Book Imbalance and Momentum",
-                    "US_EQUITY",
-                    "Abstract",
-                    (
-                        "Limit order book imbalance and momentum execution strategies on US "
-                        "NYSE and NASDAQ equities clear >= 5 bps execution costs."
-                    ),
-                ),
-            ]
-            for doc_id, title, mkt, sec, body in quant_docs:
+            for (doc_id, title, mkt, sec, body), q_emb in zip(
+                quant_docs, quant_embeddings, strict=True
+            ):
                 repo.insert_doc_chunk(
                     conn,
                     DocChunkRecord(
@@ -257,7 +280,7 @@ def quant_isolated_tenant() -> Generator[UUID, None, None]:
                         verbatim_content=body,
                         metadata_json={},
                         allowed_scopes=["public_quant"],
-                        embedding=embedder.embed_text(f"{title} {sec} {body}", is_query=False),
+                        embedding=q_emb,
                     ),
                 )
         yield iso_tid

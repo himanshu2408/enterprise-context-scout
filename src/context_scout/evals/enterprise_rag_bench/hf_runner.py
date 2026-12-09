@@ -116,11 +116,11 @@ def release_accelerator_memory() -> None:
         pass
     try:
         from context_scout.agents.mlx_process_cache import (
-            get_process_mlx_cache,
+            clear_all_process_mlx_caches,
             release_metal_memory_cache,
         )
 
-        get_process_mlx_cache().clear()
+        clear_all_process_mlx_caches()
         release_metal_memory_cache(reset_peak=True)
     except ImportError:
         pass

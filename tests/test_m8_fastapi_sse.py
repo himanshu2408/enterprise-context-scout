@@ -178,25 +178,25 @@ def test_domains_endpoint_manifest_and_adapter_pool(client: TestClient) -> None:
     assert "code_architecture_scout" in domain_ids
     assert "enterprise_docs_scout" in domain_ids
 
+    expected_name_tokens = {
+        "code_architecture_scout": "Scout",
+        "enterprise_docs_scout": "Scout",
+        "polyglot_unseen_v2": "Unseen",
+        "data_engineering_scout": "Data Engineering",
+    }
+    assert set(expected_name_tokens).issubset(set(domain_ids))
+
     for domain in data["domains"]:
         assert "manifest" in domain
         manifest = domain["manifest"]
-        assert manifest["domain_id"] in (
-            "code_architecture_scout",
-            "enterprise_docs_scout",
-            "polyglot_unseen_v2",
-            "data_engineering_scout",
-        )
+        dom_id = manifest["domain_id"]
         assert isinstance(manifest["display_name"], str)
         assert manifest["display_name"].strip() == manifest["display_name"]
-        expected_name_tokens = {
-            "code_architecture_scout": "Scout",
-            "enterprise_docs_scout": "Scout",
-            "polyglot_unseen_v2": "Unseen",
-            "data_engineering_scout": "Data Engineering",
-        }
-        assert expected_name_tokens[manifest["domain_id"]] in manifest["display_name"]
         assert manifest["authority_rules"]["primary_truth_source"] in ("code", "document")
+        if dom_id not in expected_name_tokens:
+            # Skip transient eval_* domains created by parallel pytest workers (ECS-294)
+            continue
+        assert expected_name_tokens[dom_id] in manifest["display_name"]
 
         # Adapter verification
         verification = domain["adapter_verification"]

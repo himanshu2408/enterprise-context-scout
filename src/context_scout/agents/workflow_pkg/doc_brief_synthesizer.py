@@ -10,6 +10,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from context_scout.agents.intent_router import (
@@ -612,24 +613,23 @@ class DocBriefSynthesizerMixin:
                                 priority=priority,
                             )
                         if self.use_live_mlx:
-                            if self.gpu_quota_manager is not None:
-                                with self.gpu_quota_manager.lease(
+                            lease_ctx: AbstractContextManager[Any] = (
+                                self.gpu_quota_manager.lease(
                                     active_principal,
                                     priority=priority,
                                     estimated_tokens=max(128, max_toks),
-                                ):
-                                    return self._call_in_process_mlx(
-                                        prompt_txt,
-                                        domain_id=domain_id,
-                                        max_tokens=max_toks,
-                                        principal=active_principal,
-                                    )
-                            return self._call_in_process_mlx(
-                                prompt_txt,
-                                domain_id=domain_id,
-                                max_tokens=max_toks,
-                                principal=active_principal,
+                                )
+                                if self.gpu_quota_manager is not None
+                                else nullcontext()
                             )
+                            with lease_ctx:
+                                return self._call_in_process_mlx(
+                                    prompt_txt,
+                                    domain_id=domain_id,
+                                    max_tokens=max_toks,
+                                    principal=active_principal,
+                                    use_helper_model=max_toks <= 512,
+                                )
                         return self.complete(
                             prompt=prompt_txt,
                             domain_id=domain_id,

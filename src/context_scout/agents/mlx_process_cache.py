@@ -6,6 +6,7 @@ import gc
 import logging
 import os
 import platform
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -16,6 +17,31 @@ from typing import Any, Final
 logger = logging.getLogger(__name__)
 
 MAX_LOADED_MLX_MODELS: Final[int] = 1
+DEFAULT_HELPER_MLX_MODEL_ID: Final[str] = "mlx-community/gemma-4-e4b-it-4bit"
+_LARGE_MODEL_SIZE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[-/_])(?:[5-9]|[1-9]\d+)(?:\.\d+)?b(?:$|[-/_])"
+)
+_COMPACT_HELPER_SIZE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[-/_])e?(?:0\.\d+|[1-3](?:\.\d+)?|4(?:\.[0-5])?)b(?:$|[-/_])"
+)
+
+
+def is_compact_helper_mlx_model(model_id: str) -> bool:
+    """Returns True for compact <=4.5B models (excluding MoE >=10B like 26b-a4b)."""
+    low = (model_id or "").strip().lower()
+    if not low or _LARGE_MODEL_SIZE_RE.search(low):
+        return False
+    return bool(_COMPACT_HELPER_SIZE_RE.search(low))
+
+
+def resolve_helper_mlx_model_id(configured_model_id: str | None = None) -> str:
+    """Maps ScoutSettings.contextualizer_model_id onto its 4-bit MLX checkpoint."""
+    cand = (configured_model_id or "").strip()
+    if cand.startswith("mlx-community/"):
+        return cand
+    if cand in ("", "google/gemma-4-E4B-it", "google/gemma-4-e4b-it"):
+        return DEFAULT_HELPER_MLX_MODEL_ID
+    return DEFAULT_HELPER_MLX_MODEL_ID
 
 
 def release_metal_memory_cache(*, reset_peak: bool = False) -> None:
@@ -182,8 +208,19 @@ class ProcessMLXModelCache:
 
 
 _GLOBAL_PROCESS_MLX_CACHE: Final[ProcessMLXModelCache] = ProcessMLXModelCache()
+_GLOBAL_HELPER_MLX_CACHE: Final[ProcessMLXModelCache] = ProcessMLXModelCache(max_models=1)
 
 
 def get_process_mlx_cache() -> ProcessMLXModelCache:
-    """Returns the process-wide MLX `(model, tokenizer)` singleton cache."""
+    """Returns the process-wide primary MLX `(model, tokenizer)` singleton cache."""
     return _GLOBAL_PROCESS_MLX_CACHE
+
+
+def get_helper_mlx_cache() -> ProcessMLXModelCache:
+    """Returns the process-wide compact <=4.5B helper MLX `(model, tokenizer)` cache."""
+    return _GLOBAL_HELPER_MLX_CACHE
+
+
+def clear_all_process_mlx_caches() -> int:
+    """Evicts both primary and compact helper MLX model caches."""
+    return _GLOBAL_PROCESS_MLX_CACHE.clear() + _GLOBAL_HELPER_MLX_CACHE.clear()

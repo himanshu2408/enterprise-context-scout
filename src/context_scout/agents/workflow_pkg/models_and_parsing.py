@@ -22,6 +22,7 @@ from context_scout.agents.mlx_process_cache import (
     MAX_LOADED_MLX_MODELS as MAX_LOADED_MLX_MODELS,
 )
 from context_scout.agents.mlx_process_cache import (
+    clear_all_process_mlx_caches,
     get_process_mlx_cache,
     release_metal_memory_cache,
 )
@@ -352,7 +353,7 @@ def _release_metal_cache() -> None:
 
 def clear_process_mlx_cache() -> int:
     """Evicts cached MLX model weights and releases Metal buffer cache."""
-    return _SHARED_MLX_CACHE.clear()
+    return clear_all_process_mlx_caches()
 
 
 _GEMMA4_THOUGHT_CHANNEL_RE: Final[re.Pattern[str]] = re.compile(

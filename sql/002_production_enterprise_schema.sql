@@ -651,4 +651,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     scim_groups
 TO scout_app_user;
 
+CREATE INDEX IF NOT EXISTS idx_doc_chunks_source_type
+    ON doc_chunks (tenant_id, domain_id, LOWER(btrim(source_type)))
+    WHERE (NOT is_stale AND source_type IS NOT NULL AND btrim(source_type) <> '');
+
 COMMIT;
