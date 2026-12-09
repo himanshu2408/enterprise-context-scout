@@ -474,19 +474,53 @@ class _PgDocAgenticToolsMixin:
         """Lists all distinct lowercase source_type values visible in domain_id under FORCE RLS."""
         conn.execute("SET LOCAL jit = off;")
         conn.execute("SET LOCAL statement_timeout = '10000';")
-        rows = conn.execute(
-            """
-            SELECT DISTINCT LOWER(btrim(source_type)) AS st
-            FROM doc_chunks
-            WHERE domain_id = %s
-              AND (%s OR NOT is_stale)
-              AND source_type IS NOT NULL
-              AND btrim(source_type) <> ''
-            ORDER BY st ASC
-            LIMIT 64;
-            """,
-            (domain_id, bool(include_stale)),
-        ).fetchall()
+        if include_stale:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT LOWER(btrim(source_type)) AS st
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  AND source_type IS NOT NULL
+                  AND btrim(source_type) <> ''
+                ORDER BY st ASC
+                LIMIT 64;
+                """,
+                (domain_id,),
+            ).fetchall()
+        else:
+            # Recursive loose index skip-scan over idx_doc_chunks_source_type (ECS-297)
+            rows = conn.execute(
+                """
+                WITH RECURSIVE distinct_st AS (
+                    (
+                        SELECT LOWER(btrim(source_type)) AS st
+                        FROM doc_chunks
+                        WHERE domain_id = %s
+                          AND NOT is_stale
+                          AND source_type IS NOT NULL
+                          AND btrim(source_type) <> ''
+                        ORDER BY LOWER(btrim(source_type)) ASC
+                        LIMIT 1
+                    )
+                    UNION ALL
+                    SELECT next_row.st
+                    FROM distinct_st d
+                    CROSS JOIN LATERAL (
+                        SELECT LOWER(btrim(dc.source_type)) AS st
+                        FROM doc_chunks dc
+                        WHERE dc.domain_id = %s
+                          AND NOT dc.is_stale
+                          AND dc.source_type IS NOT NULL
+                          AND btrim(dc.source_type) <> ''
+                          AND LOWER(btrim(dc.source_type)) > d.st
+                        ORDER BY LOWER(btrim(dc.source_type)) ASC
+                        LIMIT 1
+                    ) next_row
+                )
+                SELECT st FROM distinct_st ORDER BY st ASC LIMIT 64;
+                """,
+                (domain_id, domain_id),
+            ).fetchall()
         return [str(r[0]) for r in rows if r and r[0]]
 
     def fetch_agentic_candidate_pool(

@@ -69,9 +69,13 @@ class TenantIsolatedKVPrefixStore:
             return
         mk = id(model)
         with self._lock:
-            cached, rem = self._global_cache.fetch_nearest_cache(mk, static_tokens)
-            if cached is not None and not rem:
+            trie = getattr(self._global_cache, "_trie", None)
+            if trie is not None and trie.search(mk, static_tokens).exact is not None:
                 return
+            if trie is None:
+                cached, rem = self._global_cache.fetch_nearest_cache(mk, static_tokens)
+                if cached is not None and not rem:
+                    return
         if self._prefill(model, static_tokens, pc := self._new_cache(model, max_kv_size)):
             with self._lock:
                 self._global_cache.insert_cache(mk, list(static_tokens), pc, cache_type="system")
@@ -89,7 +93,7 @@ class TenantIsolatedKVPrefixStore:
         model: Any,
         full_tokens: list[int],
         static_tokens: list[int] | None,
-        key: TenantKVCacheKey,
+        key: TenantKVCacheKey | None,
         max_kv_size: int | None = None,
     ) -> tuple[Any, list[int], str]:
         from mlx_lm.models.cache import can_trim_prompt_cache, trim_prompt_cache
@@ -98,7 +102,7 @@ class TenantIsolatedKVPrefixStore:
             return self._new_cache(model, max_kv_size), list(full_tokens), "cold"
         mk = id(model)
         with self._lock:
-            if (lru := self._tenant_caches.get(key)) is not None:
+            if key is not None and (lru := self._tenant_caches.get(key)) is not None:
                 self._tenant_caches.move_to_end(key)
                 cache, rem = lru.fetch_nearest_cache(mk, full_tokens)
                 if cache is not None and not rem and can_trim_prompt_cache(cache):
@@ -128,15 +132,21 @@ class TenantIsolatedKVPrefixStore:
                 self._tenant_caches.popitem(last=False)
 
 
-_KV_PREFIX_STORE = TenantIsolatedKVPrefixStore()
+_KV_PREFIX_STORE: TenantIsolatedKVPrefixStore | None = None
+_KV_PREFIX_STORE_LOCK = threading.Lock()
 
 
 def get_kv_prefix_store() -> TenantIsolatedKVPrefixStore:
+    global _KV_PREFIX_STORE
+    if _KV_PREFIX_STORE is None:
+        with _KV_PREFIX_STORE_LOCK:
+            if _KV_PREFIX_STORE is None:
+                _KV_PREFIX_STORE = TenantIsolatedKVPrefixStore()
     return _KV_PREFIX_STORE
 
 
 def clear_mlx_prompt_caches() -> int:
-    return _KV_PREFIX_STORE.clear()
+    return 0 if _KV_PREFIX_STORE is None else _KV_PREFIX_STORE.clear()
 
 
 def _encode_tokens(tokenizer: Any, text: str) -> list[int]:
@@ -152,15 +162,8 @@ def _encode_tokens(tokenizer: Any, text: str) -> list[int]:
 
 
 def _emit(cb: Any, delta: str, model_id: str, tier: SpeedTier, idx: int) -> None:
-    cb(
-        {
-            "event_type": "token_delta",
-            "delta": delta,
-            "model_id": model_id,
-            "speed_tier": tier,
-            "token_index": idx,
-        }
-    )
+    msg = {"event_type": "token_delta", "delta": delta, "model_id": model_id}
+    cb({**msg, "speed_tier": tier, "token_index": idx})
 
 
 def stream_mlx_with_cache(
@@ -185,23 +188,30 @@ def stream_mlx_with_cache(
     full_toks = _encode_tokens(tokenizer, formatted_prompt)
     sp = split_static_prefix_before_untrusted(formatted_prompt)
     st_toks = _encode_tokens(tokenizer, sp) if sp else None
-    key = build_tenant_kv_cache_key(
-        principal, domain_id, ctx.session_id if ctx else None, mlx_model_id, adapter_path
+    has_session = bool(ctx is not None and ctx.session_id)
+    sid = ctx.session_id if ctx is not None else None
+    key = (
+        build_tenant_kv_cache_key(principal, domain_id, sid, mlx_model_id, adapter_path)
+        if has_session
+        else None
     )
+    store = get_kv_prefix_store()
     pcache: Any = None
     p_in: str | list[int] = formatted_prompt
     if full_toks:
         if st_toks:
-            _KV_PREFIX_STORE.ensure_global_static_prefix(model, st_toks, max_kv_size)
-        pcache, p_in, _ = _KV_PREFIX_STORE.checkout(model, full_toks, st_toks, key, max_kv_size)
+            store.ensure_global_static_prefix(model, st_toks, max_kv_size)
+        pcache, rem_toks, _ = store.checkout(model, full_toks, st_toks, key, max_kv_size)
         if (
-            pcache is not None
+            key is not None
+            and pcache is not None
             and not can_trim_prompt_cache(pcache)
-            and len(p_in) > 1
-            and _KV_PREFIX_STORE._prefill(model, p_in[:-1], pcache)
+            and len(rem_toks) > 1
+            and store._prefill(model, rem_toks[:-1], pcache)
         ):
-            _KV_PREFIX_STORE.store(model, full_toks[:-1], copy.deepcopy(pcache), key)
-            p_in = p_in[-1:]
+            store.store(model, full_toks[:-1], copy.deepcopy(pcache), key)
+            rem_toks = rem_toks[-1:]
+        p_in = rem_toks
     kw: dict[str, Any] = {"prompt": p_in, "max_tokens": max_tokens}
     if pcache is not None:
         kw["prompt_cache"] = pcache
@@ -213,16 +223,15 @@ def stream_mlx_with_cache(
         gen = stream_generate_fn(model, tokenizer, prompt=formatted_prompt, max_tokens=max_tokens)
     raw, tf, idx = [], StreamingThoughtFilter(), 0
     for resp in gen:
-        if not (piece := getattr(resp, "text", str(resp))):
-            continue
-        raw.append(piece)
-        if cb is not None and (vis := tf.feed(piece)):
-            idx += 1
-            _emit(cb, vis, mlx_model_id, tier, idx)
+        if piece := getattr(resp, "text", str(resp)):
+            raw.append(piece)
+            if cb is not None and (vis := tf.feed(piece)):
+                idx += 1
+                _emit(cb, vis, mlx_model_id, tier, idx)
     if cb is not None and (tail := tf.flush()):
         _emit(cb, tail, mlx_model_id, tier, idx + 1)
-    if full_toks and pcache is not None and can_trim_prompt_cache(pcache):
+    if key is not None and full_toks and pcache is not None and can_trim_prompt_cache(pcache):
         if (clen := int(getattr(pcache[0], "offset", len(full_toks)))) > len(full_toks):
             trim_prompt_cache(pcache, clen - len(full_toks))
-        _KV_PREFIX_STORE.store(model, full_toks, copy.deepcopy(pcache), key)
+        store.store(model, full_toks, copy.deepcopy(pcache), key)
     return _strip_gemma4_thought_blocks("".join(raw))

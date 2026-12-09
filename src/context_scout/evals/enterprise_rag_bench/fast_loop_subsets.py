@@ -793,6 +793,8 @@ def build_live_mlx_complete_fn(
     principal: PrincipalContext,
 ) -> Callable[[str, int], str]:
     """Creates a live local MLX completion callback for AgenticDocRetriever."""
+    import os
+
     from context_scout.agents.scout_workflow import LocalGemmaClient
 
     client = LocalGemmaClient(
@@ -801,14 +803,18 @@ def build_live_mlx_complete_fn(
         require_live_llm=True,
         timeout_seconds=120.0,
     )
+    helper_override = (os.environ.get("SCOUT_BENCH_HELPER_MODEL_ID") or "").strip() or None
 
     def _complete(prompt: str, max_tokens: int = 256) -> str:
+        use_helper = max_tokens <= 512
         return str(
             client._call_in_process_mlx(
                 prompt,
                 domain_id=domain_id,
                 max_tokens=max_tokens,
                 principal=principal,
+                use_helper_model=use_helper,
+                model_id_override=helper_override if use_helper else None,
             )
         )
 

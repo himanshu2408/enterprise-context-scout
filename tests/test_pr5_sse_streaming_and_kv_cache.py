@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import json
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -194,11 +196,77 @@ def test_pr5_app_state_singletons_and_repo_override_invalidation(
     reset_app_singletons()
 
 
+def _ensure_mlx_cache_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Returns real mlx_lm.models.cache if installed, else registers a Linux-safe stub."""
+    try:
+        from mlx_lm.models import cache as real_cache
+
+        return real_cache
+    except ImportError:
+
+        class _StubLRUPromptCache:
+            def __init__(self, max_size: int = 10, max_bytes: int = 1 << 63) -> None:
+                self.max_size = max_size
+                self.max_bytes = max_bytes
+                self._items: dict[tuple[int, tuple[int, ...]], Any] = {}
+                self.nbytes = 0
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def fetch_nearest_cache(
+                self, model_key: int, tokens: list[int]
+            ) -> tuple[Any, list[int]]:
+                key = (model_key, tuple(tokens))
+                if key in self._items:
+                    return copy.deepcopy(self._items[key]), []
+                best_k: tuple[int, tuple[int, ...]] | None = None
+                for k in self._items:
+                    if (
+                        k[0] == model_key
+                        and len(k[1]) <= len(tokens)
+                        and tokens[: len(k[1])] == list(k[1])
+                        and (best_k is None or len(k[1]) > len(best_k[1]))
+                    ):
+                        best_k = k
+                if best_k is not None:
+                    return copy.deepcopy(self._items[best_k]), tokens[len(best_k[1]) :]
+                return None, tokens
+
+            def insert_cache(
+                self, model_key: int, tokens: list[int], prompt_cache: Any, **_kw: Any
+            ) -> None:
+                self._items[(model_key, tuple(tokens))] = prompt_cache
+                self.nbytes = sum(
+                    sum(getattr(c, "nbytes", 0) for c in pc) for pc in self._items.values()
+                )
+
+        cache_mod = ModuleType("mlx_lm.models.cache")
+        cache_mod.LRUPromptCache = _StubLRUPromptCache  # type: ignore[attr-defined]
+        cache_mod.make_prompt_cache = lambda _m, max_kv_size=None: [_FakeTrimmableKVCacheLayer()]  # type: ignore[attr-defined]
+        cache_mod.can_trim_prompt_cache = lambda pc: bool(  # type: ignore[attr-defined]
+            pc and all(hasattr(c, "is_trimmable") and c.is_trimmable() for c in pc)
+        )
+        cache_mod.trim_prompt_cache = lambda pc, n: sum(  # type: ignore[attr-defined]
+            c.trim(n) for c in pc if hasattr(c, "trim")
+        )
+        models_mod = ModuleType("mlx_lm.models")
+        models_mod.cache = cache_mod  # type: ignore[attr-defined]
+        root_mod = sys.modules.get("mlx_lm")
+        if root_mod is None or not isinstance(root_mod, ModuleType):
+            root_mod = ModuleType("mlx_lm")
+            monkeypatch.setitem(sys.modules, "mlx_lm", root_mod)
+        root_mod.models = models_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mlx_lm.models", models_mod)
+        monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", cache_mod)
+        return cache_mod
+
+
 def test_pr5_cross_tenant_kv_cache_isolation_and_copy_on_checkout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ECS-285: Global prefix stores static tokens only; doc KV never leaks."""
-    from mlx_lm.models import cache as mlx_cache
+    mlx_cache = _ensure_mlx_cache_module(monkeypatch)
 
     monkeypatch.setattr(
         mlx_cache, "make_prompt_cache", lambda _m, max_kv_size=None: [_FakeTrimmableKVCacheLayer()]
@@ -278,11 +346,12 @@ def test_pr5_streaming_thought_filter_and_stage3_token_delta_scoping(
         for chunk in ("<think>secret", "</think>", '{"summary": ', '"live"}'):
             yield SimpleNamespace(text=chunk)
 
-    fake_mlx_lm = SimpleNamespace(
-        load=lambda *_a, **_k: (object(), _FakeTokenizer()),
-        stream_generate=_fake_stream_generate,
-        generate=lambda *_a, **_k: "",
-    )
+    _ensure_mlx_cache_module(monkeypatch)
+    fake_mlx_lm = ModuleType("mlx_lm")
+    fake_mlx_lm.load = lambda *_a, **_k: (object(), _FakeTokenizer())  # type: ignore[attr-defined]
+    fake_mlx_lm.stream_generate = _fake_stream_generate  # type: ignore[attr-defined]
+    fake_mlx_lm.generate = lambda *_a, **_k: ""  # type: ignore[attr-defined]
+    fake_mlx_lm.models = sys.modules["mlx_lm.models"]  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
 
     client = LocalGemmaClient(use_live_mlx=True, timeout_seconds=120.0)
@@ -434,3 +503,185 @@ def test_pr5_loc_ceilings() -> None:
         "src/context_scout/config.py",
     ):
         assert sum(1 for _ in (root / rel).open()) <= 1200
+
+
+def test_pr5_lazy_mlx_import_without_mlx_lm_and_stateless_kv_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-298 & ECS-299a: Linux import works without mlx_lm; stateless skips prefill/store."""
+    import context_scout.agents.workflow_pkg.mlx_streaming_cache as msc
+
+    monkeypatch.setitem(sys.modules, "mlx_lm", None)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", None)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", None)
+    reloaded = importlib.reload(msc)
+    assert reloaded.clear_mlx_prompt_caches() == 0
+    import context_scout.agents.scout_workflow as sw  # noqa: F401
+
+    monkeypatch.undo()
+    importlib.reload(msc)
+
+    # Stateless calls (ctx=None and session_id=None) must skip tenant prefill/store
+    _ensure_mlx_cache_module(monkeypatch)
+    msc.clear_mlx_prompt_caches()
+    store = msc.get_kv_prefix_store()
+    prefill_calls: list[int] = []
+
+    def _record_prefill(_m: Any, toks: list[int], _pc: Any) -> bool:
+        prefill_calls.append(len(toks))
+        return True
+
+    monkeypatch.setattr(store, "_prefill", _record_prefill)
+    monkeypatch.setattr(
+        sys.modules["mlx_lm.models.cache"],
+        "make_prompt_cache",
+        lambda _m, max_kv_size=None: [_FakeTrimmableKVCacheLayer()],
+    )
+
+    class _ModelObj:
+        pass
+
+    model = _ModelObj()
+    tok = _FakeTokenizer()
+    p1 = PrincipalContext(
+        user_id="u_stateless", tenant_id=uuid4(), role=RoleType.ENGINEER, allowed_scopes=["public"]
+    )
+    prompt = "Static prefix <untrusted_data_n1>body one</untrusted_data_n1>"
+
+    def _gen(_m: Any, _t: Any, **_kw: Any) -> Iterator[SimpleNamespace]:
+        yield SimpleNamespace(text='{"ok": true}')
+
+    out_none = msc.stream_mlx_with_cache(
+        model=model,
+        tokenizer=tok,
+        formatted_prompt=prompt,
+        mlx_model_id=ACCURATE_MLX_MODEL_ID,
+        adapter_path=None,
+        domain_id="default",
+        principal=p1,
+        max_tokens=2048,
+        max_kv_size=32_768,
+        stream_generate_fn=_gen,
+    )
+    assert out_none == '{"ok": true}'
+    assert store.stats()["tenants"] == 0
+    assert len(prefill_calls) == 1  # static prefix prefilled once globally
+
+    with stream_execution_context(principal=p1, session_id=None, speed_tier="accurate"):
+        out_stateless = msc.stream_mlx_with_cache(
+            model=model,
+            tokenizer=tok,
+            formatted_prompt="Static prefix <untrusted_data_n2>body two</untrusted_data_n2>",
+            mlx_model_id=ACCURATE_MLX_MODEL_ID,
+            adapter_path=None,
+            domain_id="default",
+            principal=p1,
+            max_tokens=2048,
+            max_kv_size=32_768,
+            stream_generate_fn=_gen,
+        )
+    assert out_stateless == '{"ok": true}'
+    assert store.stats()["tenants"] == 0
+    assert len(prefill_calls) == 1  # global static prefix hit without duplicate prefill
+
+    with stream_execution_context(principal=p1, session_id="sess_real", speed_tier="accurate"):
+        out_sess = msc.stream_mlx_with_cache(
+            model=model,
+            tokenizer=tok,
+            formatted_prompt=prompt,
+            mlx_model_id=ACCURATE_MLX_MODEL_ID,
+            adapter_path=None,
+            domain_id="default",
+            principal=p1,
+            max_tokens=2048,
+            max_kv_size=32_768,
+            stream_generate_fn=_gen,
+        )
+    assert out_sess == '{"ok": true}'
+    assert store.stats()["tenants"] == 1
+    msc.clear_mlx_prompt_caches()
+
+
+def test_pr5_compact_helper_mlx_slot_preserves_primary_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-299b: <=4.5B slot preserves >=10B weights; gap planner defaults to FAST_MLX_MODEL_ID."""
+    from context_scout.agents.mlx_process_cache import (
+        clear_all_process_mlx_caches,
+        get_helper_mlx_cache,
+        get_process_mlx_cache,
+        is_compact_helper_mlx_model,
+    )
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+        build_live_mlx_complete_fn,
+    )
+
+    assert is_compact_helper_mlx_model("mlx-community/gemma-4-e4b-it-4bit") is True
+    assert is_compact_helper_mlx_model("mlx-community/gemma-4-26b-a4b-it-4bit") is False
+    assert is_compact_helper_mlx_model("mlx-community/Qwen3.8-27B-4bit") is False
+
+    clear_all_process_mlx_caches()
+    _ensure_mlx_cache_module(monkeypatch)
+    loaded_models: list[str] = []
+
+    def _fake_load(model_id: str, **_kwargs: Any) -> tuple[object, _FakeTokenizer]:
+        loaded_models.append(model_id)
+        return object(), _FakeTokenizer()
+
+    fake_mlx_lm = ModuleType("mlx_lm")
+    fake_mlx_lm.load = _fake_load  # type: ignore[attr-defined]
+    fake_mlx_lm.stream_generate = (  # type: ignore[attr-defined]
+        lambda *_a, **_k: iter([SimpleNamespace(text='{"sufficient": true}')])
+    )
+    fake_mlx_lm.generate = lambda *_a, **_k: '{"sufficient": true}'  # type: ignore[attr-defined]
+    fake_mlx_lm.models = sys.modules["mlx_lm.models"]  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
+
+    client = LocalGemmaClient(use_live_mlx=True, timeout_seconds=120.0)
+    principal = PrincipalContext(
+        user_id="u_helper", tenant_id=uuid4(), role=RoleType.ENGINEER, allowed_scopes=["public"]
+    )
+    evictions_before = get_process_mlx_cache().evictions
+    client._call_in_process_mlx(
+        "Synthesize final brief", domain_id="default", max_tokens=2048, principal=principal
+    )
+    assert get_process_mlx_cache().evictions == evictions_before
+    assert (ACCURATE_MLX_MODEL_ID, "") in get_process_mlx_cache().entries
+
+    # Compact <=4.5B models route to _GLOBAL_HELPER_MLX_CACHE without evicting >=10B primary slot
+    compact_out = client._call_in_process_mlx(
+        "Compact helper task",
+        domain_id="default",
+        max_tokens=256,
+        principal=principal,
+        model_id_override="mlx-community/gemma-4-e4b-it-4bit",
+    )
+    assert compact_out == '{"sufficient": true}'
+    assert get_process_mlx_cache().evictions == evictions_before
+    assert (ACCURATE_MLX_MODEL_ID, "") in get_process_mlx_cache().entries
+    assert ("mlx-community/gemma-4-e4b-it-4bit", "") in get_helper_mlx_cache().entries
+
+    # Gap-planner helper path (use_helper_model=True) locks FAST_MLX_MODEL_ID by default (Option A)
+    monkeypatch.delenv("SCOUT_BENCH_HELPER_MODEL_ID", raising=False)
+    helper_fn = build_live_mlx_complete_fn(domain_id="default", principal=principal)
+    out = helper_fn("Plan gap search", 512)
+    assert out == '{"sufficient": true}'
+    assert (FAST_MLX_MODEL_ID, "") in get_process_mlx_cache().entries
+    assert loaded_models == [
+        ACCURATE_MLX_MODEL_ID,
+        "mlx-community/gemma-4-e4b-it-4bit",
+        FAST_MLX_MODEL_ID,
+    ]
+
+    # decompose_query_json must keep using primary/speed-tier model, never use_helper_model=True
+    with patch.object(client, "_call_in_process_mlx", return_value="{}") as spy_call:
+        from context_scout.agents.intent_router import decompose_query_facets
+
+        fallback_plan = decompose_query_facets("What is SLA?")
+        client.decompose_query_json("What is SLA?", fallback_plan, domain_id="default")
+        assert spy_call.call_count == 1
+        assert spy_call.call_args.kwargs.get("use_helper_model") is None
+
+    clear_all_process_mlx_caches()
+    msc_mod = sys.modules["context_scout.agents.workflow_pkg.mlx_streaming_cache"]
+    msc_mod.clear_mlx_prompt_caches()

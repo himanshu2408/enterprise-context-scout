@@ -5,14 +5,16 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeVar
 from urllib.parse import quote, unquote, urlparse
 
 import psycopg
@@ -34,6 +36,7 @@ CONCURRENT_INDEX_REVISIONS: Final[frozenset[str]] = frozenset(
         "0022_m5_audit_conc_idx",
         "0024_m5_scim_idx_conn_rls",
         "0026_m8_doc_chunks_conc_idx",
+        "0029_m8_source_type_idx",
     }
 )
 CONSTRAINT_SWAP_REVISIONS: Final[frozenset[str]] = frozenset(
@@ -128,13 +131,45 @@ def build_admin_url_from_postgres_env(environ: Mapping[str, str] | None = None) 
     )
 
 
+_T_RETRY = TypeVar("_T_RETRY")
+
+
+def _run_with_pg_catalog_retry(fn: Callable[[], _T_RETRY], *, max_attempts: int = 6) -> _T_RETRY:
+    """Retries cluster-global pg_authid/pg_proc DDL on 'tuple concurrently updated'."""
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except psycopg.errors.InternalError as exc:
+            if "tuple concurrently updated" not in str(exc).lower() or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(random.uniform(0.05, 0.4))
+    raise AssertionError("unreachable")
+
+
 def _reconcile_m1_halfvec_spaces(admin_db_url: str) -> None:
     """Idempotently upgrades pre-M1-03 databases that lack embedding_spaces or halfvec columns."""
     with psycopg.connect(admin_db_url, connect_timeout=10) as conn:
-        conn.execute("ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) LEAKPROOF;")
-        conn.execute("ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) LEAKPROOF;")
-        conn.execute("ALTER FUNCTION pg_catalog.to_tsvector(regconfig, text) LEAKPROOF;")
-        conn.execute("ALTER FUNCTION pg_catalog.textcat(text, text) LEAKPROOF;")
+        for fn_sig in (
+            "pg_catalog.ts_match_vq(tsvector, tsquery)",
+            "pg_catalog.ts_match_qv(tsquery, tsvector)",
+            "pg_catalog.to_tsvector(regconfig, text)",
+            "pg_catalog.textcat(text, text)",
+            "pg_catalog.lower(text)",
+            "pg_catalog.btrim(text)",
+        ):
+            is_lp = (
+                conn.execute(
+                    "SELECT proleakproof FROM pg_proc WHERE oid = %s::regprocedure;",
+                    (fn_sig,),
+                ).fetchone()
+                or (False,)
+            )[0]
+            if not is_lp:
+
+                def _mark_leakproof(sig: str = fn_sig) -> None:
+                    conn.execute(f"ALTER FUNCTION {sig} LEAKPROOF;")
+
+                _run_with_pg_catalog_retry(_mark_leakproof)
         conn.execute(
             """
             CREATE OR REPLACE FUNCTION sync_default_embedding_halfvec() RETURNS trigger AS $$
@@ -379,18 +414,33 @@ def run_alembic_upgrade(
 
     resolved_pw = _resolve_app_role_password(app_role_password, app_db_url=app_db_url)
     with psycopg.connect(admin_db_url, autocommit=True) as conn:
-        if resolved_pw:
-            conn.execute(
-                pg_sql.SQL(
-                    "ALTER ROLE scout_app_user WITH LOGIN PASSWORD {} "
+        if app_role_password is None:
+            role_row = conn.execute(
+                """
+                SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                       rolbypassrls, rolinherit, (rolpassword IS NOT NULL)
+                FROM pg_authid
+                WHERE rolname = 'scout_app_user';
+                """
+            ).fetchone()
+            if role_row == (True, False, False, False, False, False, True):
+                return
+
+        def _apply_role() -> None:
+            if resolved_pw:
+                conn.execute(
+                    pg_sql.SQL(
+                        "ALTER ROLE scout_app_user WITH LOGIN PASSWORD {} "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
+                    ).format(pg_sql.Literal(resolved_pw))
+                )
+            else:
+                conn.execute(
+                    "ALTER ROLE scout_app_user WITH LOGIN "
                     "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
-                ).format(pg_sql.Literal(resolved_pw))
-            )
-        else:
-            conn.execute(
-                "ALTER ROLE scout_app_user WITH LOGIN "
-                "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
-            )
+                )
+
+        _run_with_pg_catalog_retry(_apply_role)
 
 
 def run_alembic_downgrade(
