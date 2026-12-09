@@ -32,6 +32,247 @@ def _default_fts_gin_scan_limit() -> int:
 _TOKEN_CLEAN_RE = re.compile(r"[^A-Za-z0-9_.\-#]+")
 _IDENTIFIER_LIKE_RE = re.compile(r"(?:[A-Z]{2,}|[a-z][A-Z]|[0-9]|[-_.#])")
 _DISJUNCTIVE_SPLIT_RE = re.compile(r"\s+(?:OR|\|)\s+", re.IGNORECASE)
+_TSQUERY_SEG_RE = re.compile(r"[A-Za-z0-9_.\-#/]+")
+_TSQUERY_PART_RE = re.compile(r"[A-Za-z0-9]+")
+_CODELIKE_ID_RE = re.compile(r"(?:[0-9]|_|[a-z][A-Z]|[A-Z]{2,}|#)")
+
+# Superset of PostgreSQL 17 tsearch_data/english.stop so to_tsquery operands never collapse empty.
+_PG_ENGLISH_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "about",
+        "above",
+        "after",
+        "again",
+        "against",
+        "all",
+        "also",
+        "am",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "because",
+        "been",
+        "before",
+        "being",
+        "below",
+        "between",
+        "both",
+        "but",
+        "by",
+        "can",
+        "could",
+        "couldn",
+        "did",
+        "didn",
+        "do",
+        "does",
+        "doesn",
+        "doing",
+        "don",
+        "down",
+        "during",
+        "each",
+        "few",
+        "for",
+        "from",
+        "further",
+        "had",
+        "hadn",
+        "has",
+        "hasn",
+        "have",
+        "haven",
+        "having",
+        "he",
+        "her",
+        "here",
+        "hers",
+        "herself",
+        "him",
+        "himself",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "isn",
+        "it",
+        "its",
+        "itself",
+        "just",
+        "ll",
+        "m",
+        "may",
+        "me",
+        "might",
+        "mightn",
+        "more",
+        "most",
+        "must",
+        "mustn",
+        "my",
+        "myself",
+        "needn",
+        "no",
+        "nor",
+        "not",
+        "now",
+        "of",
+        "off",
+        "on",
+        "once",
+        "only",
+        "or",
+        "other",
+        "our",
+        "ours",
+        "ourselves",
+        "out",
+        "over",
+        "own",
+        "re",
+        "s",
+        "same",
+        "shall",
+        "shan",
+        "she",
+        "should",
+        "shouldn",
+        "so",
+        "some",
+        "such",
+        "t",
+        "than",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "themselves",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "through",
+        "to",
+        "too",
+        "under",
+        "until",
+        "up",
+        "ve",
+        "very",
+        "was",
+        "wasn",
+        "we",
+        "were",
+        "weren",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "who",
+        "whom",
+        "why",
+        "will",
+        "with",
+        "won",
+        "would",
+        "wouldn",
+        "you",
+        "your",
+        "yours",
+        "yourself",
+        "yourselves",
+    }
+)
+
+
+def _extract_tsquery_tokens(raw_text: str) -> list[tuple[str, tuple[int, int, int]]]:
+    """Extracts deduplicated PG17-safe tsquery tokens ranked by specificity."""
+    order: list[str] = []
+    specs: dict[str, tuple[int, int, int]] = {}
+    for seg_idx, seg in enumerate(_TSQUERY_SEG_RE.findall(raw_text or "")):
+        has_id = 1 if _CODELIKE_ID_RE.search(seg) else 0
+        is_prop = (
+            1
+            if (
+                len(seg) >= 2
+                and (
+                    seg.isupper()
+                    or any(c.isupper() for c in seg[1:])
+                    or (seg_idx > 0 and seg[0].isupper())
+                )
+            )
+            else 0
+        )
+        for part in _TSQUERY_PART_RE.findall(seg):
+            low = part.lower()
+            if len(low) < 2 or low in _PG_ENGLISH_STOPWORDS:
+                continue
+            spec = (has_id, is_prop, len(low))
+            if low not in specs:
+                order.append(low)
+                specs[low] = spec
+            elif spec > specs[low]:
+                specs[low] = spec
+    return [(tok, specs[tok]) for tok in order]
+
+
+def _build_quorum_anchor_tsquery(probes: Sequence[str]) -> str | None:
+    """Builds a bounded Anchor-Quorum to_tsquery expr for >=5 content-stem queries."""
+    merged_order: list[str] = []
+    merged_specs: dict[str, tuple[int, int, int]] = {}
+    for probe in probes:
+        for tok, spec in _extract_tsquery_tokens(probe):
+            if tok not in merged_specs:
+                merged_order.append(tok)
+                merged_specs[tok] = spec
+            elif spec > merged_specs[tok]:
+                merged_specs[tok] = spec
+    if len(merged_order) < 5:
+        return None
+    indexed = list(enumerate((tok, merged_specs[tok]) for tok in merged_order))
+    ranked = sorted(
+        indexed,
+        key=lambda item: (-item[1][1][0], -item[1][1][1], -item[1][1][2], item[0]),
+    )
+    anchor_cnt = (
+        3 if (len(merged_order) >= 7 and sum(item[1][1][0] for item in ranked[:3]) >= 2) else 2
+    )
+    anchors = [item[1][0] for item in ranked[:anchor_cnt]]
+    anchor_set = set(anchors)
+    remaining = [tok for tok in merged_order if tok not in anchor_set][:24]
+    if not remaining:
+        return None
+    return f"{' & '.join(anchors)} & ({' | '.join(remaining)})"
+
+
+def _build_title_anchor_tsquery(title_text: str) -> str | None:
+    """Builds a selective PG17-safe anchor to_tsquery expr for _fts_mt / _fts_mt_title."""
+    tokens = _extract_tsquery_tokens(title_text)
+    if not tokens:
+        return None
+    if len(tokens) <= 3:
+        return " & ".join(t for t, _ in tokens)
+    ranked = sorted(
+        enumerate(tokens),
+        key=lambda item: (-item[1][1][0], -item[1][1][1], -item[1][1][2], item[0]),
+    )
+    anchor_cnt = 3 if (len(tokens) >= 7 and sum(item[1][1][0] for item in ranked[:3]) >= 2) else 2
+    anchors = [item[1][0] for item in ranked[:anchor_cnt]]
+    anchor_set = set(anchors)
+    rem = [t for t, _ in tokens if t not in anchor_set][:6]
+    return f"{' & '.join(anchors)} & ({' | '.join(rem)})" if rem else " & ".join(anchors)
 
 
 def _row_to_full_doc_chunk(row: tuple[object, ...]) -> DocChunkRecord:
@@ -355,13 +596,14 @@ class _PgDocAgenticToolsMixin:
 
         title_filter_sql = ""
         title_filter_params: list[Any] = []
-        if clean_title:
+        title_anchor_tsq = _build_title_anchor_tsquery(clean_title) if clean_title else None
+        if title_anchor_tsq:
             title_filter_sql = (
-                "AND dc.fts_doc @@ plainto_tsquery('english', %s) "
+                "AND dc.fts_doc @@ to_tsquery('english', %s) "
                 "AND to_tsvector('english', COALESCE(dc.doc_title, '') || ' ' || "
-                "COALESCE(dc.section_heading, '')) @@ plainto_tsquery('english', %s)"
+                "COALESCE(dc.section_heading, '')) @@ to_tsquery('english', %s)"
             )
-            title_filter_params = [clean_title, clean_title]
+            title_filter_params = [title_anchor_tsq, title_anchor_tsq]
 
         mat_ctes: list[str] = []
         mat_params: list[Any] = []
@@ -539,6 +781,7 @@ class _PgDocAgenticToolsMixin:
         title_boost_query: str | None = None,
         include_stale: bool = False,
         fts_gin_scan_limit: int | None = None,
+        include_quorum_fts: bool = True,
     ) -> list[tuple[DocChunkRecord, float, int]]:
         """Executes single-round-trip HNSW + MATERIALIZED ts_rank_cd DESC multi-branch FTS pool."""
         q_dim = len(query_embedding)
@@ -584,29 +827,30 @@ class _PgDocAgenticToolsMixin:
         fts_unions: list[str] = []
         f_params: list[Any] = []
 
-        if eff_title:
-            title_scan_cap = min(gin_cap, 4000)
+        title_anchor_tsq = _build_title_anchor_tsquery(eff_title) if eff_title else None
+        if eff_title and title_anchor_tsq:
+            title_scan_cap = min(gin_cap, 400)
             mat_ctes.append(
                 f"""_fts_mt AS MATERIALIZED (
                     SELECT dc.chunk_id, dc.doc_title, dc.section_heading,
-                           dc.fts_doc, dc.authority_weight
+                           dc.authority_weight
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
                       AND (%s OR NOT dc.is_stale)
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
                       {f_meta_sql}
-                      AND dc.fts_doc @@ plainto_tsquery('english', %s)
+                      AND dc.fts_doc @@ to_tsquery('english', %s)
                     LIMIT %s
                 ),
                 _fts_mt_title AS MATERIALIZED (
                     SELECT m.chunk_id, m.doc_title, m.section_heading,
-                           m.fts_doc, m.authority_weight
+                           m.authority_weight
                     FROM _fts_mt m
                     WHERE to_tsvector(
                         'english',
                         COALESCE(m.doc_title, '') || ' ' || COALESCE(m.section_heading, '')
-                    ) @@ plainto_tsquery('english', %s)
+                    ) @@ to_tsquery('english', %s)
                 )"""
             )
             mat_params.extend(
@@ -614,34 +858,31 @@ class _PgDocAgenticToolsMixin:
                     domain_id,
                     bool(include_stale),
                     *f_meta_params,
-                    eff_title,
+                    title_anchor_tsq,
                     title_scan_cap,
-                    eff_title,
+                    title_anchor_tsq,
                 ]
             )
             fts_unions.append(
                 f"""(
                     SELECT m.chunk_id,
-                           (
-                               ts_rank_cd(
-                                   to_tsvector(
-                                       'english',
-                                       COALESCE(m.doc_title, '') || ' '
-                                       || COALESCE(m.section_heading, '')
-                                   ),
-                                   websearch_to_tsquery('english', %s)
-                               ) * 2.5
-                               + ts_rank_cd(m.fts_doc, plainto_tsquery('english', %s))
-                               + ts_rank_cd(m.fts_doc, websearch_to_tsquery('english', %s))
-                           ) * m.authority_weight AS f_score,
+                           ts_rank_cd(
+                               to_tsvector(
+                                   'english',
+                                   COALESCE(m.doc_title, '') || ' '
+                                   || COALESCE(m.section_heading, '')
+                               ),
+                               to_tsquery('english', %s)
+                           ) * 2.5 * m.authority_weight AS f_score,
                            0 AS b_prio
                     FROM _fts_mt_title m
                     ORDER BY f_score DESC, m.chunk_id ASC
                     LIMIT {f_lim}
                 )"""
             )
-            f_params.extend([eff_title, eff_title, eff_title])
+            f_params.append(title_anchor_tsq)
 
+        branch_scan_cap = min(gin_cap, 1200) if len(probes) >= 3 else gin_cap
         for b_idx, pq_str in enumerate(probes, start=1):
             cte_name = f"_fts_m{b_idx}"
             is_phrase, inner_phrase = _extract_quoted_phrase(pq_str)
@@ -660,7 +901,9 @@ class _PgDocAgenticToolsMixin:
                     LIMIT %s
                 )"""
             )
-            mat_params.extend([domain_id, bool(include_stale), *f_meta_params, ts_arg, gin_cap])
+            mat_params.extend(
+                [domain_id, bool(include_stale), *f_meta_params, ts_arg, branch_scan_cap]
+            )
             fts_unions.append(
                 f"""(
                     SELECT m.chunk_id,
@@ -675,6 +918,39 @@ class _PgDocAgenticToolsMixin:
                 )"""
             )
             f_params.extend([ts_arg, pq_str])
+
+        quorum_tsq = _build_quorum_anchor_tsquery(probes) if include_quorum_fts else None
+        if quorum_tsq:
+            quorum_prio = len(probes) + 1
+            quorum_scan_cap = min(gin_cap, 350)
+            mat_ctes.append(
+                f"""_fts_mq AS MATERIALIZED (
+                    SELECT dc.chunk_id, dc.fts_doc, dc.authority_weight
+                    FROM doc_chunks dc
+                    WHERE dc.domain_id = %s
+                      AND (%s OR NOT dc.is_stale)
+                      AND NOT dc.is_low_signal
+                      AND dc.authority_weight > 0.0
+                      {f_meta_sql}
+                      AND dc.fts_doc @@ to_tsquery('english', %s)
+                    LIMIT %s
+                )"""
+            )
+            mat_params.extend(
+                [domain_id, bool(include_stale), *f_meta_params, quorum_tsq, quorum_scan_cap]
+            )
+            fts_unions.append(
+                f"""(
+                    SELECT m.chunk_id,
+                           ts_rank_cd(m.fts_doc, to_tsquery('english', %s))
+                           * m.authority_weight AS f_score,
+                           {quorum_prio} AS b_prio
+                    FROM _fts_mq m
+                    ORDER BY f_score DESC, m.chunk_id ASC
+                    LIMIT {f_lim}
+                )"""
+            )
+            f_params.append(quorum_tsq)
 
         mat_prefix = (", ".join(mat_ctes) + ",") if mat_ctes else ""
         fts_sql = (

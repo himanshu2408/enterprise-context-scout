@@ -1028,6 +1028,7 @@ class PostgresScoutGraphAdapter:
         title_query: str | None = None,
         title_boost_query: str | None = None,
         include_stale: bool = False,
+        include_quorum_fts: bool = True,
     ) -> list[tuple[DocChunkRecord, float, int]]:
         """Executes single-round-trip HNSW + ranked multi-branch FTS pool under FORCE RLS."""
         from context_scout.db.repositories import PostgresRLSRepository
@@ -1050,6 +1051,7 @@ class PostgresScoutGraphAdapter:
                 title_query=title_query,
                 title_boost_query=title_boost_query,
                 include_stale=include_stale,
+                include_quorum_fts=include_quorum_fts,
             )
 
     def grep_chunks(

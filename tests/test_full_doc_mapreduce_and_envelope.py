@@ -566,7 +566,8 @@ def test_fetch_agentic_candidate_pool_title_branch_keeps_leakproof_fts_doc_guard
     main_sql = next((s for s in executed_sqls if "_fts_mt" in s), "")
     assert main_sql
     fts_mt_block = main_sql.split("_fts_mt AS MATERIALIZED", 1)[1].split("_fts_m1", 1)[0]
-    assert "dc.fts_doc @@ plainto_tsquery('english', %s)" in fts_mt_block
+    assert "dc.fts_doc @@ to_tsquery('english', %s)" in fts_mt_block
+    assert "_fts_mt_title AS MATERIALIZED" in fts_mt_block
 
 
 def test_extract_json_object_strips_gemma4_channel_thought_with_braces() -> None:
