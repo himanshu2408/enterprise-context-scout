@@ -19,6 +19,10 @@ from context_scout.retrieval.embedder import (
     resolve_torch_device,
     validate_non_zero_embedding,
 )
+from context_scout.retrieval.mlx_qwen_reranker import (
+    MLXQwen3CausalRerankerProvider,
+    TwoStageCascadeRerankerProvider,
+)
 from context_scout.retrieval.reranker import (
     DEFAULT_QWEN3_RERANKER_INSTRUCTION,
     DEFAULT_RERANKER_MODEL,
@@ -78,6 +82,7 @@ __all__ = [
     "LocalDeterministicCrossReranker",
     "LocalSemanticEmbedder",
     "LocalTrigramZoektIndex",
+    "MLXQwen3CausalRerankerProvider",
     "OpenAICompatibleEmbeddingProvider",
     "RE2Match",
     "RE2Pattern",
@@ -91,6 +96,7 @@ __all__ = [
     "SentenceTransformersEmbeddingProvider",
     "SentenceTransformersRerankerProvider",
     "TrigramQueryPlan",
+    "TwoStageCascadeRerankerProvider",
     "VLLMRerankerProvider",
     "VertexAIEmbeddingProvider",
     "ZoektClientSPI",

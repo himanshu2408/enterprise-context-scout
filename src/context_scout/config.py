@@ -635,9 +635,12 @@ class ScoutSettings(BaseSettings):
     embedding_endpoint_url: str | None = Field(default=None)
     embedding_api_key: str | None = Field(default=None)
     reranker_model_id: str = Field(default="BAAI/bge-reranker-v2-m3")
-    reranker_provider: Literal["auto", "local", "vllm", "tei", "sentence-transformers"] = Field(
-        default="auto"
-    )
+    reranker_provider: Literal[
+        "auto", "local", "vllm", "tei", "sentence-transformers", "mlx", "mlx-cascade"
+    ] = Field(default="auto")
+    reranker_stage2_model_id: str | None = Field(default=None)
+    reranker_stage2_top_n: int = Field(default=36, ge=1, le=200)
+    reranker_stage2_max_length: int = Field(default=1024, ge=128, le=8192)
     reranker_endpoint_url: str | None = Field(default=None)
     reranker_api_key: str | None = Field(default=None)
     reranker_api_mode: Literal["auto", "rerank", "score"] = Field(default="auto")

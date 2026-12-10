@@ -541,8 +541,8 @@ def run_oracle_and_layer_a(
     run_tag: str | None = None,
 ) -> dict[str, Any]:
     """Runs Exact-kNN oracle + Layer A retrieval evaluation on frozen dev or test split."""
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import build_bench_reranker
     from context_scout.retrieval.embedder import LocalSemanticEmbedder
-    from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
 
     if subset == "dev50" and split != "dev":
         raise ValueError("subset='dev50' is only valid for split='dev' (zero test leakage).")
@@ -696,7 +696,7 @@ def run_oracle_and_layer_a(
 
     _subquery_embed_fn.embed_batch = _subquery_embed_batch_fn  # type: ignore[attr-defined]
 
-    reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
+    reranker = build_bench_reranker()
     agentic_hops: list[int] = []
     agentic_latencies_ms: list[float] = []
     failure_tracker = AgenticFailureTracker()
@@ -857,8 +857,8 @@ def run_layer_b_live_eval(
     layer_a_cache_tag: str | None = None,
 ) -> dict[str, Any]:
     """Runs sequential Layer B live MLX synthesis & answer-fact completeness scoring."""
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import build_bench_reranker
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
-    from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
 
     if subset == "dev50" and split != "dev":
         raise ValueError("subset='dev50' is only valid for split='dev' (zero test leakage).")
@@ -887,7 +887,7 @@ def run_layer_b_live_eval(
         domain_id=domain_id,
         display_name=f"Bench {domain_id}",
         adapter=adapter,
-        reranker=SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3"),
+        reranker=build_bench_reranker(),
         lora_adapter_path=lora_adapter_path,
     )
     eval_p = PrincipalContext(

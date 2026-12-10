@@ -566,6 +566,7 @@ class AgenticDocRetriever:
                             [sem_probe_txt],
                             vec_limit=150,
                             per_probe_limit=40,
+                            include_quorum_fts=False,
                         )
 
                     hop1_tasks.append(("semantic", _run_sem))
@@ -599,6 +600,7 @@ class AgenticDocRetriever:
                         published_after=plan.published_after,
                         published_before=plan.published_before,
                         title_query=plan.title_query,
+                        include_quorum_fts=False,
                     )
 
                 hop1_tasks.append(("filtered", _run_filt))

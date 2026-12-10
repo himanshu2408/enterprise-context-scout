@@ -996,3 +996,47 @@ def extract_layer_b_pack_result(
         )
         ans_text = " ".join(c.verbatim_quote for c in res.supporting_doc_citations[:4])
     return False, ans_text, doc_ids, synthesis_mode
+
+
+def build_bench_reranker() -> Any:
+    """Resolves benchmark reranker from env overrides or locked PR-B default."""
+    import os
+
+    from context_scout.retrieval.mlx_qwen_reranker import (
+        DEFAULT_LOCKED_WINNER_STAGE2_MODEL,
+        DEFAULT_MLX_QWEN3_RERANKER_MODEL,
+        DEFAULT_STAGE2_MAX_LENGTH,
+        DEFAULT_STAGE2_TOP_N,
+        MLXQwen3CausalRerankerProvider,
+        TwoStageCascadeRerankerProvider,
+        is_apple_silicon_mlx_available,
+    )
+    from context_scout.retrieval.reranker import (
+        DEFAULT_RERANKER_MODEL,
+        SentenceTransformersRerankerProvider,
+    )
+
+    mode = (os.environ.get("SCOUT_BENCH_RERANKER_MODE") or "auto").strip().lower()
+    stage1 = SentenceTransformersRerankerProvider(model_id=DEFAULT_RERANKER_MODEL, max_length=512)
+    s2_env = (os.environ.get("SCOUT_RERANKER_STAGE2_MODEL_ID") or "").strip()
+    target_s2 = s2_env or DEFAULT_LOCKED_WINNER_STAGE2_MODEL
+    if (
+        mode != "bge_only"
+        and (mode == "cascade" or (mode == "auto" and target_s2))
+        and is_apple_silicon_mlx_available()
+    ):
+        eff_model = target_s2 or DEFAULT_MLX_QWEN3_RERANKER_MODEL
+        w_dir = (os.environ.get("SCOUT_RERANKER_STAGE2_WEIGHTS_DIR") or "").strip() or None
+        top_n_raw = os.environ.get("SCOUT_RERANKER_STAGE2_TOP_N", "").strip()
+        max_len_raw = os.environ.get("SCOUT_RERANKER_STAGE2_MAX_LENGTH", "").strip()
+        stage2 = MLXQwen3CausalRerankerProvider(
+            model_id=eff_model,
+            max_length=int(max_len_raw) if max_len_raw.isdigit() else DEFAULT_STAGE2_MAX_LENGTH,
+            local_weights_dir=w_dir,
+        )
+        return TwoStageCascadeRerankerProvider(
+            stage1=stage1,
+            stage2=stage2,
+            stage2_top_n=int(top_n_raw) if top_n_raw.isdigit() else DEFAULT_STAGE2_TOP_N,
+        )
+    return stage1

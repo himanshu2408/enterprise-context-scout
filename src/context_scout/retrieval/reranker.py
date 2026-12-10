@@ -143,6 +143,13 @@ RERANKER_MODEL_CATALOG: Final[tuple[RerankerModelSpec, ...]] = (
         default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
     ),
     RerankerModelSpec(
+        pattern="mlx-community/Qwen3-Reranker-*",
+        family="Qwen3-Reranker",
+        max_length=8192,
+        supports_instruction=True,
+        default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
+    ),
+    RerankerModelSpec(
         pattern="BAAI/bge-reranker-v2-m3*",
         family="BAAI/bge-reranker-v2-m3",
         max_length=8192,
@@ -843,6 +850,12 @@ class SentenceTransformersRerankerProvider:
         return "sentence-transformers"
 
     def _get_model(self) -> Any:
+        if self._spec.family == "Qwen3-Reranker":
+            raise ValueError(
+                f"Causal reranker '{self._model_id}' cannot run under "
+                "SentenceTransformersRerankerProvider (CrossEncoder attaches an untrained "
+                "classification head). Use MLXQwen3CausalRerankerProvider or VLLMRerankerProvider."
+            )
         eff_max_len = self._max_length
         cache_key = (self._model_id, eff_max_len)
         with _CROSS_ENCODER_LOCK:
@@ -1083,7 +1096,10 @@ def get_reranker_provider(
     settings: ScoutSettings | None = None,
     *,
     model_id: str | None = None,
-    provider_mode: Literal["auto", "local", "vllm", "tei", "sentence-transformers"] | None = None,
+    provider_mode: Literal[
+        "auto", "local", "vllm", "tei", "sentence-transformers", "mlx", "mlx-cascade"
+    ]
+    | None = None,
     endpoint_url: str | None = None,
     api_key: str | None = None,
     api_mode: Literal["auto", "rerank", "score"] | None = None,
@@ -1097,15 +1113,35 @@ def get_reranker_provider(
     resolved_api_key = api_key if api_key is not None else cfg.reranker_api_key
     resolved_api_mode = api_mode or cfg.reranker_api_mode
 
-    if resolved_mode == "auto":
-        if resolved_endpoint and resolved_endpoint.strip():
-            resolved_mode = "vllm"
-        elif cfg.use_live_mlx or cfg.normalized_environment in {"production", "staging"}:
-            resolved_mode = "sentence-transformers"
-        else:
-            resolved_mode = "local"
+    has_ep = bool(resolved_endpoint and resolved_endpoint.strip())
+    live_or_prod = cfg.use_live_mlx or cfg.normalized_environment in {"production", "staging"}
+    if resolved_mode in {"auto", "mlx", "mlx-cascade"} and not has_ep:
+        from context_scout.retrieval import mlx_qwen_reranker as mq
 
-    if resolved_mode in {"vllm", "tei"} or (resolved_endpoint and resolved_endpoint.strip()):
+        s2 = cfg.reranker_stage2_model_id or mq.DEFAULT_LOCKED_WINNER_STAGE2_MODEL
+        if resolved_mode == "auto" and live_or_prod and mq.is_apple_silicon_mlx_available():
+            if resolve_reranker_model_spec(resolved_model).family == "Qwen3-Reranker":
+                resolved_mode = "mlx"
+            elif s2 and cfg.use_live_mlx:
+                resolved_mode = "mlx-cascade"
+        if resolved_mode == "mlx":
+            return mq.MLXQwen3CausalRerankerProvider(
+                model_id=resolved_model, max_length=cfg.reranker_stage2_max_length
+            )
+        if resolved_mode == "mlx-cascade":
+            s1 = SentenceTransformersRerankerProvider(model_id=resolved_model, max_length=512)
+            s2_m = s2 or mq.DEFAULT_MLX_QWEN3_RERANKER_MODEL
+            s2_p = mq.MLXQwen3CausalRerankerProvider(
+                model_id=s2_m, max_length=cfg.reranker_stage2_max_length
+            )
+            return mq.TwoStageCascadeRerankerProvider(
+                stage1=s1, stage2=s2_p, stage2_top_n=cfg.reranker_stage2_top_n
+            )
+
+    if resolved_mode == "auto":
+        resolved_mode = "vllm" if has_ep else ("sentence-transformers" if live_or_prod else "local")
+
+    if resolved_mode in {"vllm", "tei"} or has_ep:
         if not resolved_endpoint or not resolved_endpoint.strip():
             raise ValueError(
                 "reranker_endpoint_url must be configured when "

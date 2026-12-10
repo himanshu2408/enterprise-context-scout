@@ -369,9 +369,9 @@ def run_multihop_external_eval(
     lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
 ) -> dict[str, Any]:
     """Runs Layer A + Layer B + cross-family official rubric on unseen MultiHopRAG."""
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import build_bench_reranker
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
     from context_scout.retrieval.embedder import LocalSemanticEmbedder
-    from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
 
     ingest_multihop_rag_corpus(
         bench_admin_url=bench_admin_url,
@@ -420,7 +420,7 @@ def run_multihop_external_eval(
         allowed_scopes=["public_eng", "public_docs"],
         tenant_id=BENCH_TENANT_ID,
     )
-    reranker = SentenceTransformersRerankerProvider(model_id="BAAI/bge-reranker-v2-m3")
+    reranker = build_bench_reranker()
     settings = ScoutSettings(db_app_url=bench_app_url)
     adapter = PostgresScoutGraphAdapter(mgr, settings)
     reports_dir = cache_dir / "reports"

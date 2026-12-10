@@ -12,9 +12,16 @@ from psycopg import Connection
 
 from context_scout.db.repos.pg_doc_agentic_tools import (
     _DOC_CHUNK_SELECT_COLS,
+    _PG_ENGLISH_STOPWORDS,
     _build_metadata_where,
+    _build_quorum_anchor_tsquery,
+    _build_stale_where,
+    _build_title_anchor_tsquery,
     _clean_probe_text,
     _default_fts_gin_scan_limit,
+    _filter_existing_source_types,
+    _format_scope_gin_where,
+    _read_principal_scopes,
     _row_to_full_doc_chunk,
 )
 from context_scout.db.schema import DocChunkRecord
@@ -102,20 +109,24 @@ def _extract_grep_fts_seed(pattern: str, *, is_regex: bool) -> str | None:
 
 
 def _clean_metadata_query_tokens(query_tokens: Sequence[str] | None) -> str | None:
-    """Normalizes query tokens into an OR-seeded websearch query for idx_doc_chunks_fts."""
+    """Normalizes query tokens into space-joined non-stopword seeds without OR scans."""
     if not query_tokens:
         return None
     clean: list[str] = []
     for raw in query_tokens:
         for tok in _LITERAL_SEED_WORD_RE.findall(_clean_probe_text(raw)):
             low = tok.lower()
-            if len(low.replace("-", "")) < 2 or low in _METADATA_STOPWORDS:
+            if (
+                len(low.replace("-", "")) < 2
+                or low in _METADATA_STOPWORDS
+                or low in _PG_ENGLISH_STOPWORDS
+            ):
                 continue
             if low not in clean:
                 clean.append(low)
-            if len(clean) >= 6:
-                return " OR ".join(clean)
-    return " OR ".join(clean) if clean else None
+            if len(clean) >= 16:
+                return " ".join(clean)
+    return " ".join(clean) if clean else None
 
 
 def select_doc_section_chunks(
@@ -211,9 +222,17 @@ class _PgDocAgenticSearchToolsMixin:
             s for s in dict.fromkeys(str(d or "").strip() for d in (doc_ids or ())) if s
         ][:50]
 
+        scopes = _read_principal_scopes(conn)
+        eff_source_types = _filter_existing_source_types(
+            conn, domain_id, source_types, include_stale=include_stale, scopes=scopes
+        )
+        if eff_source_types is not None and not eff_source_types:
+            return []
+        stale_sql = _build_stale_where(alias="dc", include_stale=include_stale)
+        scope_sql, scope_params = _format_scope_gin_where(scopes, alias="dc")
         meta_sql, meta_params = _build_metadata_where(
             alias="dc",
-            source_types=source_types,
+            source_types=eff_source_types,
             published_after=published_after,
             published_before=published_before,
         )
@@ -226,9 +245,10 @@ class _PgDocAgenticSearchToolsMixin:
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
                       AND dc.doc_id = ANY(%s::text[])
-                      AND (%s OR NOT dc.is_stale)
+                      {stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {scope_sql}
                       {meta_sql}
                     ORDER BY dc.doc_id ASC, dc.chunk_ordinal ASC
                     LIMIT %s
@@ -237,7 +257,7 @@ class _PgDocAgenticSearchToolsMixin:
             cte_params: list[Any] = [
                 domain_id,
                 clean_doc_ids,
-                bool(include_stale),
+                *scope_params,
                 *meta_params,
                 scan_cap,
             ]
@@ -247,9 +267,10 @@ class _PgDocAgenticSearchToolsMixin:
                     SELECT dc.chunk_id
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {scope_sql}
                       {meta_sql}
                       AND dc.fts_doc @@ plainto_tsquery('english', %s)
                     LIMIT %s
@@ -263,7 +284,7 @@ class _PgDocAgenticSearchToolsMixin:
             """
             cte_params = [
                 domain_id,
-                bool(include_stale),
+                *scope_params,
                 *meta_params,
                 fts_seed,
                 gin_cap,
@@ -275,14 +296,15 @@ class _PgDocAgenticSearchToolsMixin:
                     SELECT {_DOC_CHUNK_SELECT_COLS}
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {scope_sql}
                       {meta_sql}
                     LIMIT %s
                 )
             """
-            cte_params = [domain_id, bool(include_stale), *meta_params, scan_cap]
+            cte_params = [domain_id, *scope_params, *meta_params, scan_cap]
 
         hay_expr = (
             "COALESCE(p.doc_title, '') || ' ' || COALESCE(p.section_heading, '') || ' ' || "
@@ -363,66 +385,88 @@ class _PgDocAgenticSearchToolsMixin:
         clean_title = " ".join(_clean_probe_text(title_query).split())
         fts_seed = None if clean_title else _clean_metadata_query_tokens(query_tokens)
 
+        scopes = _read_principal_scopes(conn)
+        eff_source_types = _filter_existing_source_types(
+            conn, domain_id, source_types, include_stale=include_stale, scopes=scopes
+        )
+        if eff_source_types is not None and not eff_source_types:
+            return []
+        stale_sql = _build_stale_where(alias="dc", include_stale=include_stale)
+        scope_sql, scope_params = _format_scope_gin_where(scopes, alias="dc")
         meta_sql, meta_params = _build_metadata_where(
             alias="dc",
-            source_types=source_types,
+            source_types=eff_source_types,
             published_after=published_after,
             published_before=published_before,
         )
 
         if clean_title:
+            title_tsq = _build_title_anchor_tsquery(clean_title)
+            t_fn = "to_tsquery" if title_tsq else "plainto_tsquery"
+            t_arg = title_tsq or clean_title
+            title_cap = min(gin_cap, 400)
             cte_sql = f"""
                 _meta_fts AS MATERIALIZED (
                     SELECT dc.chunk_id, dc.doc_title, dc.section_heading
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {scope_sql}
                       {meta_sql}
-                      AND dc.fts_doc @@ plainto_tsquery('english', %s)
+                      AND dc.fts_doc @@ {t_fn}('english', %s)
                     LIMIT %s
                 ),
                 _meta_pool AS MATERIALIZED (
-                    SELECT m.chunk_id
+                    SELECT m.chunk_id, 0.0::float8 AS rank_score
                     FROM _meta_fts m
                     WHERE to_tsvector(
                         'english',
                         COALESCE(m.doc_title, '') || ' ' || COALESCE(m.section_heading, '')
-                    ) @@ plainto_tsquery('english', %s)
+                    ) @@ {t_fn}('english', %s)
                 )
             """
             cte_params: list[Any] = [
                 domain_id,
-                bool(include_stale),
+                *scope_params,
                 *meta_params,
-                clean_title,
-                gin_cap,
-                clean_title,
+                t_arg,
+                title_cap,
+                t_arg,
             ]
         elif fts_seed:
-            meta_scan_cap = min(gin_cap, 1500)
+            quorum_tsq = _build_quorum_anchor_tsquery([fts_seed])
+            ts_fn = "to_tsquery" if quorum_tsq else "plainto_tsquery"
+            ts_arg = quorum_tsq or fts_seed
             cte_sql = f"""
-                _meta_pool AS MATERIALIZED (
-                    SELECT dc.chunk_id,
-                           ts_rank_cd(dc.fts_doc, websearch_to_tsquery('english', %s)) AS rank_score
+                _meta_ids AS MATERIALIZED (
+                    SELECT dc.chunk_id
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {scope_sql}
                       {meta_sql}
-                      AND dc.fts_doc @@ websearch_to_tsquery('english', %s)
-                    LIMIT %s
+                      AND dc.fts_doc @@ {ts_fn}('english', %s)
+                    LIMIT 300
+                ),
+                _meta_pool AS MATERIALIZED (
+                    SELECT dc.chunk_id,
+                           ts_rank_cd(dc.fts_doc, {ts_fn}('english', %s)) AS rank_score
+                    FROM _meta_ids mi
+                    JOIN doc_chunks dc ON dc.chunk_id = mi.chunk_id
+                    WHERE dc.domain_id = %s
                 )
             """
             cte_params = [
-                fts_seed,
                 domain_id,
-                bool(include_stale),
+                *scope_params,
                 *meta_params,
-                fts_seed,
-                meta_scan_cap,
+                ts_arg,
+                ts_arg,
+                domain_id,
             ]
         else:
             # Zero-token pure metadata listing: strictly bounded scan.
@@ -431,21 +475,15 @@ class _PgDocAgenticSearchToolsMixin:
                     SELECT dc.chunk_id, 0.0::float8 AS rank_score
                     FROM doc_chunks dc
                     WHERE dc.domain_id = %s
-                      AND (%s OR NOT dc.is_stale)
+                      {stale_sql}
                       AND NOT dc.is_low_signal
                       AND dc.authority_weight > 0.0
+                      {scope_sql}
                       {meta_sql}
                     LIMIT {MAX_METADATA_HEAP_SCAN_ROWS}
                 )
             """
-            cte_params = [domain_id, bool(include_stale), *meta_params]
-
-        if clean_title:
-            cte_sql = cte_sql.replace(
-                "_meta_pool AS MATERIALIZED (\n                    SELECT m.chunk_id",
-                "_meta_pool AS MATERIALIZED (\n"
-                "                    SELECT m.chunk_id, 0.0::float8 AS rank_score",
-            )
+            cte_params = [domain_id, *scope_params, *meta_params]
 
         sql = f"""
             WITH {cte_sql},

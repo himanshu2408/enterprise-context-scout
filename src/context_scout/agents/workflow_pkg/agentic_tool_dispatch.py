@@ -196,6 +196,7 @@ def call_repo_candidate_pool(
     published_before: date | None = None,
     title_query: str | None = None,
     title_boost_query: str | None = None,
+    include_quorum_fts: bool = True,
 ) -> list[tuple[DocChunkRecord, float, int]]:
     """Calls repo.fetch_agentic_candidate_pool using capability inspection (zero class checks)."""
     fn = repo.fetch_agentic_candidate_pool
@@ -216,6 +217,8 @@ def call_repo_candidate_pool(
             kwargs["title_query"] = title_query
         if title_boost_query and "title_boost_query" in sig.parameters:
             kwargs["title_boost_query"] = title_boost_query
+        if "include_quorum_fts" in sig.parameters:
+            kwargs["include_quorum_fts"] = include_quorum_fts
 
     rows: list[tuple[DocChunkRecord, float, int]] = list(
         fn(principal, domain_id, query_embedding, list(websearch_probes), **kwargs)

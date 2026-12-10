@@ -156,6 +156,7 @@ def _reconcile_m1_halfvec_spaces(admin_db_url: str) -> None:
             "pg_catalog.textcat(text, text)",
             "pg_catalog.lower(text)",
             "pg_catalog.btrim(text)",
+            "pg_catalog.arrayoverlap(anyarray, anyarray)",
         ):
             is_lp = (
                 conn.execute(

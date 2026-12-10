@@ -113,8 +113,8 @@ byo_open_weights:
       patterns: ["BAAI/bge-reranker-v2-m3"]
       runtime: ["tei", "sentence-transformers"]
     - family: "Qwen3-Reranker"
-      patterns: ["Qwen/Qwen3-Reranker-*"]
-      runtime: ["vllm", "tei", "sentence-transformers"]
+      patterns: ["Qwen/Qwen3-Reranker-*", "mlx-community/Qwen3-Reranker-*"]
+      runtime: ["mlx-lm", "vllm", "tei", "sentence-transformers"]
   guardrails:
     - family: "Prompt-Guard-2"
       patterns: ["meta-llama/Llama-Prompt-Guard-2-*", "Prompt-Guard-2*"]
