@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 from collections import defaultdict
@@ -182,6 +183,7 @@ def ingest_multihop_rag_corpus(
                 "author": str(art.get("author") or ""),
                 "category": str(art.get("category") or ""),
                 "published_at": str(art.get("published_at") or ""),
+                "source": str(art.get("source") or "").strip(),
                 "url": url,
             },
         )
@@ -351,6 +353,28 @@ def load_or_lock_multihop_dev40(
     )
 
 
+def _derive_candidate_model_family(model_id: str) -> str:
+    """Derives model family slug for strict cross-family judge validation."""
+    low = str(model_id or "").strip().lower()
+    for fam in ("qwen", "gemma", "llama", "mistral", "devstral", "deepseek", "phi", "granite"):
+        if fam in low:
+            return fam
+    return "gemma"
+
+
+def _resolve_cross_family_judge_model(
+    judge_model_id: str | None,
+    candidate_family: str,
+) -> str:
+    """Resolves $0 cross-family judge model (Gemma-4-26B for Qwen candidates, else Qwen3.8)."""
+    explicit = str(judge_model_id or "").strip()
+    if explicit:
+        return explicit
+    if candidate_family == "qwen":
+        return "mlx-community/gemma-4-26b-a4b-it-4bit"
+    return DEFAULT_CROSS_FAMILY_JUDGE_MODEL
+
+
 def run_multihop_external_eval(
     *,
     bench_admin_url: str,
@@ -359,7 +383,8 @@ def run_multihop_external_eval(
     tag: str,
     per_category: int = 40,
     subset: MultiHopSubsetLabel = "full",
-    judge_model_id: str = DEFAULT_CROSS_FAMILY_JUDGE_MODEL,
+    judge_model_id: str | None = None,
+    base_model_id: str | None = None,
     use_agentic_retriever: bool = False,
     use_agentic_llm: bool = False,
     llm_complete_fn: Callable[[str, int], str] | None = None,
@@ -546,9 +571,22 @@ def run_multihop_external_eval(
             "by_category": {k: v.__dict__ for k, v in layer_a_by_cat.items()},
         }
         layer_a_report_path.write_text(json.dumps(layer_a_payload, indent=2), encoding="utf-8")
+    from context_scout.agents.workflow_pkg.mlx_streaming_cache import clear_mlx_prompt_caches
+
+    clear_mlx_prompt_caches()
     if not run_layer_b:
         release_accelerator_memory()
         return {"layer_a": layer_a_payload, "subset": subset}
+
+    eff_base_model = (
+        base_model_id
+        or os.environ.get("SCOUT_BENCH_BASE_MODEL_ID")
+        or "mlx-community/Qwen3.8-27B-4bit"
+    ).strip()
+    candidate_family = _derive_candidate_model_family(eff_base_model)
+    eff_judge_model = _resolve_cross_family_judge_model(judge_model_id, candidate_family)
+    judge_slug = re.sub(r"[^a-z0-9]+", "_", eff_judge_model.lower()).strip("_") or "default"
+    judge_cache_path = cache_dir / f"judge_cache_{judge_slug}.json"
 
     workflow, resolved_lora_path, lora_enabled = build_bench_workflow(
         domain_id=MULTIHOP_DOMAIN_ID,
@@ -556,9 +594,10 @@ def run_multihop_external_eval(
         adapter=adapter,
         reranker=reranker,
         lora_adapter_path=lora_adapter_path,
+        base_model_id=eff_base_model,
     )
     cached_layer_a: dict[str, CachedLayerAEntry] = {}
-    if effective_reuse:
+    if effective_reuse or layer_a_cache_entries:
         cached_layer_a = layer_a_cache_entries or load_layer_a_retrieval_cache(
             layer_a_cache_path, principal=eval_p
         )
@@ -592,7 +631,9 @@ def run_multihop_external_eval(
                 doc_scores = resolve_retriever_doc_scores(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
                 )
-                md_mode = resolve_multi_doc_mode(res, cached_entry=cached_entry)
+                md_mode = resolve_multi_doc_mode(
+                    res, cached_entry=cached_entry, user_prompt=q.question
+                )
                 fed_docs = resolve_prompt_fed_doc_ids(
                     cached_entry,
                     multi_doc_mode=md_mode,
@@ -617,22 +658,41 @@ def run_multihop_external_eval(
                 ckpt_fh.write(json.dumps(row_payload, ensure_ascii=False) + "\n")
                 ckpt_fh.flush()
     finally:
+        mgr.close()
+        workflow = None
+        reranker = None
+        clear_mlx_prompt_caches()
         release_accelerator_memory()
 
     ans_path = export_onyx_answers_jsonl(ans_rows, reports_dir / f"multihop_{tag}_answers.jsonl")
-    official_rep = evaluate_answers_official_rubric(
+    q_map = {q.question_id: q for q in questions}
+    official_rep_2stage = evaluate_answers_official_rubric(
         answers_jsonl=ans_path,
-        questions_by_id={q.question_id: q for q in questions},
-        judge_model_id=judge_model_id,
-        candidate_model_family="gemma",
-        cache_path=cache_dir / "judge_cache_qwen3_8b.json",
+        questions_by_id=q_map,
+        judge_model_id=eff_judge_model,
+        candidate_model_family=candidate_family,
+        cache_path=judge_cache_path,
         output_json=reports_dir / f"multihop_{tag}_official_eval.json",
+        rubric="onyx_2stage",
+    )
+    official_rep_compact = evaluate_answers_official_rubric(
+        answers_jsonl=ans_path,
+        questions_by_id=q_map,
+        judge_model_id=eff_judge_model,
+        candidate_model_family=candidate_family,
+        cache_path=judge_cache_path,
+        output_json=reports_dir / f"multihop_{tag}_official_eval_compact.json",
+        rubric="compact",
     )
     qlora_count = sum(1 for r in ans_rows if str(r.get("synthesis_mode", "")) == "live_qlora_json")
     return {
         "subset": subset,
+        "base_model_id": eff_base_model,
+        "candidate_model_family": candidate_family,
+        "judge_model_id": eff_judge_model,
         "layer_a": layer_a_payload,
-        "official_eval": official_rep["overall"],
+        "official_eval": official_rep_2stage["overall"],
+        "official_eval_compact": official_rep_compact["overall"],
         "lora_adapter_path": resolved_lora_path,
         "lora_enabled": lora_enabled,
         "reuse_layer_a_cache": effective_reuse,

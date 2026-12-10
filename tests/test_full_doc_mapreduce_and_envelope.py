@@ -836,14 +836,14 @@ def test_single_doc_hydration_budget_adapts_to_model_capacity() -> None:
         42_000,
     )
     assert _single_doc_hydration_budget("mlx-community/Qwen3-8B-4bit") == (5, 9_500, 6_000, 42_000)
-    assert _single_doc_hydration_budget("Qwen/Qwen3.8-27B") == (10, 9_000, 4_500, 52_000)
+    assert _single_doc_hydration_budget("Qwen/Qwen3.8-27B") == (10, 9_000, 4_500, 62_000)
     assert _single_doc_hydration_budget("mlx-community/Qwen3.8-27B-4bit") == (
         10,
         9_000,
         4_500,
-        52_000,
+        62_000,
     )
-    assert _single_doc_hydration_budget("google/gemma-4-31B-it") == (10, 9_000, 4_500, 52_000)
+    assert _single_doc_hydration_budget("google/gemma-4-31B-it") == (10, 9_000, 4_500, 62_000)
 
 
 def test_agentic_retriever_survives_followup_statement_timeout() -> None:

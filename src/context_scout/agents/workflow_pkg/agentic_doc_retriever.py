@@ -45,6 +45,9 @@ from context_scout.agents.workflow_pkg.agentic_tool_dispatch import (
     find_dangling_cross_refs,
     score_hop_candidates_query_conditioned,
 )
+from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
+    should_promote_post_retrieval_multi_doc,
+)
 from context_scout.db.schema import DocChunkRecord
 from context_scout.schemas.contracts import PrincipalContext, compute_normalized_rrf
 
@@ -1125,6 +1128,11 @@ class AgenticDocRetriever:
         ranked_docs = sorted(doc_scores_all, key=lambda d: doc_scores_all[d], reverse=True)[
             :cap_docs
         ]
+        if not multi_doc_mode and should_promote_post_retrieval_multi_doc(
+            {d: doc_scores_all.get(d, 0.0) for d in ranked_docs},
+            [ch for ch in chunk_pool.values() if ch.doc_id in set(ranked_docs)],
+        ):
+            multi_doc_mode = True
 
         if not skip_window_hydration:
             self._hydrate_windows(

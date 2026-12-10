@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date
 from functools import lru_cache
 from typing import Any
@@ -588,32 +588,63 @@ class _PgDocAgenticToolsMixin:
         *,
         max_chunks_per_doc: int = 24,
         include_stale: bool = False,
+        anchor_ordinals_by_doc: Mapping[str, Sequence[int]] | None = None,
     ) -> dict[str, list[DocChunkRecord]]:
-        """Fetches ordered chunks [0..max_chunks_per_doc-1] for each doc_id in one query."""
+        """Fetches head [0..15] + ±3 hit-ordinal sibling chunks (cap 28 when anchored)."""
         clean_ids = [s for s in dict.fromkeys(str(d or "").strip() for d in doc_ids) if s]
         if not clean_ids:
             return {}
         cap = max(1, min(int(max_chunks_per_doc), 64))
+        a_docs, a_ords, deep_ids = [], [], []
+        for did in clean_ids:
+            ords = [int(o) for o in ((anchor_ordinals_by_doc or {}).get(did) or ())]
+            for o in ords:
+                a_docs.append(did)
+                a_ords.append(o)
+            if any(o >= 13 for o in ords):
+                deep_ids.append(did)
+        cte = (
+            "WITH anchors AS ("
+            "SELECT a_doc, a_ord FROM UNNEST(%s::text[], %s::int[]) AS a(a_doc, a_ord)) "
+            if a_docs
+            else ""
+        )
+        prio = (
+            "(CASE WHEN dc.chunk_ordinal < 16 THEN 0 "
+            "WHEN EXISTS (SELECT 1 FROM anchors WHERE a_doc = dc.doc_id "
+            "AND a_ord = dc.chunk_ordinal) THEN 1 "
+            "WHEN EXISTS (SELECT 1 FROM anchors WHERE a_doc = dc.doc_id "
+            "AND ABS(dc.chunk_ordinal - a_ord) <= 3) THEN 2 ELSE 3 END) ASC, "
+            if a_docs
+            else ""
+        )
+        rn_lim = (
+            "CASE WHEN dc.doc_id = ANY(%s::text[]) THEN LEAST(64, GREATEST(%s, 28)) ELSE %s END"
+            if deep_ids
+            else "%s"
+        )
         sql = f"""
-            SELECT {_DOC_CHUNK_SELECT_COLS}
+            {cte}SELECT {_DOC_CHUNK_SELECT_COLS}
             FROM (
                 SELECT dc.*,
                        ROW_NUMBER() OVER (
                            PARTITION BY dc.doc_id
-                           ORDER BY dc.chunk_ordinal ASC, dc.chunk_id ASC
+                           ORDER BY {prio}dc.chunk_ordinal ASC, dc.chunk_id ASC
                        ) AS _doc_rn
                 FROM doc_chunks dc
                 WHERE dc.domain_id = %s
                   AND dc.doc_id = ANY(%s::text[])
                   AND (%s OR NOT dc.is_stale)
             ) dc
-            WHERE dc._doc_rn <= %s
+            WHERE dc._doc_rn <= {rn_lim}
             ORDER BY dc.doc_id ASC, dc.chunk_ordinal ASC, dc.chunk_id ASC;
         """
-        rows = conn.execute(
-            sql,
-            (domain_id, clean_ids, bool(include_stale), cap),
-        ).fetchall()
+        base_params: list[Any] = [domain_id, clean_ids, bool(include_stale)]
+        lim_params: list[Any] = [deep_ids, cap, cap] if deep_ids else [cap]
+        q_params: tuple[Any, ...] = tuple(
+            ([a_docs, a_ords] if a_docs else []) + base_params + lim_params
+        )
+        rows = conn.execute(sql, q_params).fetchall()
         by_doc: dict[str, list[DocChunkRecord]] = defaultdict(list)
         for r in rows:
             rec = _row_to_full_doc_chunk(r)
