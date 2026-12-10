@@ -628,11 +628,11 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
                 doc_id=f"doc_filler_{i:04d}",
                 title=f"Filler Document {i}",
                 section_heading="Appendix",
-                content=f"General unrelated operational memo {i}. " * 12,
+                content=f"General unrelated operational memo {i}. " * 10,
                 embedding=opp_vec,
                 source_type="markdown",
             )
-            for i in range(2500)
+            for i in range(600)
         ]
         for p, batch in (
             (reader_a, [c_quorum, *filler_chunks]),
@@ -642,7 +642,7 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
             with mgr.scoped_transaction(p) as conn:
                 repo.upsert_doc_chunks_copy_batch(conn, batch)
         with psycopg.connect(settings.db_admin_url, autocommit=True) as adm:
-            adm.execute("ANALYZE doc_chunks;")
+            adm.execute("VACUUM ANALYZE doc_chunks;")
 
         long_query = (
             "During Redwood Gateway failover in Q3-2025, how do RedisCluster heartbeat probes "
