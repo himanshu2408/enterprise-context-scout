@@ -634,6 +634,7 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
         *,
         max_chunks_per_doc: int = 24,
         include_stale: bool = False,
+        anchor_ordinals_by_doc: Mapping[str, Sequence[int]] | None = None,
     ) -> dict[str, list[DocChunkRecord]]:
         """In-memory mirror of PG17 full-document chunk hydration under scope isolation."""
         clean_ids = [s for s in dict.fromkeys(str(d or "").strip() for d in doc_ids) if s]
@@ -650,8 +651,30 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
             cands = by_doc.get(did, [])
             if not cands:
                 continue
-            cands.sort(key=lambda c: (c.chunk_ordinal, str(c.chunk_id)))
-            out[did] = cands[:cap]
+            anchors = [int(o) for o in ((anchor_ordinals_by_doc or {}).get(did) or ())]
+            if anchors:
+                anchor_set = set(anchors)
+
+                def _prio(ch: DocChunkRecord, _aset: set[int] = anchor_set) -> tuple[int, int, str]:
+                    ord_val = int(ch.chunk_ordinal)
+                    if ord_val < 16:
+                        p = 0
+                    elif ord_val in _aset:
+                        p = 1
+                    elif any(abs(ord_val - a) <= 3 for a in _aset):
+                        p = 2
+                    else:
+                        p = 3
+                    return (p, ord_val, str(ch.chunk_id))
+
+                cands.sort(key=_prio)
+                eff_cap = min(64, max(cap, 28)) if any(a >= 13 for a in anchors) else cap
+                picked = cands[:eff_cap]
+                picked.sort(key=lambda c: (c.chunk_ordinal, str(c.chunk_id)))
+                out[did] = picked
+            else:
+                cands.sort(key=lambda c: (c.chunk_ordinal, str(c.chunk_id)))
+                out[did] = cands[:cap]
         return out
 
     def search_doc_chunks_lexical_exact(

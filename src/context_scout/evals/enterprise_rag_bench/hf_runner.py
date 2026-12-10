@@ -934,7 +934,9 @@ def run_layer_b_live_eval(
                 doc_scores = resolve_retriever_doc_scores(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
                 )
-                md_mode = resolve_multi_doc_mode(res, cached_entry=cached_entry)
+                md_mode = resolve_multi_doc_mode(
+                    res, cached_entry=cached_entry, user_prompt=q.query
+                )
                 fed_docs = resolve_prompt_fed_doc_ids(
                     cached_entry,
                     multi_doc_mode=md_mode,

@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Any, Final
 from uuid import UUID
@@ -924,8 +924,9 @@ class PostgresScoutGraphAdapter:
         *,
         max_chunks_per_doc: int = 24,
         include_stale: bool = False,
+        anchor_ordinals_by_doc: Mapping[str, Sequence[int]] | None = None,
     ) -> dict[str, list[DocChunkRecord]]:
-        """Fetches ordered chunks for each doc_id under Forced RLS."""
+        """Fetches ordered chunks (with optional hit-ordinal anchors) under Forced RLS."""
         from context_scout.db.repositories import PostgresRLSRepository
 
         repo = PostgresRLSRepository()
@@ -937,6 +938,7 @@ class PostgresScoutGraphAdapter:
                 doc_ids=doc_ids,
                 max_chunks_per_doc=max_chunks_per_doc,
                 include_stale=include_stale,
+                anchor_ordinals_by_doc=anchor_ordinals_by_doc,
             )
 
     def search_doc_chunks_lexical_exact(

@@ -86,7 +86,7 @@ def _single_doc_hydration_budget(
         if doc_scores is None
         else resolve_adaptive_single_max_docs(doc_scores, model_id=model_id, default_unscored=10)
     )
-    return (max_docs, 9_000, 4_500, 52_000)
+    return (max_docs, 9_000, 4_500, 62_000)
 
 
 class DocBriefSynthesizerMixin:
@@ -737,45 +737,29 @@ class DocBriefSynthesizerMixin:
         single_max_docs, single_top_chars, single_later_chars, single_total_chars = (
             _single_doc_hydration_budget(model_id_str, doc_scores=local_doc_scores)
         )
-        if (
+        from context_scout.agents.workflow_pkg.full_doc_mapreduce import (
+            hydrate_docs_and_promote_multidoc,
+        )
+
+        can_hydrate = bool(
             not has_injected_chunks
             and not self.offline_mode
             and (self.use_live_mlx or self.is_online())
             and hasattr(hydrate_target_repo, "fetch_full_documents_by_ids")
-            and fresh_chunks
-        ):
-            hydrate_top_n = 14 if effective_multi_doc_mode is not False else single_max_docs
-            seen_order: list[str] = []
-            for ch in fresh_chunks:
-                if ch.doc_id not in seen_order:
-                    seen_order.append(ch.doc_id)
-            ordered_top_ids = sorted(
-                seen_order,
-                key=lambda did: (-float(local_doc_scores.get(did, 0.0)), seen_order.index(did)),
-            )[:hydrate_top_n]
-            full_by_doc = hydrate_target_repo.fetch_full_documents_by_ids(
-                active_principal,
-                domain_id,
-                ordered_top_ids,
-                max_chunks_per_doc=24,
+        )
+        fresh_chunks, effective_multi_doc_mode, anchor_snippets_by_doc = (
+            hydrate_docs_and_promote_multidoc(
+                fresh_chunks=fresh_chunks,
+                local_doc_scores=local_doc_scores,
+                effective_multi_doc_mode=effective_multi_doc_mode,
+                user_prompt=user_prompt,
+                single_max_docs=single_max_docs,
+                active_principal=active_principal,
+                domain_id=domain_id,
+                hydrate_target_repo=hydrate_target_repo,
+                can_hydrate=can_hydrate,
             )
-            if full_by_doc:
-                merged: list[DocChunkRecord] = []
-                seen_hydrated_cids: set[str] = set()
-                for did in ordered_top_ids:
-                    for fc in full_by_doc.get(did, ()):
-                        if bool(getattr(fc, "is_stale", False)):
-                            continue
-                        cid_s = str(fc.chunk_id)
-                        if cid_s not in seen_hydrated_cids:
-                            seen_hydrated_cids.add(cid_s)
-                            merged.append(fc)
-                for ch in fresh_chunks:
-                    cid_s = str(ch.chunk_id)
-                    if cid_s not in seen_hydrated_cids:
-                        seen_hydrated_cids.add(cid_s)
-                        merged.append(ch)
-                fresh_chunks = merged
+        )
         self._last_retrieved_chunks = list(fresh_chunks)
         self._last_chunks_fed = min(SYNTHESIS_MAX_CHUNKS, len(fresh_chunks))
         fed_doc_ids = {c.doc_id for c in fresh_chunks}
@@ -910,6 +894,7 @@ class DocBriefSynthesizerMixin:
                 max_chars_later_docs=fmt_later_c,
                 max_total_chars=fmt_total_c,
                 nonce=request_nonce,
+                anchor_snippets_by_doc=anchor_snippets_by_doc,
             )
             if not chunk_lines:
                 chunk_lines = [
@@ -1013,6 +998,8 @@ class DocBriefSynthesizerMixin:
                             extract_verified_citations_fn=self._extract_verified_doc_citations,
                             live_mode=live_mode,
                             parse_brief_fn=_parse_gemma4_domain_knowledge_brief,
+                            anchor_snippets_by_doc=anchor_snippets_by_doc,
+                            single_max_docs=min(10, max(6, len(target_doc_ids))),
                         )
                         if mr_kb is not None:
                             self._last_chunks_fed = mr_fed

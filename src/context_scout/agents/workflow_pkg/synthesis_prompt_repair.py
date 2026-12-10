@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from context_scout.schemas.contracts import DomainKnowledgeBrief
@@ -24,20 +24,16 @@ _GROUNDING_TAIL = (
     "`missing_aspects` (list of missing sub-topics).\n"
     "- Answer strictly what was asked using only directly matching document(s); do not blend "
     "numbers, SLAs, or policies from unrelated customers, projects, or incidents.\n"
-    "- Answer the user's question directly and thoroughly ONLY from the chunks above, "
-    "enumerating every distinct supported sub-fact in `core_findings_and_rules`.\n"
-    "- Pay close attention to `[doc_id | source_type | date]` headers: for timeline, sequence, "
-    "or cross-date comparison questions, preserve each event's exact date; when multiple versions "
-    "of the same policy/decision exist and the user asks for the current state, cite the "
-    "authoritative latest decision while noting superseded context if helpful; if required facts "
-    "are absent from the chunks, state clearly what is missing (and set "
-    "`sufficiency_verdict='insufficient'` if the question cannot be answered at all).\n"
-    "- Set `sufficiency_verdict` to `'sufficient'` when the chunks answer the core question, or "
-    "`'partial'` when the chunks genuinely answer the core subject or majority of facets while "
-    "leaving minor sub-details uncovered (listing those in `missing_aspects`).\n"
-    "- Set `sufficiency_verdict` to `'insufficient'` with empty `verified_citations: []` when "
-    "the chunks are off-topic, discuss a DIFFERENT entity/metric/timeframe than asked, or fail to "
-    "address the core subject.\n"
+    "- Answer directly and thoroughly ONLY from the chunks above, enumerating every distinct "
+    "supported sub-fact in `core_findings_and_rules`.\n"
+    "- Check `[doc_id | source_type | date]` headers: preserve each event's exact date/timestamp "
+    "and outlet for timeline or comparison queries; scope latest-date supersession STRICTLY to "
+    "the SAME named entity, customer, project, or policy — NEVER let a newer document about a "
+    "different entity, customer, project, or policy supersede the target entity; state missing "
+    "facts clearly (set `sufficiency_verdict='insufficient'` if unanswerable).\n"
+    "- Set `sufficiency_verdict` to `'sufficient'` when answering the core question, `'partial'` "
+    "when covering core/majority facets with minor gaps (list in `missing_aspects`), or "
+    "`'insufficient'` with `verified_citations: []` when off-topic or wrong entity/timeframe.\n"
     "- Preserve ALL exact technical identifiers, HTTP header/metric/function/CLI names, JSON/code "
     "shapes, percentages, latency numbers, and dates verbatim from the matching document(s), and "
     "preserve scope, tier/region/env/cohort conditions, exclusions, and units verbatim; never "
@@ -68,6 +64,28 @@ def resolve_adaptive_single_max_docs(
     return 8 if len(scores) >= 6 and (scores[0] - scores[5]) >= 0.18 and scores[0] >= 0.80 else 10
 
 
+def should_promote_post_retrieval_multi_doc(
+    doc_scores: Mapping[str, float] | None, chunks: Sequence[Any] | None = None
+) -> bool:
+    """Promotes multi_doc_mode when >=3 strong docs carry >=2 distinct published_at timestamps."""
+    if not doc_scores or not chunks:
+        return False
+    floor = max(0.68, max(float(v) for v in doc_scores.values()) - 0.08)
+    qual = {str(d).strip() for d, s in doc_scores.items() if str(d).strip() and float(s) >= floor}
+    if len(qual) < 3:
+        return False
+    pub_docs: set[str] = set()
+    pub_timestamps: set[str] = set()
+    for ch in chunks:
+        if (did := str(getattr(ch, "doc_id", "") or "").strip()) not in qual:
+            continue
+        mmap = meta if isinstance((meta := getattr(ch, "metadata_json", None)), Mapping) else {}
+        if pub_at := str(mmap.get("published_at") or "").strip():
+            pub_docs.add(did)
+            pub_timestamps.add(pub_at)
+    return len(pub_docs) >= 3 and len(pub_timestamps) >= 2
+
+
 def build_synthesis_grounding_rules(*, multi_doc_mode: bool | None) -> str:
     """Returns PR-1 grounding rules with 1-5 multi-doc citation cap & explicit qualifier clause."""
     cit = (
@@ -78,7 +96,8 @@ def build_synthesis_grounding_rules(*, multi_doc_mode: bool | None) -> str:
     return (
         "\n\nAdditional Grounding Rules:\n"
         "- Be concise (zero filler or repetition across fields): keep `executive_summary` to "
-        "1-3 direct sentences, enumerate each distinct supported sub-fact ONCE in "
+        "2-5 concise, fact-complete sentences covering all requested facets and qualifiers, "
+        "enumerate each distinct supported sub-fact ONCE in "
         "`core_findings_and_rules`, leave `domain_constraints_and_caveats`, "
         "`known_risks_and_failure_modes`, and `structured_metadata` empty (`[]`/`{}`) unless "
         f"directly stated and relevant to the question, and keep `verified_citations` to {cit}."
@@ -90,9 +109,8 @@ def should_use_overflow_mapreduce(
     *, target_doc_ids: Sequence[str], rendered_lines: Sequence[str], doc_limit: int = 14
 ) -> bool:
     """Triggers Map-Reduce strictly when proportional single-shot drops docs or exceeds 14 docs."""
-    return bool(target_doc_ids) and (
-        len(target_doc_ids) > doc_limit or len(rendered_lines) < len(target_doc_ids)
-    )
+    n_docs = len(target_doc_ids)
+    return bool(n_docs) and (n_docs > doc_limit or len(rendered_lines) < n_docs)
 
 
 def build_json_suffix_repair_prompt(rag_prompt: str, raw_text: str) -> tuple[str, str | None, int]:
@@ -101,25 +119,22 @@ def build_json_suffix_repair_prompt(rag_prompt: str, raw_text: str) -> tuple[str
     prefix, dec, idx, n = None, json.JSONDecoder(strict=False), 0, len(cleaned)
     while "{" in cleaned and idx < n and (pos := cleaned.find("{", idx)) >= 0:
         try:
-            _obj, end_off = dec.raw_decode(cleaned[pos:])
-            idx = pos + max(1, end_off)
+            idx = pos + max(1, dec.raw_decode(cleaned[pos:])[1])
         except json.JSONDecodeError:
             tail = cleaned[pos:].strip()
             prefix = tail if len(tail) >= 20 else None
             break
     if prefix is not None:
-        return (
+        p = (
             f"{rag_prompt}\n\nCRITICAL JSON SUFFIX REPAIR: Continue and complete the truncated "
-            f"JSON below. Output ONLY the remaining suffix after:\n{prefix}\nNo <thought>/fences.",
-            prefix,
-            JSON_SUFFIX_REPAIR_MAX_TOKENS,
+            f"JSON below. Output ONLY the remaining suffix after:\n{prefix}\nNo <thought>/fences."
         )
-    return (
+        return p, prefix, JSON_SUFFIX_REPAIR_MAX_TOKENS
+    p = (
         f"{rag_prompt}\n\nCRITICAL FORMAT REPAIR: Output ONLY one valid JSON object starting "
-        "with '{' and ending with '}'. Zero <thought> blocks or markdown fences.",
-        None,
-        JSON_FULL_FALLBACK_REPAIR_MAX_TOKENS,
+        "with '{' and ending with '}'. Zero <thought> blocks or markdown fences."
     )
+    return p, None, JSON_FULL_FALLBACK_REPAIR_MAX_TOKENS
 
 
 def parse_suffix_repaired_brief(
@@ -131,14 +146,9 @@ def parse_suffix_repaired_brief(
     parse_fn: Callable[..., DomainKnowledgeBrief | None],
 ) -> DomainKnowledgeBrief | None:
     """Parses full repaired JSON or stitches suffix completion onto truncated JSON prefix."""
-    cands = (
-        (repaired,)
-        if prefix is None
-        else (repaired, f"{prefix}{repaired}", f"{prefix}{repaired.lstrip()}")
-    )
+    cands = (repaired,) if not prefix else (repaired, prefix + repaired, prefix + repaired.lstrip())
     for cand in cands:
-        if (
-            res := parse_fn(cand, domain_id=domain_id, candidate_chunks=None, live_mode=live_mode)
-        ) is not None:
+        res = parse_fn(cand, domain_id=domain_id, candidate_chunks=None, live_mode=live_mode)
+        if res is not None:
             return res
     return None

@@ -339,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             layer_a_cache_tag=args.layer_a_cache_tag,
             run_layer_b=not args.layer_a_only,
             lora_adapter_path=args.lora_adapter_path,
+            base_model_id=args.base_model_id,
         )
     if args.stage == "distill-train":
         out["distill_train"] = {"status": "ready", "note": "Run against TENANT_TRAIN_CORPUS only"}

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import difflib
+import inspect
 import json
 import logging
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
@@ -36,6 +37,31 @@ _HEADER_LINE_RE = re.compile(
 _SPEAKER_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9 ._-]{1,40}):\s+", re.MULTILINE)
 
 
+_ISO_TIMESTAMP_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+_CONNECTOR_SOURCE_TYPES = frozenset(
+    {
+        "confluence",
+        "jira",
+        "slack",
+        "gmail",
+        "github",
+        "gitlab",
+        "linear",
+        "hubspot",
+        "fireflies",
+        "enterprise_doc",
+        "markdown",
+        "pdf",
+        "notion",
+        "news",
+    }
+)
+_UPPER_MEDIA_ACRONYMS = frozenset(
+    {"CBS", "BBC", "CNBC", "ESPN", "IGN", "FOX", "CNN", "USA", "NYT", "AP"}
+)
+_LOWER_OUTLET_WORDS = frozenset({"and", "for", "the", "of", "in", "on", "at", "to", "or"})
+
+
 @dataclass(slots=True)
 class EnterpriseDocEnvelope:
     """Structured metadata extracted from raw enterprise document headers."""
@@ -48,12 +74,17 @@ class EnterpriseDocEnvelope:
     subject: str = ""
     date_iso: str = ""
     date_raw: str = ""
+    published_at_display: str = ""
+    outlet: str = ""
     clean_text: str = ""
 
     def format_header_tag(self) -> str:
         """Return a compact metadata tag for retriever summaries and Map prompts."""
-        parts = [self.doc_id or "unknown", self.source_type or "doc"]
-        if self.date_iso:
+        src_disp = self.outlet or self.source_type or "doc"
+        parts = [self.doc_id or "unknown", src_disp]
+        if self.published_at_display:
+            parts.append(self.published_at_display)
+        elif self.date_iso:
             parts.append(self.date_iso)
         elif self.date_raw:
             parts.append(self.date_raw[:24])
@@ -134,6 +165,51 @@ def _decode_json_email_payload(raw_text: str) -> str:
     return raw_text
 
 
+def _format_published_at_display(raw_ts: str) -> tuple[str, str]:
+    """Returns (YYYY-MM-DD, 'ISO_UTC (Month D, YYYY HH:MM UTC)') when time-of-day exists."""
+    cleaned = str(raw_ts or "").strip()
+    if not cleaned or not _ISO_TIMESTAMP_TIME_RE.search(cleaned):
+        return "", ""
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return "", ""
+    dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    iso_utc = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    human_utc = (
+        f"{dt_utc.strftime('%B')} {dt_utc.day}, {dt_utc.year} {dt_utc.strftime('%H:%M')} UTC"
+    )
+    return dt_utc.strftime("%Y-%m-%d"), f"{iso_utc} ({human_utc})"
+
+
+def _format_outlet_display(source_type: str, metadata_json: Mapping[str, Any] | None = None) -> str:
+    """Preserves original-case outlet/source from metadata or smart-formats news outlets."""
+    meta = metadata_json if isinstance(metadata_json, Mapping) else {}
+    explicit = str(meta.get("source") or meta.get("outlet") or "").strip()
+    if explicit:
+        return explicit
+    raw_src = str(source_type or "").strip()
+    if (
+        not raw_src
+        or raw_src.lower() in _CONNECTOR_SOURCE_TYPES
+        or any(c.isupper() for c in raw_src)
+    ):
+        return raw_src
+    tokens = raw_src.split()
+    formatted: list[str] = []
+    for idx, tok in enumerate(tokens):
+        upper = tok.upper()
+        if upper in _UPPER_MEDIA_ACRONYMS:
+            formatted.append(upper)
+        elif idx > 0 and tok.lower() in _LOWER_OUTLET_WORDS:
+            formatted.append(tok.lower())
+        elif "." in tok:
+            formatted.append(tok)
+        else:
+            formatted.append(tok.capitalize())
+    return " ".join(formatted)
+
+
 def parse_enterprise_doc_envelope(
     *,
     doc_id: str = "",
@@ -141,14 +217,17 @@ def parse_enterprise_doc_envelope(
     source_type: str = "",
     content: str = "",
     raw_published_date: str | None = None,
+    metadata_json: Mapping[str, Any] | None = None,
 ) -> EnterpriseDocEnvelope:
-    """Extract structured enterprise envelope metadata from raw document text."""
+    """Extract structured enterprise envelope metadata from raw document text & metadata."""
     clean_text = _decode_json_email_payload(str(content or ""))
     head = clean_text[:2400]
+    meta = metadata_json if isinstance(metadata_json, Mapping) else {}
     author = ""
     recipients_parts: list[str] = []
     subject = ""
-    date_raw = str(raw_published_date or "").strip()
+    meta_pub = str(meta.get("published_at") or "").strip()
+    date_raw = meta_pub or str(raw_published_date or "").strip()
 
     for match in _HEADER_LINE_RE.finditer(head):
         key = match.group(1).strip().lower()
@@ -168,14 +247,21 @@ def parse_enterprise_doc_envelope(
         spk = _SPEAKER_LINE_RE.search(head)
         if spk:
             author = spk.group(1).strip()[:80]
+    if not author:
+        meta_author = str(meta.get("author") or "").strip()
+        if meta_author:
+            author = meta_author[:120]
 
-    date_iso = _normalize_date_iso(date_raw)
+    date_iso, published_at_display = _format_published_at_display(meta_pub or date_raw)
+    if not date_iso:
+        date_iso = _normalize_date_iso(date_raw)
     if not date_iso:
         m = _ISO_DATE_RE.search(head)
         if m:
             date_iso = m.group(0)
             if not date_raw:
                 date_raw = date_iso
+    outlet = _format_outlet_display(source_type, meta)
 
     return EnterpriseDocEnvelope(
         doc_id=str(doc_id or "").strip(),
@@ -186,6 +272,8 @@ def parse_enterprise_doc_envelope(
         subject=subject,
         date_iso=date_iso,
         date_raw=date_raw,
+        published_at_display=published_at_display,
+        outlet=outlet,
         clean_text=clean_text,
     )
 
@@ -195,8 +283,9 @@ def _smart_bound_document_text(
     *,
     max_chars: int = 24_000,
     query_terms: Sequence[str] = (),
+    anchor_snippets: Sequence[str] = (),
 ) -> str:
-    """Retain full text up to max_chars; otherwise head + query-anchor windows + tail."""
+    """Retain full text up to max_chars; else head + hit-anchor/query windows + tail."""
     if len(clean_text) <= max_chars:
         return clean_text
     head_budget = max(400, max_chars // 3)
@@ -208,20 +297,38 @@ def _smart_bound_document_text(
 
     terms = [t.lower() for t in query_terms if len(t.strip()) >= 3][:8]
     mid_snippet = ""
-    if terms and middle:
+    if (anchor_snippets or terms) and middle:
         lower_mid = middle.lower()
-        hit_positions: list[int] = []
+        anchor_positions: list[int] = []
+        for snip in anchor_snippets:
+            unwrapped = _decode_json_email_payload(str(snip or "")).strip().lower()
+            for frag in (unwrapped[:64], unwrapped[len(unwrapped) // 2 : len(unwrapped) // 2 + 64]):
+                needle = frag.strip()
+                if len(needle) >= 16:
+                    pos = lower_mid.find(needle)
+                    if pos >= 0:
+                        anchor_positions.append(pos)
+                        break
+        term_positions: list[int] = []
         for term in terms:
             pos = lower_mid.find(term)
             if pos >= 0:
-                hit_positions.append(pos)
-        if hit_positions:
-            hit_positions.sort()
-            win_size = min(mid_budget, max(400, mid_budget // min(len(hit_positions), 3)))
+                term_positions.append(pos)
+        anchor_positions.sort()
+        term_positions.sort()
+        chosen_positions = list(anchor_positions[:3])
+        for tp in term_positions:
+            if len(chosen_positions) >= 4:
+                break
+            if all(abs(tp - ap) > 200 for ap in chosen_positions):
+                chosen_positions.append(tp)
+        chosen_positions.sort()
+        if chosen_positions:
+            win_size = min(mid_budget, max(400, mid_budget // min(len(chosen_positions), 3)))
             parts: list[str] = []
             used = 0
             last_end = -1
-            for pos in hit_positions[:4]:
+            for pos in chosen_positions[:4]:
                 start = max(last_end + 1, pos - win_size // 3)
                 end = min(len(middle), start + win_size)
                 if end <= start or used + (end - start) > mid_budget:
@@ -248,6 +355,7 @@ def reconstruct_and_parse_enterprise_doc(
     *,
     max_chars: int = 24_000,
     query_terms: Sequence[str] = (),
+    anchor_snippets: Sequence[str] = (),
     score: float = 0.0,
 ) -> ReconstructedDocument | None:
     """Reconstruct ordered document text and structured envelope from DocChunkRecords."""
@@ -258,6 +366,14 @@ def reconstruct_and_parse_enterprise_doc(
     joined_raw = "\n\n".join(
         c.verbatim_content.strip() for c in ordered if c.verbatim_content.strip()
     )
+    meta = next(
+        (
+            c.metadata_json
+            for c in ordered
+            if isinstance(getattr(c, "metadata_json", None), Mapping) and c.metadata_json
+        ),
+        first.metadata_json,
+    )
     raw_date = first.published_date.isoformat() if first.published_date else None
     envelope = parse_enterprise_doc_envelope(
         doc_id=doc_id or first.doc_id,
@@ -265,9 +381,13 @@ def reconstruct_and_parse_enterprise_doc(
         source_type=first.source_type,
         content=joined_raw,
         raw_published_date=raw_date,
+        metadata_json=meta if isinstance(meta, Mapping) else None,
     )
     bounded = _smart_bound_document_text(
-        envelope.clean_text, max_chars=max_chars, query_terms=query_terms
+        envelope.clean_text,
+        max_chars=max_chars,
+        query_terms=query_terms,
+        anchor_snippets=anchor_snippets,
     )
     return ReconstructedDocument(
         doc_id=doc_id or first.doc_id,
@@ -282,6 +402,91 @@ def reconstruct_and_parse_enterprise_doc(
     )
 
 
+def hydrate_docs_and_promote_multidoc(
+    *,
+    fresh_chunks: list[DocChunkRecord],
+    local_doc_scores: Mapping[str, float],
+    effective_multi_doc_mode: bool | None,
+    user_prompt: str,
+    single_max_docs: int,
+    active_principal: Any,
+    domain_id: str,
+    hydrate_target_repo: Any,
+    can_hydrate: bool,
+) -> tuple[list[DocChunkRecord], bool | None, dict[str, list[str]]]:
+    """Promotes live/cached multi_doc_mode, extracts Layer-A anchors, and hydrates full docs."""
+    from context_scout.agents.workflow_pkg.agentic_doc_tools import detect_multi_doc_cues
+    from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
+        should_promote_post_retrieval_multi_doc,
+    )
+
+    promoted_mode = effective_multi_doc_mode
+    if promoted_mode is not True and (
+        detect_multi_doc_cues(user_prompt)
+        or should_promote_post_retrieval_multi_doc(local_doc_scores, fresh_chunks)
+    ):
+        promoted_mode = True
+
+    anchor_ordinals_by_doc: dict[str, list[int]] = defaultdict(list)
+    anchor_snippets_by_doc: dict[str, list[str]] = defaultdict(list)
+    for ch in fresh_chunks:
+        did = str(ch.doc_id)
+        ord_val = int(getattr(ch, "chunk_ordinal", 0))
+        if ord_val not in anchor_ordinals_by_doc[did]:
+            anchor_ordinals_by_doc[did].append(ord_val)
+        txt = str(getattr(ch, "verbatim_content", "") or "").strip()
+        if txt:
+            anchor_snippets_by_doc[did].append(txt)
+
+    if not can_hydrate or not fresh_chunks:
+        return fresh_chunks, promoted_mode, dict(anchor_snippets_by_doc)
+
+    hydrate_top_n = 14 if promoted_mode is not False else single_max_docs
+    seen_order: list[str] = []
+    for ch in fresh_chunks:
+        if ch.doc_id not in seen_order:
+            seen_order.append(ch.doc_id)
+    ordered_top_ids = sorted(
+        seen_order,
+        key=lambda did: (-float(local_doc_scores.get(did, 0.0)), seen_order.index(did)),
+    )[:hydrate_top_n]
+    fetch_fn = hydrate_target_repo.fetch_full_documents_by_ids
+    try:
+        sig = inspect.signature(fetch_fn)
+        accepts_anchors = "anchor_ordinals_by_doc" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_anchors = False
+    fetch_kwargs: dict[str, Any] = {"max_chunks_per_doc": 24}
+    if accepts_anchors and anchor_ordinals_by_doc:
+        fetch_kwargs["anchor_ordinals_by_doc"] = {
+            did: anchor_ordinals_by_doc[did]
+            for did in ordered_top_ids
+            if did in anchor_ordinals_by_doc
+        }
+    full_by_doc = fetch_fn(active_principal, domain_id, ordered_top_ids, **fetch_kwargs)
+    if not full_by_doc:
+        return fresh_chunks, promoted_mode, dict(anchor_snippets_by_doc)
+
+    merged: list[DocChunkRecord] = []
+    seen_hydrated_cids: set[str] = set()
+    for did in ordered_top_ids:
+        for fc in full_by_doc.get(did, ()):
+            if bool(getattr(fc, "is_stale", False)):
+                continue
+            cid_s = str(fc.chunk_id)
+            if cid_s not in seen_hydrated_cids:
+                seen_hydrated_cids.add(cid_s)
+                merged.append(fc)
+    for ch in fresh_chunks:
+        cid_s = str(ch.chunk_id)
+        if cid_s not in seen_hydrated_cids:
+            seen_hydrated_cids.add(cid_s)
+            merged.append(ch)
+    return merged, promoted_mode, dict(anchor_snippets_by_doc)
+
+
 def format_reconstructed_full_docs_for_synthesis(
     chunks: Sequence[DocChunkRecord],
     *,
@@ -293,6 +498,7 @@ def format_reconstructed_full_docs_for_synthesis(
     max_total_chars: int = 44_000,
     top_doc_count: int = 4,
     nonce: str | None = None,
+    anchor_snippets_by_doc: Mapping[str, Sequence[str]] | None = None,
 ) -> list[str]:
     """Format reconstructed full documents in cross-encoder rank order with nonce framing."""
     if not chunks:
@@ -324,15 +530,19 @@ def format_reconstructed_full_docs_for_synthesis(
             grouped[did],
             max_chars=doc_budget,
             query_terms=query_terms,
+            anchor_snippets=(anchor_snippets_by_doc or {}).get(did, ()),
             score=float(scores.get(did, 0.0)),
         )
         if rec is None or not rec.bounded_text.strip():
             continue
         rep_chunk = rec.chunks[0]
-        eff_str = rec.envelope.date_iso or (
-            rep_chunk.published_date.isoformat() if rep_chunk.published_date else "unknown"
+        eff_str = (
+            rec.envelope.published_at_display
+            or rec.envelope.date_iso
+            or (rep_chunk.published_date.isoformat() if rep_chunk.published_date else "unknown")
         )
         author_str = rec.envelope.author or "unknown"
+        source_disp = rec.envelope.outlet or rec.source_type
         raw_scope = getattr(rep_chunk, "market_scope", None)
         scope_str = str(getattr(raw_scope, "value", raw_scope) or "GLOBAL")
         rendered_body = rec.bounded_text
@@ -355,7 +565,7 @@ def format_reconstructed_full_docs_for_synthesis(
                     chunk_lines_out.append(rendered_body[search_from:])
                 rendered_body = "\n".join(p for p in chunk_lines_out if p)
         untrusted_doc_text = (
-            f"[Rank #{idx + 1} | doc_id={rec.doc_id} | source_type={rec.source_type} | "
+            f"[Rank #{idx + 1} | doc_id={rec.doc_id} | source_type={source_disp} | "
             f"effective_date={eff_str} | author={author_str} | title={rec.title}]\n"
             f"doc_id: {rec.doc_id}\n"
             f"doc_title: {rec.title}\n"
@@ -460,9 +670,9 @@ def _run_map_batch(
         env = doc.envelope
         meta_header = (
             f"doc_id: {doc.doc_id}\n"
-            f"source_type: {doc.source_type}\n"
+            f"source_type: {env.outlet or doc.source_type}\n"
             f"title: {doc.title}\n"
-            f"date: {env.date_iso or env.date_raw or 'unknown'}\n"
+            f"date: {env.published_at_display or env.date_iso or env.date_raw or 'unknown'}\n"
             f"author: {env.author or 'unknown'}\n"
             f"subject: {env.subject or doc.title}\n"
         )
@@ -684,6 +894,8 @@ def synthesize_mapreduce_domain_brief(
     extract_verified_citations_fn: Callable[..., list[DocCitationSpan]],
     live_mode: Literal["live_qlora_json", "live_base_gemma4_json"],
     parse_brief_fn: Callable[..., DomainKnowledgeBrief | None],
+    anchor_snippets_by_doc: Mapping[str, Sequence[str]] | None = None,
+    single_max_docs: int = 6,
 ) -> tuple[DomainKnowledgeBrief | None, int, dict[str, float]]:
     """Run Stage-M per-doc extraction + Stage-R clean synthesis with deterministic anchoring."""
     if not chunks:
@@ -700,7 +912,7 @@ def synthesize_mapreduce_domain_brief(
         grouped.keys(),
         key=lambda did: (-float(doc_scores.get(did, 0.0)), first_seen_idx[did]),
     )
-    max_docs = 14 if multi_doc_mode is not False else 6
+    max_docs = 14 if multi_doc_mode is not False else min(10, max(6, int(single_max_docs)))
     query_terms = [w for w in re.findall(r"[A-Za-z0-9_-]{3,}", user_prompt)]
     reconstructed: list[ReconstructedDocument] = []
     for did in ordered_doc_ids[:max_docs]:
@@ -709,6 +921,7 @@ def synthesize_mapreduce_domain_brief(
             grouped[did],
             max_chars=24_000,
             query_terms=query_terms,
+            anchor_snippets=(anchor_snippets_by_doc or {}).get(did, ()),
             score=float(doc_scores.get(did, 0.0)),
         )
         if rec is not None:

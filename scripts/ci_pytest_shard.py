@@ -123,6 +123,7 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_pr4_adaptive_synthesis_and_citation_repair.py": 8,
     "tests/test_pr5_sse_streaming_and_kv_cache.py": 8,
     "tests/test_pr_b_quorum_fts_and_mlx_qwen_reranker.py": 8,
+    "tests/test_pr_c_multidoc_hydration_and_grounding.py": 8,
     "tests/test_rslora_dpo_specialization.py": 10,
     "tests/test_scale_hardening_rls_fts_and_bounds.py": 12,
     "tests/test_streaming_distiller_and_bench_harness.py": 12,

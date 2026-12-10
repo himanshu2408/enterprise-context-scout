@@ -62,7 +62,7 @@ DEFAULT_EXPORT_DOC_MAX_FALLBACK = 3
 DEFAULT_EXPORT_SINGLE_DOC_TIE_MARGIN = 0.03
 DEFAULT_EXPORT_SINGLE_DOC_MAX = 3
 DEFAULT_EXPORT_MULTI_DOC_CITED_FLOOR = 0.62
-DEFAULT_EXPORT_MULTI_DOC_CITED_MAX = 4
+DEFAULT_EXPORT_MULTI_DOC_CITED_MAX = 5
 
 _FACT_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -412,11 +412,10 @@ def select_export_document_ids(
             if str(did).strip() and (allowed_fed is None or str(did).strip() in allowed_fed)
         }
         if valid_scores:
-            top_score = max(valid_scores.values())
             if verified and not multi_doc_mode:
-                threshold = max(relevance_floor, top_score - single_doc_tie_margin)
-                cap = max(max_docs_single_cited, len(out))
-            elif verified and multi_doc_mode:
+                return out
+            top_score = max(valid_scores.values())
+            if verified and multi_doc_mode:
                 threshold = max(multi_doc_cited_floor, top_score - 0.14)
                 cap = min(max_docs_with_scores, max(max_docs_multi_cited, len(out)))
             else:
@@ -472,7 +471,7 @@ def resolve_prompt_fed_doc_ids(
         multi_doc_mode=False,
         default_unscored=single_max_docs,
     )
-    max_docs = 16 if multi_doc_mode else max(1, int(eff_single))
+    max_docs = 14 if multi_doc_mode else max(1, int(eff_single))
     seen_order: list[str] = []
     seen: set[str] = set()
     for chk in cached_entry.chunks:
@@ -538,14 +537,32 @@ def resolve_multihop_layer_a_cache_paths(
     )
 
 
+def _promote_cached_multi_doc(
+    cached_entry: CachedLayerAEntry,
+    user_prompt: str | None = None,
+) -> bool:
+    """Promotes cached Layer A multi_doc_mode via PR-C cues or post-retrieval diversity."""
+    if bool(cached_entry.multi_doc_mode):
+        return True
+    from context_scout.agents.workflow_pkg.agentic_doc_tools import detect_multi_doc_cues
+    from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
+        should_promote_post_retrieval_multi_doc,
+    )
+
+    if user_prompt and detect_multi_doc_cues(user_prompt):
+        return True
+    return should_promote_post_retrieval_multi_doc(cached_entry.doc_scores, cached_entry.chunks)
+
+
 def resolve_multi_doc_mode(
     res: Any,
     *,
     cached_entry: CachedLayerAEntry | None = None,
+    user_prompt: str | None = None,
 ) -> bool:
-    """Resolves multi_doc_mode from Layer A cache or returned workflow pack/brief."""
-    if cached_entry is not None:
-        return bool(cached_entry.multi_doc_mode)
+    """Resolves multi_doc_mode from Layer A cache (with PR-C promotion) or workflow pack/brief."""
+    if cached_entry is not None and _promote_cached_multi_doc(cached_entry, user_prompt):
+        return True
     pack_flag = getattr(res, "multi_doc_mode", None)
     if isinstance(pack_flag, bool):
         return pack_flag
@@ -568,7 +585,7 @@ def run_bench_workflow_query(
     domain_id: str,
     cached_entry: CachedLayerAEntry | None = None,
 ) -> Any:
-    """Runs workflow.run, forwarding pre_retrieved_chunks and multi_doc_mode safely."""
+    """Runs workflow.run, forwarding pre_retrieved_chunks and promoted multi_doc_mode safely."""
     kwargs: dict[str, Any] = {
         "user_prompt": user_prompt,
         "principal": principal,
@@ -589,7 +606,7 @@ def run_bench_workflow_query(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
         if accepts_mdm:
-            kwargs["multi_doc_mode"] = bool(cached_entry.multi_doc_mode)
+            kwargs["multi_doc_mode"] = _promote_cached_multi_doc(cached_entry, user_prompt)
         if accepts_scores and cached_entry.doc_scores:
             kwargs["pre_retrieved_doc_scores"] = dict(cached_entry.doc_scores)
     return workflow.run(**kwargs)

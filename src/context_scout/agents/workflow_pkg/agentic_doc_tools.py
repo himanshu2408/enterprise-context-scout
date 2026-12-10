@@ -181,7 +181,13 @@ _MULTI_DOC_CUE_RE = re.compile(
     r"list\s+(?:all|every|the\s+[a-z]{3,})|"
     r"summarize\s+all|compare|comparison|differences?\s+between|"
     r"across\s+(?:all|multiple|both|the)|how\s+many|total\s+number|"
-    r"(?:highest|largest|most|fewest|lowest)\s+(?:number|count)\s+of|end-to-end\s+process"
+    r"(?:highest|largest|most|fewest|lowest)\s+(?:number|count)\s+of|end-to-end\s+process|"
+    r"conflict(?:s|ing)?\s+(?:between|across|among)|contradict(?:s|ing|ion)?|"
+    r"discrepanc(?:y|ies)\s+(?:between|across|among)|"
+    r"inconsisten(?:t|cy|cies)\s+(?:between|across|among)|reconcile|"
+    r"chronolog(?:y|ical)|sequence\s+of\s+events|"
+    r"(?:affected|impacted)\s+(?:teams|services|systems|customers)|"
+    r"blast\s+radius|incident\s+impact|related\s+(?:tickets|issues|incidents|prs|threads)"
     r")(?![\w-])",
     re.IGNORECASE,
 )

@@ -525,7 +525,7 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
         retriever_doc_scores=dense_scores,
         multi_doc_mode=False,
     )
-    assert docs_focused == ["doc-2", "doc-1", "doc-3"]
+    assert docs_focused == ["doc-2"]
 
     fourteen_scores = {f"d{i}": round(0.95 - 0.01 * i, 2) for i in range(14)}
     docs_capped_12 = select_export_document_ids(
