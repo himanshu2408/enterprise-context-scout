@@ -573,6 +573,8 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
     reader_b = _make_principal(tenant_id=tenant_b, scopes=["public_eng"], user_id="prb_b")
     q_vec = [0.0] * 767 + [1.0]
     opp_vec = [1.0] + [0.0] * 767
+    # Incompressible vector orthogonal to q_vec so filler rows span ~500 heap pages.
+    filler_vec = [((k * 37) % 97) / 100.0 for k in range(767)] + [0.0]
 
     c_quorum = _make_chunk(
         tenant_id=tenant_a,
@@ -628,11 +630,11 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
                 doc_id=f"doc_filler_{i:04d}",
                 title=f"Filler Document {i}",
                 section_heading="Appendix",
-                content=f"General unrelated operational memo {i}. " * 10,
-                embedding=opp_vec,
+                content=f"the and of in to {i} " * 30,
+                embedding=filler_vec,
                 source_type="markdown",
             )
-            for i in range(600)
+            for i in range(2000)
         ]
         for p, batch in (
             (reader_a, [c_quorum, *filler_chunks]),
