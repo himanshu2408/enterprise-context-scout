@@ -17,9 +17,9 @@
 
 ---
 
-## 2. PostgreSQL 17 `FORCE ROW LEVEL SECURITY` (`src/context_scout/db/migrations/versions/0001..0024`)
+## 2. PostgreSQL 17 `FORCE ROW LEVEL SECURITY` (`src/context_scout/db/migrations/versions/0001..0030`)
 
-Tenant and repository isolation is enforced inside PostgreSQL 17 across all **23 public tables** (Alembic migrations `0001` through `0024`) so that even a compromised application query cannot read unauthorized rows:
+Tenant and repository isolation is enforced inside PostgreSQL 17 across all **23 public tables** (Alembic migrations `0001` through `0030`, `29` forward revisions `0002`–`0030`) so that even a compromised application query cannot read unauthorized rows:
 
 ```sql
 -- Forced RLS on all 23 tenant-scoped tables (even table owners cannot bypass)
@@ -83,9 +83,9 @@ CREATE POLICY rls_code_files_scope ON code_files
 | **Embeddings (`768-dim` / `1024-dim`)** | Local `google/embeddinggemma-2` or BYO (`Qwen3-Embedding`, `BAAI/bge-m3`) | **Vertex AI `gemini-embedding-001`** or self-hosted `embeddinggemma-2` / `BAAI/bge-m3` on GKE |
 | **Multi-Tenant Storage & RLS** | Docker / Homebrew PostgreSQL 17 (`pgvector`, `pg_trgm`, `FORCE RLS`, `scout_app_user`) | **Cloud SQL for PostgreSQL 17** or **AlloyDB** with `FORCE RLS` + keyless IAM database authentication |
 
-> **PostgreSQL 17 `LEAKPROOF` FTS & Major Upgrade Runbook (Alembic `0025` & `0028`):**
-> Under `FORCE ROW LEVEL SECURITY`, PostgreSQL's planner will not push non-`LEAKPROOF` operators (`ts_match_vq` / `ts_match_qv` for `@@`, `to_tsvector(regconfig, text)`, `textcat(text, text)`) into GIN index scans (`idx_doc_chunks_fts` / `idx_doc_chunks_title_fts`). Revisions `0025` and `0028` mark those four `IMMUTABLE` functions `LEAKPROOF`.
-> - **Upgrade Runbook:** Major PostgreSQL upgrades (`pg_upgrade`) reset `pg_catalog.pg_proc.proleakproof`; re-run `ALTER FUNCTION ... LEAKPROOF;` for `ts_match_vq`, `ts_match_qv`, `to_tsvector(regconfig, text)`, and `textcat(text, text)` as superuser immediately after `pg_upgrade`, then verify `EXPLAIN` as `scout_app_user` hits `idx_doc_chunks_fts` and `idx_doc_chunks_title_fts`.
+> **PostgreSQL 17 `LEAKPROOF` FTS/Scope Pushdown & Major Upgrade Runbook (Alembic `0025`, `0028` & `0030`):**
+> Under `FORCE ROW LEVEL SECURITY`, PostgreSQL's planner will not push non-`LEAKPROOF` operators (`ts_match_vq` / `ts_match_qv` for `@@`, `to_tsvector(regconfig, text)`, `textcat(text, text)`, `arrayoverlap(anyarray, anyarray)` for `&&`) into GIN index scans (`idx_doc_chunks_fts` / `idx_doc_chunks_title_fts` / `allowed_scopes`). Revisions `0025`, `0028`, and `0030` mark those `IMMUTABLE` catalog functions `LEAKPROOF`.
+> - **Upgrade Runbook:** Major PostgreSQL upgrades (`pg_upgrade`) reset `pg_catalog.pg_proc.proleakproof`; re-run `ALTER FUNCTION ... LEAKPROOF;` for `ts_match_vq`, `ts_match_qv`, `to_tsvector(regconfig, text)`, `textcat(text, text)`, and `arrayoverlap(anyarray, anyarray)` as superuser immediately after `pg_upgrade`, then verify `EXPLAIN` as `scout_app_user` hits `idx_doc_chunks_fts` and `idx_doc_chunks_title_fts`.
 > - **Managed Cloud PG Without Superuser:** Managed services that restrict `pg_catalog` mutations cannot run `ALTER FUNCTION pg_catalog...`; deploy self-hosted/VPC PG17 (`CloudNativePG` / bare metal / Docker) or route lexical search to a tenant-partitioned external index.
 | **Identity & Principal Binding** | `POST /api/v1/auth/session` + HMAC-SHA256 Bearer / `X-Principal-Signature` | **Google Cloud IAP / Okta / Entra ID / Keycloak OIDC JWT** validated at API Gateway $\rightarrow$ signed `PrincipalContext` |
 | **Input/Output Guardrails** | Local deterministic `PromptInjectionSanitizer` + `SecretRedactor` (`ShieldGemmaGuardrail` fallback) | **Google Cloud Model Armor** + neural `ShieldGemma 2` / BYO (`Prompt-Guard-2`, `Qwen3Guard`, `Granite-Guardian`) |
