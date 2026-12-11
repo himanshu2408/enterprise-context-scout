@@ -2,8 +2,8 @@
 ## Principal Architecture Blueprint, Trade-Off Defense & Implementation Specification
 
 **Project Repository:** `enterprise-context-scout`  
-**Release Version:** `1.1.1` (Apache-2.0)  
-**Last Updated:** 2026-12-03  
+**Release Version:** `1.1.1` (`v1.1.1 GA` + post-GA scale & agentic hardening, Apache-2.0)  
+**Last Updated:** 2026-12-11  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
 **Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `google/embeddinggemma-2`, `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
 **Core Runtime Stack:** Python `3.12+`, FastAPI + SSE, `google-adk`, stateless Streamable HTTP MCP (`2026-07-28`), PostgreSQL 17 (`23/23` tables `FORCE ROW LEVEL SECURITY` + `pgvector` `halfvec(D)` + `pg_trgm` + FTS), Zoekt RE2, Redis, Air-Gapped React/TypeScript Workbench (`web-ui/`).
@@ -111,9 +111,9 @@ flowchart LR
 
 ---
 
-## 3. PostgreSQL 17 Schema (`23/23` Tables, Alembic `0001`–`0028`)
+## 3. PostgreSQL 17 Schema (`23/23` Tables, Alembic `0001`–`0030`)
 
-All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0028_m8_leakproof_title_fts.py`, head `0028_m8_leakproof_title_fts`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `27` forward revisions `0002`–`0028`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`. Revisions `0025`–`0028` add `chunk_ordinal`/`is_low_signal`, nullable float32 `embedding`, `LEAKPROOF` `ts_match_vq`/`ts_match_qv`/`to_tsvector`/`textcat` for RLS-safe GIN index pushdown, concurrent `idx_doc_chunks_natural_lookup (tenant_id, domain_id, doc_id, chunk_ordinal)` and `idx_doc_chunks_title_fts`, and validated `chk_doc_chunks_nonzero_vec`.
+All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0030_m8_leakproof_arrayoverlap.py`, head `0030_m8_leakproof_arrayoverlap`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `29` forward revisions `0002`–`0030`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`. Revisions `0025`–`0030` add `chunk_ordinal`/`is_low_signal`, nullable float32 `embedding`, `LEAKPROOF` `ts_match_vq`/`ts_match_qv`/`to_tsvector`/`textcat`/`arrayoverlap` for RLS-safe GIN index pushdown, concurrent `idx_doc_chunks_natural_lookup (tenant_id, domain_id, doc_id, chunk_ordinal)`, `idx_doc_chunks_title_fts`, `idx_doc_chunks_source_type`, and validated `chk_doc_chunks_nonzero_vec`.
 
 ### 3.1 Complete 23-Table Inventory (`ENABLE` + `FORCE ROW LEVEL SECURITY`)
 
@@ -122,7 +122,7 @@ All database DDL is managed via Alembic (`src/context_scout/db/migrations/versio
 | **Domain & Model Registry (3)** | `domain_packs`, `domain_sync_manifests`, `model_artifacts` | `0001`, `0002`, `0018`–`0020` |
 | **Code Graph & Overlays (7)** | `repositories`, `repo_commits`, `code_files`, `ast_symbols`, `ast_edges`, `ref_snapshots`, `overlay_file_deltas` | `0001`, `0007`–`0010` |
 | **Side-Effects & Vectors (2)** | `side_effects`, `embedding_spaces` | `0002`, `0011`–`0014` |
-| **Enterprise Docs & Trackers (3)** | `doc_chunks`, `confluence_pages`, `jira_issues` | `0001`, `0025`–`0028` |
+| **Enterprise Docs & Trackers (3)** | `doc_chunks`, `confluence_pages`, `jira_issues` | `0001`, `0025`–`0030` |
 | **Sync & Worker Queues (3)** | `indexing_queue`, `indexing_dead_letter`, `connector_sync_watermarks` | `0001`, `0011`–`0014`, `0024` |
 | **Sessions & Telemetry (2)** | `scout_sessions`, `execution_telemetry` | `0001`, `0015`–`0017` |
 | **Zero-Trust Audit & SCIM (3)** | `audit_events` (WORM hash-chained), `scim_users`, `scim_groups` | `0021`–`0024` |
@@ -262,7 +262,7 @@ enterprise-context-scout/
 │   ├── api/                            # FastAPI SSE, IAP/OIDC/SCIM, stateless MCP HTTP, /health/{live,ready}
 │   ├── ast_engine/                     # 15-plugin Tree-sitter/SCIP (PEP 562 lazy package exports), slicer
 │   ├── connectors/                     # GitLab 18.7+, GitHub App, Confluence, Jira, air-gap bundle, 3-tier sync
-│   ├── db/                             # Alembic migrations 0001–0028, RLSConnectionManager, PG17 repositories
+│   ├── db/                             # Alembic migrations 0001–0030, RLSConnectionManager, PG17 repositories
 │   ├── evals/                          # Retrieval, citation faithfulness, 10-dim baseline ledger/probes, wiki-scale harnesses
 │   ├── ops/                            # ArtifactPurgeCoordinator (<60s) & PITR StateReconciler
 │   ├── schemas/                        # Domain-neutral Pydantic v2 contracts
@@ -270,6 +270,6 @@ enterprise-context-scout/
 │   ├── serving/                        # Pruned per-pod AdapterSyncSidecar (gs:// & s3://)
 │   ├── storage/                        # Keyless GCS (ADC/WIF) & S3 object stores
 │   └── tuning/                         # SpecializationCompiler, TeacherDistiller v2, PEFTRsLoRATrainer, CanaryGate
-├── tests/                              # 99 zero-skip Python suites (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
+├── tests/                              # 109 zero-skip Python suites / 1,307 tests (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
 └── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 83 tests, WCAG 2.2 AA)
 ```
