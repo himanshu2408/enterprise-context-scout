@@ -59,6 +59,7 @@ def _make_chunk(
     content: str,
     allowed_scopes: list[str] | None = None,
     embedding: list[float] | None = None,
+    source_type: str = "confluence",
 ) -> DocChunkRecord:
     return DocChunkRecord(
         chunk_id=uuid4(),
@@ -77,7 +78,7 @@ def _make_chunk(
         allowed_scopes=allowed_scopes or ["public_eng"],
         embedding=embedding or [0.0] * 767 + [1.0],
         embedding_space_id="embeddinggemma-2-768",
-        source_type="confluence",
+        source_type=source_type,
         chunk_ordinal=0,
     )
 
@@ -572,6 +573,8 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
     reader_b = _make_principal(tenant_id=tenant_b, scopes=["public_eng"], user_id="prb_b")
     q_vec = [0.0] * 767 + [1.0]
     opp_vec = [1.0] + [0.0] * 767
+    # Incompressible vector orthogonal to q_vec so filler rows span ~500 heap pages.
+    filler_vec = [((k * 37) % 97) / 100.0 for k in range(767)] + [0.0]
 
     c_quorum = _make_chunk(
         tenant_id=tenant_a,
@@ -624,13 +627,14 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
             _make_chunk(
                 tenant_id=tenant_a,
                 domain_id=dom,
-                doc_id=f"doc_filler_{i:03d}",
+                doc_id=f"doc_filler_{i:04d}",
                 title=f"Filler Document {i}",
                 section_heading="Appendix",
-                content=f"General unrelated filler operational memo number {i}.",
-                embedding=opp_vec,
+                content=f"the and of in to {i} " * 30,
+                embedding=filler_vec,
+                source_type="markdown",
             )
-            for i in range(250)
+            for i in range(2000)
         ]
         for p, batch in (
             (reader_a, [c_quorum, *filler_chunks]),
@@ -640,7 +644,7 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
             with mgr.scoped_transaction(p) as conn:
                 repo.upsert_doc_chunks_copy_batch(conn, batch)
         with psycopg.connect(settings.db_admin_url, autocommit=True) as adm:
-            adm.execute("ANALYZE doc_chunks;")
+            adm.execute("VACUUM ANALYZE doc_chunks;")
 
         long_query = (
             "During Redwood Gateway failover in Q3-2025, how do RedisCluster heartbeat probes "
@@ -703,6 +707,7 @@ def test_pr_b_live_pg17_quorum_fts_title_gin_and_explain_index_usage() -> None:
             assert exec_ms < 50.0, f"EXPLAIN exceeded 50ms: {exec_ms:.2f}ms"
             assert '"Node Type": "Seq Scan"' not in plan_text
 
+            conn.execute("RESET enable_seqscan;")
             conn.execute("SET LOCAL enable_indexscan = off;")
             gin_rows = conn.execute(
                 """

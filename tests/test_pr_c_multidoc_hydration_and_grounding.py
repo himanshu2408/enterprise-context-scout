@@ -470,6 +470,7 @@ def test_ecs305a_entity_scoped_supersession_completeness_and_export_precision() 
     assert (
         "2-5 concise, fact-complete sentences covering all requested facets and qualifiers" in rules
     )
+    assert "authoritative latest decision" in rules
     assert "SAME named entity, customer, project, or policy" in rules
     assert "NEVER let a newer document about a different entity" in rules
     assert "do not blend numbers, SLAs, or policies from unrelated customers" in rules

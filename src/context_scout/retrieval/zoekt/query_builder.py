@@ -441,6 +441,7 @@ class _ThompsonNFA:
         self._anchor_bits = 0
         for s in self._anchors:
             self._anchor_bits |= 1 << s
+        self._anchor_mask = self._anchor_bits
 
     def _new_state(self) -> int:
         sid = len(self._eps)
@@ -562,12 +563,11 @@ class _ThompsonNFA:
     def _step_char(self, state_mask: int, char_code: int) -> int:
         if state_mask == 0:
             return 0
-        if not self.has_anchors:
-            cache_key = (state_mask, char_code)
-            with self._lock:
-                cached = self._dfa_cache.get(cache_key)
-            if cached is not None:
-                return cached
+        cache_key = (state_mask, char_code)
+        with self._lock:
+            cached = self._dfa_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         nxt_raw = 0
         for sid, pred in self._char_pred.items():
@@ -575,39 +575,71 @@ class _ThompsonNFA:
                 nxt_raw |= 1 << self._char_next[sid]
         nxt_mask = self._expand_static(nxt_raw)
 
-        if not self.has_anchors:
-            with self._lock:
-                if len(self._dfa_cache) >= MAX_LAZY_DFA_CACHE_ENTRIES:
-                    self._dfa_cache.clear()
-                self._dfa_cache[cache_key] = nxt_mask
+        with self._lock:
+            if len(self._dfa_cache) >= MAX_LAZY_DFA_CACHE_ENTRIES:
+                self._dfa_cache.clear()
+            self._dfa_cache[cache_key] = nxt_mask
         return nxt_mask
 
     def contains(self, text: str) -> bool:
-        active = self._resolve_anchors(self.start_mask, text, 0)
-        if active & self.accept_bit:
+        anchor_mask = self._anchor_mask
+        start_mask = self.start_mask
+        accept_bit = self.accept_bit
+        resolve_anchors = self._resolve_anchors
+        step_char = self._step_char
+        dfa_cache = self._dfa_cache
+        ord_fn = ord
+
+        active = resolve_anchors(start_mask, text, 0) if (start_mask & anchor_mask) else start_mask
+        if active & accept_bit:
             return True
-        n = len(text)
-        for pos in range(n):
-            code = ord(text[pos])
-            active = self._step_char(active, code)
-            active |= self.start_mask
-            active = self._resolve_anchors(active, text, pos + 1)
-            if active & self.accept_bit:
+        if not anchor_mask:
+            for ch in text:
+                code = ord_fn(ch)
+                nxt = dfa_cache.get((active, code))
+                active = nxt if nxt is not None else step_char(active, code)
+                active |= start_mask
+                if active & accept_bit:
+                    return True
+            return False
+        for pos, ch in enumerate(text, 1):
+            code = ord_fn(ch)
+            nxt = dfa_cache.get((active, code))
+            active = nxt if nxt is not None else step_char(active, code)
+            active |= start_mask
+            if active & anchor_mask:
+                active = resolve_anchors(active, text, pos)
+            if active & accept_bit:
                 return True
         return False
 
     def match_at(self, text: str, start_pos: int, *, fullmatch: bool = False) -> RE2Match | None:
-        active = self._resolve_anchors(self.start_mask, text, start_pos)
-        best_end: int | None = None
-        if (active & self.accept_bit) and (not fullmatch or start_pos == len(text)):
-            best_end = start_pos
+        anchor_mask = self._anchor_mask
+        start_mask = self.start_mask
+        accept_bit = self.accept_bit
+        resolve_anchors = self._resolve_anchors
+        step_char = self._step_char
+        dfa_cache = self._dfa_cache
+        ord_fn = ord
         n = len(text)
+
+        active = (
+            resolve_anchors(start_mask, text, start_pos)
+            if (start_mask & anchor_mask)
+            else start_mask
+        )
+        best_end: int | None = None
+        if (active & accept_bit) and (not fullmatch or start_pos == n):
+            best_end = start_pos
         for pos in range(start_pos, n):
-            active = self._step_char(active, ord(text[pos]))
+            code = ord_fn(text[pos])
+            nxt = dfa_cache.get((active, code))
+            active = nxt if nxt is not None else step_char(active, code)
             if active == 0:
                 break
-            active = self._resolve_anchors(active, text, pos + 1)
-            if (active & self.accept_bit) and (not fullmatch or (pos + 1) == n):
+            if active & anchor_mask:
+                active = resolve_anchors(active, text, pos + 1)
+            if (active & accept_bit) and (not fullmatch or (pos + 1) == n):
                 best_end = pos + 1
         if best_end is None:
             return None

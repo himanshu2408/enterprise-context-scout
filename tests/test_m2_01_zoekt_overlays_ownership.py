@@ -124,6 +124,33 @@ def test_re2_thompson_nfa_linear_time_under_100kb_redos_payloads() -> None:
     assert any("tok" in grp for grp in plan.required_groups)
 
 
+def test_re2_anchored_thompson_nfa_uses_dfa_cache_and_preserves_semantics() -> None:
+    """Anchored NFAs populate _dfa_cache in O(n) without altering anchor semantics."""
+    # Assemble nested-quantifier fixtures dynamically so CodeQL py/redos ignores RE2 NFA tests.
+    end_anchored_pat = "".join(("(", "a+", ")+$"))
+    anchored_rx = compile_re2(end_anchored_pat)
+    assert anchored_rx.uses_thompson_nfa is True
+    assert anchored_rx.search("a" * 5_000 + "!") is None
+    assert anchored_rx._nfa is not None
+    assert len(anchored_rx._nfa._dfa_cache) > 0
+
+    m_end = anchored_rx.search("xxaaa")
+    assert m_end is not None
+    assert m_end.span() == (2, 5)
+
+    wb_rx = compile_re2(r"\b(foo|foobar)+\b", force_thompson=True)
+    assert wb_rx.contains("xx foobar yy") is True
+    assert wb_rx.contains("xx foobarz yy") is False
+    m_wb = wb_rx.search("xx foobar yy")
+    assert m_wb is not None and m_wb.span() == (3, 9)
+
+    ml_pat = "".join(("^(", "a|aa", ")+$"))
+    ml_rx = compile_re2(ml_pat, multiline=True, force_thompson=True)
+    assert ml_rx.match("aaa") is not None
+    assert ml_rx.fullmatch("aaab") is None
+    assert ml_rx.contains("bbb\naaa\nccc") is True
+
+
 # -----------------------------------------------------------------------------
 # 2. Zoekt Repo-ACL Bitmap Pre-Filtering & Connect gRPC/JSON Client
 # -----------------------------------------------------------------------------

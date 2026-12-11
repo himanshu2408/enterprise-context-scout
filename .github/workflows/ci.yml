@@ -2,7 +2,7 @@ name: Enterprise Context Scout CI
 
 on:
   push:
-    branches: ["main", "feat/**", "refactor/**"]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
 
