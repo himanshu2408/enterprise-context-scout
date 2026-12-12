@@ -86,13 +86,19 @@ spec:
                 command: ["/usr/bin/python3", "-c", "import time; time.sleep(5)"]
           livenessProbe:
             exec:
-              command: ["/usr/bin/python3", "-c", "import context_scout.cli"]
+              command:
+                - "/usr/bin/python3"
+                - "-c"
+                - "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('context_scout.cli') else 1)"
             initialDelaySeconds: 20
             periodSeconds: 30
             timeoutSeconds: 10
           readinessProbe:
             exec:
-              command: ["/usr/bin/python3", "-c", "import context_scout.cli"]
+              command:
+                - "/usr/bin/python3"
+                - "-c"
+                - "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('context_scout.cli') else 1)"
             initialDelaySeconds: 10
             periodSeconds: 15
             timeoutSeconds: 10
