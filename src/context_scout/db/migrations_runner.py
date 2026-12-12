@@ -449,20 +449,36 @@ def run_alembic_upgrade(
                 needs_alter = False
 
         if needs_alter:
+            cur_super_row = conn.execute(
+                "SELECT COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), "
+                "FALSE);"
+            ).fetchone()
+            can_set_nosuperuser = bool(cur_super_row[0]) if cur_super_row else True
+            if not can_set_nosuperuser:
+                app_super_row = conn.execute(
+                    "SELECT COALESCE("
+                    "(SELECT rolsuper FROM pg_roles WHERE rolname = 'scout_app_user'), FALSE);"
+                ).fetchone()
+                if app_super_row and bool(app_super_row[0]):
+                    raise RuntimeError(
+                        "Runtime role 'scout_app_user' violates least privilege (rolsuper=True)."
+                    )
+
+            role_flags = (
+                "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
+                if can_set_nosuperuser
+                else "NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
+            )
 
             def _apply_role() -> None:
                 if resolved_pw:
                     conn.execute(
                         pg_sql.SQL(
-                            "ALTER ROLE scout_app_user WITH LOGIN PASSWORD {} "
-                            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
+                            f"ALTER ROLE scout_app_user WITH LOGIN PASSWORD {{}} {role_flags}"
                         ).format(pg_sql.Literal(resolved_pw))
                     )
                 else:
-                    conn.execute(
-                        "ALTER ROLE scout_app_user WITH LOGIN "
-                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
-                    )
+                    conn.execute(f"ALTER ROLE scout_app_user WITH LOGIN {role_flags}")
 
             _run_with_pg_catalog_retry(_apply_role)
 
