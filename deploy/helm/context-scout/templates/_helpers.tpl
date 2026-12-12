@@ -105,6 +105,7 @@ Cloud SQL Auth Proxy sidecar container spec (used by api and worker deployments)
     {{- end }}
     {{- if .Values.cloudSqlAuthProxy.healthCheck }}
     - "--health-check"
+    - "--http-address=0.0.0.0"
     - {{ printf "--http-port=%d" (int .Values.cloudSqlAuthProxy.httpPort) | quote }}
     {{- end }}
     - {{ .Values.cloudSqlAuthProxy.instanceConnectionName | quote }}

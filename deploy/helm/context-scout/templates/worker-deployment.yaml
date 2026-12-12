@@ -89,11 +89,13 @@ spec:
               command: ["/usr/bin/python3", "-c", "import context_scout.cli"]
             initialDelaySeconds: 20
             periodSeconds: 30
+            timeoutSeconds: 10
           readinessProbe:
             exec:
               command: ["/usr/bin/python3", "-c", "import context_scout.cli"]
             initialDelaySeconds: 10
             periodSeconds: 15
+            timeoutSeconds: 10
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
