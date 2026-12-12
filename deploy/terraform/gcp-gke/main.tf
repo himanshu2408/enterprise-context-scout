@@ -97,7 +97,7 @@ resource "google_compute_forwarding_rule" "sql_psc_ep" {
 
 resource "google_dns_managed_zone" "sql_psc" {
   name        = "${var.cluster_name}-sql-psc-zone"
-  dns_name    = "sql-psc.goog."
+  dns_name    = endswith(trimsuffix(google_sql_database_instance.postgres17.dns_name, "."), "sql-psc.goog") ? "sql-psc.goog." : "sql.goog."
   description = "Private DNS zone for Cloud SQL PG17 Private Service Connect."
   visibility  = "private"
 
