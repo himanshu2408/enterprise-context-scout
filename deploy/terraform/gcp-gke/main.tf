@@ -47,12 +47,12 @@ resource "google_compute_subnetwork" "gke_subnet" {
   }
 }
 
-resource "google_compute_address" "psc_endpoint_ip" {
+resource "google_compute_global_address" "psc_endpoint_ip" {
   name         = "${var.cluster_name}-psc-endpoint-ip"
-  region       = var.region
-  subnetwork   = google_compute_subnetwork.gke_subnet.id
+  purpose      = "PRIVATE_SERVICE_CONNECT"
   address_type = "INTERNAL"
-  purpose      = "GCE_ENDPOINT"
+  network      = google_compute_network.vpc.id
+  address      = "10.255.0.1"
 }
 
 resource "google_compute_global_address" "private_service_range" {
@@ -69,12 +69,11 @@ resource "google_service_networking_connection" "private_vpc_connection" {
   reserved_peering_ranges = [google_compute_global_address.private_service_range.name]
 }
 
-resource "google_compute_forwarding_rule" "psc_google_apis" {
-  name                  = "${var.cluster_name}-psc-apis"
-  region                = var.region
+resource "google_compute_global_forwarding_rule" "psc_google_apis" {
+  name                  = "${substr(replace(var.cluster_name, "-", ""), 0, 12)}pscapis"
   target                = "all-apis"
   network               = google_compute_network.vpc.id
-  ip_address            = google_compute_address.psc_endpoint_ip.id
+  ip_address            = google_compute_global_address.psc_endpoint_ip.id
   load_balancing_scheme = ""
 }
 
@@ -239,18 +238,21 @@ resource "google_service_account_iam_member" "workload_identity_api" {
   service_account_id = google_service_account.scout_api.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "serviceAccount:${var.project_id}.svc.id.goog[${var.k8s_namespace}/context-scout-api]"
+  depends_on         = [google_container_cluster.primary]
 }
 
 resource "google_service_account_iam_member" "workload_identity_worker" {
   service_account_id = google_service_account.scout_worker.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "serviceAccount:${var.project_id}.svc.id.goog[${var.k8s_namespace}/context-scout-worker]"
+  depends_on         = [google_container_cluster.primary]
 }
 
 resource "google_service_account_iam_member" "workload_identity_vllm" {
   service_account_id = google_service_account.scout_vllm.name
   role               = "roles/iam.workloadIdentityUser"
   member             = "serviceAccount:${var.project_id}.svc.id.goog[${var.k8s_namespace}/context-scout-vllm]"
+  depends_on         = [google_container_cluster.primary]
 }
 
 resource "google_project_iam_member" "scout_api_sql_client" {
@@ -354,7 +356,7 @@ resource "google_container_cluster" "primary" {
   }
 
   monitoring_config {
-    enable_components = ["SYSTEM_COMPONENTS", "WORKLOADS"]
+    enable_components = ["SYSTEM_COMPONENTS"]
     managed_prometheus {
       enabled = true
     }
@@ -524,6 +526,7 @@ resource "google_sql_database_instance" "postgres17" {
 
   settings {
     tier              = local.is_prod ? var.db_tier : "db-custom-2-8192"
+    edition           = "ENTERPRISE"
     availability_type = local.is_prod ? "REGIONAL" : "ZONAL"
     disk_autoresize   = true
     disk_type         = "PD_SSD"
