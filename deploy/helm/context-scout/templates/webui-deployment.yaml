@@ -37,7 +37,7 @@ spec:
             - name: TMPDIR
               value: "/tmp"
             - name: SCOUT_API_UPSTREAM
-              value: {{ printf "http://%s-api:%d" (include "context-scout.fullname" .) (int .Values.api.service.port) | quote }}
+              value: {{ printf "http://%s-api.%s.svc.cluster.local:%d" (include "context-scout.fullname" .) .Release.Namespace (int .Values.api.service.port) | quote }}
           lifecycle:
             preStop:
               exec:
