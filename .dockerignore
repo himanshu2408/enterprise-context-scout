@@ -40,11 +40,19 @@ examples/quant_dogfood
 domains/*/adapters
 domains/*/tuning
 
-# Tests, docs, and agent metadata (keep README.md for hatchling build)
+# Tests, docs, and agent metadata (keep README.md, tracked docs, and sample_corpora for worker seed-demo)
 tests
-docs
 *.md
 !README.md
+docs/*
+!docs/ARCHITECTURE_DEEP_DIVE.md
+!docs/BENCHMARKS_AND_ENGINEERING_LOG.md
+!docs/CUSTOM_DOMAINS_AND_TRAINING.md
+!docs/M4_DESIGN.md
+!docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md
+!docs/ROADMAP_AND_KNOWN_LIMITS.md
+!docs/SECURITY_AND_GOVERNANCE.md
+!examples/sample_corpora/**/*.md
 .agents
 .github
 **/.DS_Store

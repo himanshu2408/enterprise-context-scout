@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Final, TypeVar
@@ -149,28 +149,37 @@ def _run_with_pg_catalog_retry(fn: Callable[[], _T_RETRY], *, max_attempts: int 
 def _reconcile_m1_halfvec_spaces(admin_db_url: str) -> None:
     """Idempotently upgrades pre-M1-03 databases that lack embedding_spaces or halfvec columns."""
     with psycopg.connect(admin_db_url, connect_timeout=10) as conn:
-        for fn_sig in (
-            "pg_catalog.ts_match_vq(tsvector, tsquery)",
-            "pg_catalog.ts_match_qv(tsquery, tsvector)",
-            "pg_catalog.to_tsvector(regconfig, text)",
-            "pg_catalog.textcat(text, text)",
-            "pg_catalog.lower(text)",
-            "pg_catalog.btrim(text)",
-            "pg_catalog.arrayoverlap(anyarray, anyarray)",
-        ):
-            is_lp = (
+        is_superuser = bool(
+            (
                 conn.execute(
-                    "SELECT proleakproof FROM pg_proc WHERE oid = %s::regprocedure;",
-                    (fn_sig,),
+                    "SELECT rolsuper FROM pg_roles WHERE rolname = current_user;"
                 ).fetchone()
                 or (False,)
             )[0]
-            if not is_lp:
+        )
+        if is_superuser:
+            for fn_sig in (
+                "pg_catalog.ts_match_vq(tsvector, tsquery)",
+                "pg_catalog.ts_match_qv(tsquery, tsvector)",
+                "pg_catalog.to_tsvector(regconfig, text)",
+                "pg_catalog.textcat(text, text)",
+                "pg_catalog.lower(text)",
+                "pg_catalog.btrim(text)",
+                "pg_catalog.arrayoverlap(anyarray, anyarray)",
+            ):
+                is_lp = (
+                    conn.execute(
+                        "SELECT proleakproof FROM pg_proc WHERE oid = %s::regprocedure;",
+                        (fn_sig,),
+                    ).fetchone()
+                    or (False,)
+                )[0]
+                if not is_lp:
 
-                def _mark_leakproof(sig: str = fn_sig) -> None:
-                    conn.execute(f"ALTER FUNCTION {sig} LEAKPROOF;")
+                    def _mark_leakproof(sig: str = fn_sig) -> None:
+                        conn.execute(f"ALTER FUNCTION {sig} LEAKPROOF;")
 
-                _run_with_pg_catalog_retry(_mark_leakproof)
+                    _run_with_pg_catalog_retry(_mark_leakproof)
         conn.execute(
             """
             CREATE OR REPLACE FUNCTION sync_default_embedding_halfvec() RETURNS trigger AS $$
@@ -353,6 +362,7 @@ def run_alembic_upgrade(
     app_role_password: str | None = None,
     *,
     app_db_url: str | None = None,
+    grant_iam_principals: Sequence[str] = (),
 ) -> None:
     """Runs Alembic upgrades safely, auto-stamping pre-Alembic or unified 001+002 schemas first."""
     with psycopg.connect(admin_db_url, connect_timeout=10) as conn:
@@ -415,33 +425,71 @@ def run_alembic_upgrade(
 
     resolved_pw = _resolve_app_role_password(app_role_password, app_db_url=app_db_url)
     with psycopg.connect(admin_db_url, autocommit=True) as conn:
+        needs_alter = True
         if app_role_password is None:
-            role_row = conn.execute(
-                """
-                SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
-                       rolbypassrls, rolinherit, (rolpassword IS NOT NULL)
-                FROM pg_authid
-                WHERE rolname = 'scout_app_user';
-                """
-            ).fetchone()
+            try:
+                role_row = conn.execute(
+                    """
+                    SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                           rolbypassrls, rolinherit, (rolpassword IS NOT NULL)
+                    FROM pg_authid
+                    WHERE rolname = 'scout_app_user';
+                    """
+                ).fetchone()
+            except psycopg.errors.InsufficientPrivilege:
+                role_row = conn.execute(
+                    """
+                    SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                           rolbypassrls, rolinherit, (rolpassword IS NOT NULL)
+                    FROM pg_roles
+                    WHERE rolname = 'scout_app_user';
+                    """
+                ).fetchone()
             if role_row == (True, False, False, False, False, False, True):
-                return
+                needs_alter = False
 
-        def _apply_role() -> None:
-            if resolved_pw:
-                conn.execute(
-                    pg_sql.SQL(
-                        "ALTER ROLE scout_app_user WITH LOGIN PASSWORD {} "
+        if needs_alter:
+
+            def _apply_role() -> None:
+                if resolved_pw:
+                    conn.execute(
+                        pg_sql.SQL(
+                            "ALTER ROLE scout_app_user WITH LOGIN PASSWORD {} "
+                            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
+                        ).format(pg_sql.Literal(resolved_pw))
+                    )
+                else:
+                    conn.execute(
+                        "ALTER ROLE scout_app_user WITH LOGIN "
                         "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
-                    ).format(pg_sql.Literal(resolved_pw))
+                    )
+
+            _run_with_pg_catalog_retry(_apply_role)
+
+        for principal in grant_iam_principals:
+            cleaned = principal.strip()
+            if not cleaned:
+                raise RuntimeError("Empty --grant-iam-principal value is not allowed.")
+            p_row = conn.execute(
+                "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = %s;",
+                (cleaned,),
+            ).fetchone()
+            if p_row is None:
+                raise RuntimeError(
+                    f"IAM database principal {cleaned!r} does not exist in pg_roles."
                 )
-            else:
-                conn.execute(
-                    "ALTER ROLE scout_app_user WITH LOGIN "
-                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
+            if bool(p_row[0]) or bool(p_row[1]):
+                raise RuntimeError(
+                    f"IAM database principal {cleaned!r} violates least privilege "
+                    f"(rolsuper={p_row[0]}, rolbypassrls={p_row[1]})."
                 )
 
-        _run_with_pg_catalog_retry(_apply_role)
+            def _grant_principal(role_name: str = cleaned) -> None:
+                conn.execute(
+                    pg_sql.SQL("GRANT scout_app_user TO {};").format(pg_sql.Identifier(role_name))
+                )
+
+            _run_with_pg_catalog_retry(_grant_principal)
 
 
 def run_alembic_downgrade(
@@ -571,6 +619,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Build admin DSN from POSTGRES_HOST/PORT/USER/ADMIN_PASSWORD/DB env vars",
     )
     parser.add_argument("--target", default="head", help="Target Alembic revision (default: head)")
+    parser.add_argument(
+        "--grant-iam-principal",
+        action="append",
+        default=[],
+        help="Cloud SQL IAM database role to grant scout_app_user to (repeatable).",
+    )
     args = parser.parse_args(argv)
 
     if args.lint_squawk:
@@ -588,7 +642,12 @@ def main(argv: list[str] | None = None) -> int:
             settings = ScoutSettings()
             admin_url = settings.db_admin_url
             app_db_url = settings.db_app_url
-        run_alembic_upgrade(admin_url, target_revision=args.target, app_db_url=app_db_url)
+        run_alembic_upgrade(
+            admin_url,
+            target_revision=args.target,
+            app_db_url=app_db_url,
+            grant_iam_principals=args.grant_iam_principal,
+        )
         print(f"[PASS] Alembic upgrade to '{args.target}' completed.")
         return 0
 

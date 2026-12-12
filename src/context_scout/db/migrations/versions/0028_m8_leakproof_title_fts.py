@@ -20,8 +20,18 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     op.execute("SET lock_timeout = '4s';")
     op.execute("SET statement_timeout = '60s';")
-    op.execute("ALTER FUNCTION pg_catalog.to_tsvector(regconfig, text) LEAKPROOF;")
-    op.execute("ALTER FUNCTION pg_catalog.textcat(text, text) LEAKPROOF;")
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), FALSE) THEN
+                ALTER FUNCTION pg_catalog.to_tsvector(regconfig, text) LEAKPROOF;
+                ALTER FUNCTION pg_catalog.textcat(text, text) LEAKPROOF;
+            END IF;
+        END
+        $$;
+        """
+    )
     op.execute("RESET lock_timeout;")
     op.execute("RESET statement_timeout;")
 
@@ -29,7 +39,17 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute("SET lock_timeout = '4s';")
     op.execute("SET statement_timeout = '60s';")
-    op.execute("ALTER FUNCTION pg_catalog.textcat(text, text) NOT LEAKPROOF;")
-    op.execute("ALTER FUNCTION pg_catalog.to_tsvector(regconfig, text) NOT LEAKPROOF;")
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), FALSE) THEN
+                ALTER FUNCTION pg_catalog.textcat(text, text) NOT LEAKPROOF;
+                ALTER FUNCTION pg_catalog.to_tsvector(regconfig, text) NOT LEAKPROOF;
+            END IF;
+        END
+        $$;
+        """
+    )
     op.execute("RESET lock_timeout;")
     op.execute("RESET statement_timeout;")

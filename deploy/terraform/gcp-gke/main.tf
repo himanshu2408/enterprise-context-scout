@@ -3,6 +3,9 @@ data "google_project" "current" {
 }
 
 locals {
+  is_prod          = var.environment == "prod"
+  use_cmek         = coalesce(var.enable_cmek, local.is_prod)
+  cluster_location = local.is_prod ? var.region : "${var.region}-a"
   common_labels = {
     app         = "enterprise-context-scout"
     environment = var.environment
@@ -75,18 +78,80 @@ resource "google_compute_forwarding_rule" "psc_google_apis" {
   load_balancing_scheme = ""
 }
 
+resource "google_compute_address" "sql_psc_ip" {
+  name         = "${var.cluster_name}-sql-psc-ip"
+  region       = var.region
+  subnetwork   = google_compute_subnetwork.gke_subnet.id
+  address_type = "INTERNAL"
+  purpose      = "GCE_ENDPOINT"
+}
+
+resource "google_compute_forwarding_rule" "sql_psc_ep" {
+  name                    = "${var.cluster_name}-sql-psc-ep"
+  region                  = var.region
+  network                 = google_compute_network.vpc.id
+  ip_address              = google_compute_address.sql_psc_ip.id
+  load_balancing_scheme   = ""
+  target                  = google_sql_database_instance.postgres17.psc_service_attachment_link
+  allow_psc_global_access = true
+}
+
+resource "google_dns_managed_zone" "sql_psc" {
+  name        = "${var.cluster_name}-sql-psc-zone"
+  dns_name    = "sql-psc.goog."
+  description = "Private DNS zone for Cloud SQL PG17 Private Service Connect."
+  visibility  = "private"
+
+  private_visibility_config {
+    networks {
+      network_url = google_compute_network.vpc.id
+    }
+  }
+}
+
+resource "google_dns_record_set" "sql_psc_a" {
+  name         = "${trimsuffix(google_sql_database_instance.postgres17.dns_name, ".")}."
+  managed_zone = google_dns_managed_zone.sql_psc.name
+  type         = "A"
+  ttl          = 300
+  rrdatas      = [google_compute_address.sql_psc_ip.address]
+}
+
+resource "google_compute_router" "smoke_nat_router" {
+  count   = local.is_prod ? 0 : 1
+  name    = "${var.cluster_name}-nat-router"
+  region  = var.region
+  network = google_compute_network.vpc.id
+}
+
+resource "google_compute_router_nat" "smoke_nat" {
+  count                              = local.is_prod ? 0 : 1
+  name                               = "${var.cluster_name}-nat"
+  router                             = google_compute_router.smoke_nat_router[0].name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "LIST_OF_SUBNETWORKS"
+
+  subnetwork {
+    name                    = google_compute_subnetwork.gke_subnet.id
+    source_ip_ranges_to_nat = ["ALL_IP_RANGES"]
+  }
+}
+
 # -----------------------------------------------------------------------------
 # 2. Cloud KMS (CMEK) for GKE, Cloud SQL, Memorystore, GCS, Artifact Registry
 # -----------------------------------------------------------------------------
 
 resource "google_kms_key_ring" "scout_ring" {
+  count    = local.use_cmek ? 1 : 0
   name     = "${var.cluster_name}-keyring"
   location = var.region
 }
 
 resource "google_kms_crypto_key" "cmek" {
+  count           = local.use_cmek ? 1 : 0
   name            = "${var.cluster_name}-cmek"
-  key_ring        = google_kms_key_ring.scout_ring.id
+  key_ring        = google_kms_key_ring.scout_ring[0].id
   purpose         = "ENCRYPT_DECRYPT"
   rotation_period = var.kms_rotation_period
 
@@ -101,31 +166,36 @@ resource "google_kms_crypto_key" "cmek" {
 }
 
 resource "google_kms_crypto_key_iam_member" "gke_cmek" {
-  crypto_key_id = google_kms_crypto_key.cmek.id
+  count         = local.use_cmek ? 1 : 0
+  crypto_key_id = google_kms_crypto_key.cmek[0].id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
   member        = "serviceAccount:service-${data.google_project.current.number}@container-engine-robot.iam.gserviceaccount.com"
 }
 
 resource "google_kms_crypto_key_iam_member" "sql_cmek" {
-  crypto_key_id = google_kms_crypto_key.cmek.id
+  count         = local.use_cmek ? 1 : 0
+  crypto_key_id = google_kms_crypto_key.cmek[0].id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
   member        = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-cloud-sql.iam.gserviceaccount.com"
 }
 
 resource "google_kms_crypto_key_iam_member" "redis_cmek" {
-  crypto_key_id = google_kms_crypto_key.cmek.id
+  count         = local.use_cmek ? 1 : 0
+  crypto_key_id = google_kms_crypto_key.cmek[0].id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
   member        = "serviceAccount:service-${data.google_project.current.number}@cloud-redis.iam.gserviceaccount.com"
 }
 
 resource "google_kms_crypto_key_iam_member" "gcs_cmek" {
-  crypto_key_id = google_kms_crypto_key.cmek.id
+  count         = local.use_cmek ? 1 : 0
+  crypto_key_id = google_kms_crypto_key.cmek[0].id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
   member        = "serviceAccount:service-${data.google_project.current.number}@gs-project-accounts.iam.gserviceaccount.com"
 }
 
 resource "google_kms_crypto_key_iam_member" "ar_cmek" {
-  crypto_key_id = google_kms_crypto_key.cmek.id
+  count         = local.use_cmek ? 1 : 0
+  crypto_key_id = google_kms_crypto_key.cmek[0].id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
   member        = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-artifactregistry.iam.gserviceaccount.com"
 }
@@ -238,9 +308,10 @@ resource "google_project_iam_member" "scout_worker_vertex_ai" {
 # -----------------------------------------------------------------------------
 
 resource "google_container_cluster" "primary" {
-  provider = google-beta
-  name     = var.cluster_name
-  location = var.region
+  provider            = google-beta
+  name                = var.cluster_name
+  location            = local.cluster_location
+  deletion_protection = local.is_prod
 
   network                  = google_compute_network.vpc.id
   subnetwork               = google_compute_subnetwork.gke_subnet.id
@@ -256,7 +327,7 @@ resource "google_container_cluster" "primary" {
 
   private_cluster_config {
     enable_private_nodes    = true
-    enable_private_endpoint = true
+    enable_private_endpoint = local.is_prod
     master_ipv4_cidr_block  = var.master_ipv4_cidr_block
   }
 
@@ -274,9 +345,12 @@ resource "google_container_cluster" "primary" {
     workload_pool = "${var.project_id}.svc.id.goog"
   }
 
-  database_encryption {
-    state    = "ENCRYPTED"
-    key_name = google_kms_crypto_key.cmek.id
+  dynamic "database_encryption" {
+    for_each = local.use_cmek ? [1] : []
+    content {
+      state    = "ENCRYPTED"
+      key_name = google_kms_crypto_key.cmek[0].id
+    }
   }
 
   monitoring_config {
@@ -297,18 +371,18 @@ resource "google_container_cluster" "primary" {
 
 resource "google_container_node_pool" "cpu_pool" {
   name     = "cpu-control-plane"
-  location = var.region
+  location = local.cluster_location
   cluster  = google_container_cluster.primary.name
 
   autoscaling {
     min_node_count = 1
-    max_node_count = 6
+    max_node_count = local.is_prod ? 6 : 2
   }
 
   node_config {
-    machine_type      = "n2-standard-8"
+    machine_type      = local.is_prod ? "n2-standard-8" : var.smoke_node_machine_type
     service_account   = google_service_account.scout_node.email
-    boot_disk_kms_key = google_kms_crypto_key.cmek.id
+    boot_disk_kms_key = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
     oauth_scopes      = ["https://www.googleapis.com/auth/cloud-platform"]
     labels            = merge(local.common_labels, { workload = "control-plane" })
 
@@ -324,9 +398,9 @@ resource "google_container_node_pool" "cpu_pool" {
 }
 
 resource "google_container_node_pool" "gpu_l4_pool" {
-  count    = var.enable_l4_pool ? 1 : 0
+  count    = (local.is_prod ? var.enable_l4_pool : false) ? 1 : 0
   name     = "gpu-l4-pool"
-  location = var.region
+  location = local.cluster_location
   cluster  = google_container_cluster.primary.name
 
   autoscaling {
@@ -337,7 +411,7 @@ resource "google_container_node_pool" "gpu_l4_pool" {
   node_config {
     machine_type      = "g2-standard-24"
     service_account   = google_service_account.scout_node.email
-    boot_disk_kms_key = google_kms_crypto_key.cmek.id
+    boot_disk_kms_key = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
     oauth_scopes      = ["https://www.googleapis.com/auth/cloud-platform"]
     labels            = merge(local.common_labels, { gpu_tier = "l4" })
 
@@ -364,7 +438,7 @@ resource "google_container_node_pool" "gpu_l4_pool" {
 resource "google_container_node_pool" "gpu_a100_pool" {
   count    = var.enable_a100_pool ? 1 : 0
   name     = "gpu-a100-pool"
-  location = var.region
+  location = local.cluster_location
   cluster  = google_container_cluster.primary.name
 
   autoscaling {
@@ -375,7 +449,7 @@ resource "google_container_node_pool" "gpu_a100_pool" {
   node_config {
     machine_type      = "a2-highgpu-1g"
     service_account   = google_service_account.scout_node.email
-    boot_disk_kms_key = google_kms_crypto_key.cmek.id
+    boot_disk_kms_key = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
     oauth_scopes      = ["https://www.googleapis.com/auth/cloud-platform"]
     labels            = merge(local.common_labels, { gpu_tier = "a100" })
 
@@ -402,7 +476,7 @@ resource "google_container_node_pool" "gpu_a100_pool" {
 resource "google_container_node_pool" "gpu_h100_pool" {
   count    = var.enable_h100_pool ? 1 : 0
   name     = "gpu-h100-pool"
-  location = var.region
+  location = local.cluster_location
   cluster  = google_container_cluster.primary.name
 
   autoscaling {
@@ -413,7 +487,7 @@ resource "google_container_node_pool" "gpu_h100_pool" {
   node_config {
     machine_type      = "a3-highgpu-8g"
     service_account   = google_service_account.scout_node.email
-    boot_disk_kms_key = google_kms_crypto_key.cmek.id
+    boot_disk_kms_key = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
     oauth_scopes      = ["https://www.googleapis.com/auth/cloud-platform"]
     labels            = merge(local.common_labels, { gpu_tier = "h100" })
 
@@ -445,12 +519,12 @@ resource "google_sql_database_instance" "postgres17" {
   name                = "${var.cluster_name}-pg17"
   database_version    = "POSTGRES_17"
   region              = var.region
-  encryption_key_name = google_kms_crypto_key.cmek.id
-  deletion_protection = true
+  encryption_key_name = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
+  deletion_protection = local.is_prod
 
   settings {
-    tier              = var.db_tier
-    availability_type = "REGIONAL"
+    tier              = local.is_prod ? var.db_tier : "db-custom-2-8192"
+    availability_type = local.is_prod ? "REGIONAL" : "ZONAL"
     disk_autoresize   = true
     disk_type         = "PD_SSD"
 
@@ -465,9 +539,9 @@ resource "google_sql_database_instance" "postgres17" {
     }
 
     backup_configuration {
-      enabled                        = true
-      point_in_time_recovery_enabled = true
-      transaction_log_retention_days = 7
+      enabled                        = local.is_prod
+      point_in_time_recovery_enabled = local.is_prod
+      transaction_log_retention_days = local.is_prod ? 7 : null
     }
 
     database_flags {
@@ -513,15 +587,15 @@ resource "google_sql_user" "scout_vllm_db_user" {
 
 resource "google_redis_instance" "cache" {
   name                    = "${var.cluster_name}-redis"
-  tier                    = "STANDARD_HA"
-  memory_size_gb          = var.redis_memory_size_gb
+  tier                    = local.is_prod ? "STANDARD_HA" : "BASIC"
+  memory_size_gb          = local.is_prod ? var.redis_memory_size_gb : 1
   region                  = var.region
   authorized_network      = google_compute_network.vpc.id
   connect_mode            = "PRIVATE_SERVICE_ACCESS"
   redis_version           = "REDIS_7_2"
   transit_encryption_mode = "SERVER_AUTHENTICATION"
   auth_enabled            = true
-  customer_managed_key    = google_kms_crypto_key.cmek.id
+  customer_managed_key    = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
   labels                  = local.common_labels
 
   depends_on = [
@@ -539,19 +613,22 @@ resource "google_storage_bucket" "artifacts" {
   location                    = var.region
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
-  force_destroy               = false
+  force_destroy               = !local.is_prod
 
   versioning {
     enabled = true
   }
 
   retention_policy {
-    retention_period = var.worm_retention_seconds
-    is_locked        = var.worm_retention_locked
+    retention_period = local.is_prod ? var.worm_retention_seconds : 60
+    is_locked        = local.is_prod ? var.worm_retention_locked : false
   }
 
-  encryption {
-    default_kms_key_name = google_kms_crypto_key.cmek.id
+  dynamic "encryption" {
+    for_each = local.use_cmek ? [1] : []
+    content {
+      default_kms_key_name = google_kms_crypto_key.cmek[0].id
+    }
   }
 
   labels = local.common_labels
@@ -582,7 +659,7 @@ resource "google_artifact_registry_repository" "containers" {
   repository_id = "${var.cluster_name}-containers"
   description   = "CMEK-encrypted immutable container registry for Enterprise Context Scout."
   format        = "DOCKER"
-  kms_key_name  = google_kms_crypto_key.cmek.id
+  kms_key_name  = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
 
   docker_config {
     immutable_tags = true
@@ -598,6 +675,7 @@ resource "google_artifact_registry_repository" "containers" {
 # -----------------------------------------------------------------------------
 
 resource "google_compute_security_policy" "edge_armor" {
+  count       = local.is_prod ? 1 : 0
   name        = "${var.cluster_name}-cloud-armor"
   description = "Cloud Armor WAF & rate-limiting policy for Context Scout Ingress."
 
@@ -626,7 +704,8 @@ resource "google_compute_security_policy" "edge_armor" {
 }
 
 resource "google_compute_health_check" "api_health" {
-  name = "${var.cluster_name}-api-hc"
+  count = local.is_prod ? 1 : 0
+  name  = "${var.cluster_name}-api-hc"
   http_health_check {
     port         = 8080
     request_path = "/api/v1/health"
@@ -634,6 +713,7 @@ resource "google_compute_health_check" "api_health" {
 }
 
 resource "google_compute_network_endpoint_group" "api_neg" {
+  count                 = local.is_prod ? 1 : 0
   name                  = "${var.cluster_name}-api-neg"
   network_endpoint_type = "GCE_VM_IP_PORT"
   network               = google_compute_network.vpc.id
@@ -643,13 +723,14 @@ resource "google_compute_network_endpoint_group" "api_neg" {
 }
 
 resource "google_compute_backend_service" "api_backend" {
+  count           = local.is_prod ? 1 : 0
   name            = "${var.cluster_name}-api-backend"
   protocol        = "HTTP"
-  security_policy = google_compute_security_policy.edge_armor.id
-  health_checks   = [google_compute_health_check.api_health.id]
+  security_policy = google_compute_security_policy.edge_armor[0].id
+  health_checks   = [google_compute_health_check.api_health[0].id]
 
   backend {
-    group                 = google_compute_network_endpoint_group.api_neg.id
+    group                 = google_compute_network_endpoint_group.api_neg[0].id
     balancing_mode        = "RATE"
     max_rate_per_endpoint = 100
   }
@@ -665,14 +746,15 @@ resource "google_compute_backend_service" "api_backend" {
 }
 
 resource "google_compute_url_map" "api_url_map" {
+  count           = local.is_prod ? 1 : 0
   name            = "${var.cluster_name}-api-url-map"
-  default_service = google_compute_backend_service.api_backend.id
+  default_service = google_compute_backend_service.api_backend[0].id
 }
 
 resource "google_iap_web_backend_service_iam_binding" "iap_access" {
-  count               = length(var.iap_members) > 0 ? 1 : 0
+  count               = local.is_prod && length(var.iap_members) > 0 ? 1 : 0
   project             = var.project_id
-  web_backend_service = google_compute_backend_service.api_backend.name
+  web_backend_service = google_compute_backend_service.api_backend[0].name
   role                = "roles/iap.httpsResourceAccessor"
   members             = var.iap_members
 }

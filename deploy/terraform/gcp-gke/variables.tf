@@ -21,6 +21,18 @@ variable "environment" {
   default     = "prod"
 }
 
+variable "enable_cmek" {
+  description = "Enable Cloud KMS CMEK encryption (defaults to true when environment == 'prod', false otherwise)."
+  type        = bool
+  default     = null
+}
+
+variable "smoke_node_machine_type" {
+  description = "GKE CPU node machine type when environment != 'prod'."
+  type        = string
+  default     = "e2-standard-8"
+}
+
 variable "vpc_cidr" {
   description = "Primary CIDR block for the private GKE subnet."
   type        = string

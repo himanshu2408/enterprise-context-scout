@@ -1254,3 +1254,218 @@ def test_pr7_three_way_schema_parity_sql_alembic_dataclasses() -> None:
             mconn.execute(
                 pg_sql.SQL("DROP DATABASE IF EXISTS {}").format(pg_sql.Identifier(temp_db))
             )
+
+
+def test_cloud_sql_non_superuser_migrations_and_grant_iam_principal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cloud SQL rolsuper=False fallback (pg_authid->pg_roles), LEAKPROOF skip & IAM grants."""
+    from typing import Any
+    from unittest.mock import patch
+
+    from psycopg import sql as pg_sql
+
+    from context_scout.db.migrations_runner import (
+        _reconcile_m1_halfvec_spaces,
+        run_alembic_upgrade,
+    )
+    from context_scout.db.migrations_runner import (
+        main as runner_main,
+    )
+
+    settings = ScoutSettings()
+    executed_queries: list[str] = []
+
+    class _CloudSQLConn:
+        def __init__(self, iam_roles: dict[str, tuple[bool, bool]]) -> None:
+            self._iam_roles = iam_roles
+
+        def __enter__(self) -> _CloudSQLConn:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, query: Any, params: Any = None) -> Any:
+            sql_txt = query.as_string(None) if isinstance(query, pg_sql.Composed) else str(query)
+            executed_queries.append(sql_txt)
+            if "FROM pg_authid" in sql_txt:
+                raise psycopg.errors.InsufficientPrivilege("permission denied for table pg_authid")
+
+            class _Res:
+                def __init__(self, row: tuple[object, ...] | None) -> None:
+                    self._row = row
+
+                def fetchone(self) -> tuple[object, ...] | None:
+                    return self._row
+
+            if "SELECT rolsuper FROM pg_roles" in sql_txt:
+                return _Res((False,))
+            if "FROM pg_roles" in sql_txt and "rolcanlogin" in sql_txt:
+                return _Res((True, False, False, False, False, False, True))
+            if "SELECT rolsuper, rolbypassrls FROM pg_roles" in sql_txt:
+                assert params is not None
+                return _Res(self._iam_roles.get(str(params[0])))
+            if "to_regclass('public.embedding_spaces')" in sql_txt:
+                return _Res(("embedding_spaces",))
+            return _Res((1,))
+
+        def commit(self) -> None:
+            return None
+
+    # 1. _reconcile_m1_halfvec_spaces skips ALTER FUNCTION LEAKPROOF when rolsuper=False.
+    executed_queries.clear()
+    with (
+        patch(
+            "context_scout.db.migrations_runner.psycopg.connect",
+            return_value=_CloudSQLConn({}),
+        ),
+        patch("context_scout.db.migrations_runner.command.upgrade"),
+    ):
+        _reconcile_m1_halfvec_spaces(settings.db_admin_url)
+    assert not any("ALTER FUNCTION" in q for q in executed_queries)
+
+    # 2. run_alembic_upgrade falls back from pg_authid to pg_roles and grants valid IAM role.
+    iam_roles = {
+        "scout-api@proj.iam": (False, False),
+        "bad-bypass@proj.iam": (False, True),
+        "bad-super@proj.iam": (True, False),
+    }
+    executed_queries.clear()
+    with (
+        patch(
+            "context_scout.db.migrations_runner.psycopg.connect",
+            return_value=_CloudSQLConn(iam_roles),
+        ),
+        patch("context_scout.db.migrations_runner.command.upgrade"),
+        patch("context_scout.db.migrations_runner._reconcile_m1_halfvec_spaces"),
+    ):
+        run_alembic_upgrade(
+            admin_db_url=settings.db_admin_url,
+            app_role_password=None,
+            grant_iam_principals=["scout-api@proj.iam"],
+        )
+    assert any("FROM pg_authid" in q for q in executed_queries)
+    assert any("FROM pg_roles" in q for q in executed_queries)
+    assert not any("ALTER ROLE scout_app_user" in q for q in executed_queries)
+    assert any('GRANT scout_app_user TO "scout-api@proj.iam"' in q for q in executed_queries)
+
+    # 3. Fail closed when IAM principal violates NOBYPASSRLS, NOSUPERUSER, or is missing.
+    for bad_role, err_match in (
+        ("bad-bypass@proj.iam", "violates least privilege"),
+        ("bad-super@proj.iam", "violates least privilege"),
+        ("missing@proj.iam", "does not exist in pg_roles"),
+    ):
+        with (
+            patch(
+                "context_scout.db.migrations_runner.psycopg.connect",
+                return_value=_CloudSQLConn(iam_roles),
+            ),
+            patch("context_scout.db.migrations_runner.command.upgrade"),
+            patch("context_scout.db.migrations_runner._reconcile_m1_halfvec_spaces"),
+            pytest.raises(RuntimeError, match=err_match),
+        ):
+            run_alembic_upgrade(
+                admin_db_url=settings.db_admin_url,
+                grant_iam_principals=[bad_role],
+            )
+
+    # 4. CLI --grant-iam-principal repeatable flag forwards all principals.
+    monkeypatch.setenv("POSTGRES_ADMIN_PASSWORD", "test_admin_pw_ci")
+    captured_iam: list[str] = []
+
+    def _fake_upgrade(
+        _admin_url: str,
+        *,
+        target_revision: str = "head",
+        app_db_url: str | None = None,
+        grant_iam_principals: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        del target_revision, app_db_url
+        captured_iam.extend(grant_iam_principals)
+
+    with patch("context_scout.db.migrations_runner.run_alembic_upgrade", side_effect=_fake_upgrade):
+        rc = runner_main(
+            [
+                "--upgrade",
+                "--from-postgres-env",
+                "--grant-iam-principal",
+                "scout-api@proj.iam",
+                "--grant-iam-principal",
+                "scout-worker@proj.iam",
+            ]
+        )
+    assert rc == 0
+    assert captured_iam == ["scout-api@proj.iam", "scout-worker@proj.iam"]
+
+
+def test_rls_catalog_audit_module_and_skill_delegation() -> None:
+    """In-image rls_catalog_audit verifies ENABLE/FORCE RLS + NOBYPASSRLS and skill delegates."""
+    import importlib.util
+    from typing import Any
+    from unittest.mock import patch
+
+    from context_scout.db.rls_catalog_audit import audit_rls_catalog
+
+    class _FakeAuditConn:
+        def __init__(self, *, missing_force: bool = False, bad_role: bool = False) -> None:
+            self._missing_force = missing_force
+            self._bad_role = bad_role
+
+        def __enter__(self) -> _FakeAuditConn:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, query: Any, params: Any = None) -> Any:
+            del params
+            sql_txt = str(query)
+
+            class _Res:
+                def __init__(self, rows: list[tuple[object, ...]]) -> None:
+                    self._rows = rows
+
+                def fetchall(self) -> list[tuple[object, ...]]:
+                    return self._rows
+
+                def fetchone(self) -> tuple[object, ...] | None:
+                    return self._rows[0] if self._rows else None
+
+            if "FROM pg_class" in sql_txt:
+                return _Res([(101, "doc_chunks", True, not self._missing_force)])
+            if "FROM pg_attribute" in sql_txt:
+                return _Res([(True, "uuid")])
+            if "FROM pg_policy" in sql_txt:
+                return _Res([(1,)])
+            if "FROM pg_roles" in sql_txt:
+                return _Res([(False, self._bad_role, False, False, False)])
+            return _Res([])
+
+    with patch("context_scout.db.rls_catalog_audit.psycopg.connect", return_value=_FakeAuditConn()):
+        code, msgs = audit_rls_catalog("postgresql://postgres@127.0.0.1:5432/context_scout")
+        assert code == 0
+        assert "[PASS]" in msgs[0]
+
+    with patch(
+        "context_scout.db.rls_catalog_audit.psycopg.connect",
+        return_value=_FakeAuditConn(missing_force=True),
+    ):
+        code, _msgs = audit_rls_catalog("postgresql://postgres@127.0.0.1:5432/context_scout")
+        assert code == 1
+
+    with patch(
+        "context_scout.db.rls_catalog_audit.psycopg.connect",
+        return_value=_FakeAuditConn(bad_role=True),
+    ):
+        code, _msgs = audit_rls_catalog("postgresql://postgres@127.0.0.1:5432/context_scout")
+        assert code == 1
+
+    skill_script = (
+        REPO_ROOT / ".agents" / "skills" / "rls-pgtap-audit" / "scripts" / "check_rls_catalog.py"
+    )
+    spec = importlib.util.spec_from_file_location("check_rls_catalog", skill_script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.main.__module__ == "context_scout.db.rls_catalog_audit"

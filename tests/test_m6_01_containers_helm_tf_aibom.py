@@ -1363,3 +1363,119 @@ def test_pr5_supply_chain_health_probes_and_corpus_hygiene(
         mod.fetch_wikipedia_plaintext(
             "ACID", settings=ScoutSettings(allow_external_cloud_egress=False)
         )
+
+
+def test_helm_smoke_values_and_worker_seed_inputs() -> None:
+    """Verifies values-gcp-smoke.yaml rendering, secret Redis URL, NetPol, & worker Dockerfile."""
+    chart_dir = REPO_ROOT / "deploy" / "helm" / "context-scout"
+    smoke_values_path = chart_dir / "values-gcp-smoke.yaml"
+    assert smoke_values_path.is_file()
+
+    helm_bin = shutil.which("helm")
+    if helm_bin:
+        lint_proc = subprocess.run(
+            [helm_bin, "lint", str(chart_dir), "-f", str(smoke_values_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert lint_proc.returncode == 0, f"helm lint smoke failed: {lint_proc.stderr}"
+
+        tpl_proc = subprocess.run(
+            [helm_bin, "template", "scout-smoke", str(chart_dir), "-f", str(smoke_values_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert tpl_proc.returncode == 0, f"helm template smoke failed: {tpl_proc.stderr}"
+        docs = [d for d in yaml.safe_load_all(tpl_proc.stdout) if isinstance(d, dict)]
+
+        kinds = {d.get("kind") for d in docs}
+        for forbidden_kind in (
+            "Gateway",
+            "HTTPRoute",
+            "GCPBackendPolicy",
+            "Ingress",
+            "ScaledObject",
+            "StatefulSet",
+        ):
+            if forbidden_kind == "StatefulSet":
+                ss_names = [d["metadata"]["name"] for d in docs if d.get("kind") == "StatefulSet"]
+                assert not any("vllm" in name for name in ss_names)
+            else:
+                assert forbidden_kind not in kinds, f"Unexpected {forbidden_kind} in smoke chart"
+
+        pdb_names = [d["metadata"]["name"] for d in docs if d.get("kind") == "PodDisruptionBudget"]
+        for comp in ("api", "worker", "webui", "vllm"):
+            assert not any(name.endswith(f"-{comp}") for name in pdb_names)
+
+        cm = next(d for d in docs if d.get("kind") == "ConfigMap")
+        cm_data = cm["data"]
+        assert cm_data["SCOUT_ENVIRONMENT"] == "dev"
+        assert cm_data["SCOUT_EMBEDDING_DEVICE"] == "cpu"
+        assert cm_data["HF_HUB_OFFLINE"] == "0"
+        assert cm_data["TRANSFORMERS_OFFLINE"] == "0"
+        assert cm_data["SCOUT_CORS_ORIGINS"] == "http://127.0.0.1:8088,http://localhost:8088"
+        assert "SCOUT_REDIS_URL" not in cm_data, "Secret Redis URL must not live in ConfigMap"
+
+        for comp in ("api", "worker"):
+            dep = next(
+                d
+                for d in docs
+                if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith(f"-{comp}")
+            )
+            assert dep["spec"]["replicas"] == 1
+            pod_spec = dep["spec"]["template"]["spec"]
+            tmp_vol = next(v for v in pod_spec["volumes"] if v["name"] == "tmp")
+            assert tmp_vol["emptyDir"]["sizeLimit"] == "8Gi"
+            ca_vol = next(v for v in pod_spec["volumes"] if v["name"] == "redis-ca-cert")
+            assert ca_vol["secret"]["secretName"] == "context-scout-secrets"
+            main_c = next(c for c in pod_spec["containers"] if c["name"] == comp)
+            env_map = {e["name"]: e for e in main_c["env"]}
+            redis_secret_key = env_map["SCOUT_REDIS_URL"]["valueFrom"]["secretKeyRef"]["key"]
+            assert redis_secret_key == "SCOUT_REDIS_URL"
+            assert env_map["SCOUT_REDIS_CA_CERT_PATH"]["value"] == "/etc/scout-redis-ca/ca.pem"
+            if comp == "api":
+                assert main_c["resources"]["limits"]["memory"] == "4Gi"
+            else:
+                assert env_map["HF_HUB_OFFLINE"]["value"] == "0"
+                assert env_map["TRANSFORMERS_OFFLINE"]["value"] == "0"
+
+        netpols = [d for d in docs if d.get("kind") == "NetworkPolicy"]
+        api_np = next(np for np in netpols if np["metadata"]["name"].endswith("-api"))
+        worker_np = next(np for np in netpols if np["metadata"]["name"].endswith("-worker"))
+        for np in (api_np, worker_np):
+            egress_cidrs = {
+                peer["ipBlock"]["cidr"]: {p["port"] for p in rule.get("ports", [])}
+                for rule in np["spec"]["egress"]
+                for peer in rule.get("to", [])
+                if "ipBlock" in peer
+            }
+            assert egress_cidrs.get("169.254.169.254/32") == {80, 988}
+            assert 6378 in egress_cidrs.get("10.0.0.0/8", set())
+        api_ingress_cidrs = {
+            peer["ipBlock"]["cidr"]
+            for rule in api_np["spec"]["ingress"]
+            for peer in rule.get("from", [])
+            if "ipBlock" in peer
+        }
+        assert "10.20.0.0/20" in api_ingress_cidrs
+
+    worker_df = (REPO_ROOT / "deploy" / "docker" / "Dockerfile.worker").read_text(encoding="utf-8")
+    assert "README.md /app/README.md" in worker_df
+    assert "examples/sample_corpora /app/examples/sample_corpora" in worker_df
+    for tracked_doc in (
+        "docs/ARCHITECTURE_DEEP_DIVE.md",
+        "docs/BENCHMARKS_AND_ENGINEERING_LOG.md",
+        "docs/CUSTOM_DOMAINS_AND_TRAINING.md",
+        "docs/M4_DESIGN.md",
+        "docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md",
+        "docs/ROADMAP_AND_KNOWN_LIMITS.md",
+        "docs/SECURITY_AND_GOVERNANCE.md",
+    ):
+        assert tracked_doc in worker_df
+
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert "docs/*" in dockerignore
+    assert "!docs/SECURITY_AND_GOVERNANCE.md" in dockerignore
+    assert "!examples/sample_corpora/**/*.md" in dockerignore

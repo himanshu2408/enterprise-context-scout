@@ -17,7 +17,9 @@ data:
   SCOUT_EMBEDDING_DIMENSIONS: {{ .Values.config.embeddingDimensions | quote }}
   SCOUT_LOCAL_MAX_KV_TOKENS: {{ .Values.config.localMaxKvTokens | quote }}
   SCOUT_LORA_SLOTS_CAPACITY: {{ .Values.config.loraSlotsCapacity | quote }}
+  {{- if not .Values.secrets.redisUrlKey }}
   SCOUT_REDIS_URL: {{ default (printf "redis://%s-redis:6379/0" (include "context-scout.fullname" .)) .Values.config.redisUrl | quote }}
+  {{- end }}
   SCOUT_ZOEKT_ENDPOINT_URL: {{ default (printf "http://%s-zoekt:%d" (include "context-scout.fullname" .) (int .Values.zoekt.port)) .Values.config.zoektEndpointUrl | quote }}
   SCOUT_ZOEKT_PROTOCOL: {{ .Values.config.zoektProtocol | quote }}
   SCOUT_LOCAL_MLX_ENDPOINT: {{ printf "http://%s-vllm:%d/v1" (include "context-scout.fullname" .) (int .Values.vllm.port) | quote }}

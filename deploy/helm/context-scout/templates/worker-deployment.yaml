@@ -53,9 +53,9 @@ spec:
             - name: HF_HOME
               value: "/tmp/hf_cache"
             - name: HF_HUB_OFFLINE
-              value: "1"
+              value: {{ index .Values.config.extraEnv "HF_HUB_OFFLINE" | default "1" | quote }}
             - name: TRANSFORMERS_OFFLINE
-              value: "1"
+              value: {{ index .Values.config.extraEnv "TRANSFORMERS_OFFLINE" | default "1" | quote }}
             - name: HF_HUB_DISABLE_TELEMETRY
               value: "1"
             - name: SCOUT_DB_APP_URL
@@ -69,6 +69,17 @@ spec:
                   name: {{ .Values.secrets.existingSecret | quote }}
                   key: {{ .Values.secrets.authHmacSecretKey | quote }}
                   optional: true
+            {{- if .Values.secrets.redisUrlKey }}
+            - name: SCOUT_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | quote }}
+                  key: {{ .Values.secrets.redisUrlKey | quote }}
+            {{- end }}
+            {{- if .Values.secrets.redisCaCertKey }}
+            - name: SCOUT_REDIS_CA_CERT_PATH
+              value: "/etc/scout-redis-ca/ca.pem"
+            {{- end }}
           lifecycle:
             preStop:
               exec:
@@ -90,10 +101,24 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.secrets.redisCaCertKey }}
+            - name: redis-ca-cert
+              mountPath: /etc/scout-redis-ca
+              readOnly: true
+            {{- end }}
         {{- if .Values.cloudSqlAuthProxy.enabled }}
         {{- include "context-scout.cloudSqlAuthProxyContainer" . | nindent 8 }}
         {{- end }}
       volumes:
         - name: tmp
           emptyDir:
-            sizeLimit: 256Mi
+            sizeLimit: {{ .Values.worker.tmpSizeLimit | default "256Mi" }}
+        {{- if .Values.secrets.redisCaCertKey }}
+        - name: redis-ca-cert
+          secret:
+            secretName: {{ .Values.secrets.existingSecret | quote }}
+            optional: true
+            items:
+              - key: {{ .Values.secrets.redisCaCertKey | quote }}
+                path: ca.pem
+        {{- end }}
