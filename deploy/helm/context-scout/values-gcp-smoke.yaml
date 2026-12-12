@@ -15,6 +15,7 @@ serviceAccount:
       vllm: "scout-vllm@PROJECT_ID.iam.gserviceaccount.com"
 
 secrets:
+  workerDbAppUrlKey: "SCOUT_WORKER_DB_APP_URL"
   redisUrlKey: "SCOUT_REDIS_URL"
   redisCaCertKey: "SCOUT_REDIS_CA_CERT_PEM"
 

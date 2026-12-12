@@ -62,7 +62,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecret | quote }}
-                  key: {{ .Values.secrets.dbAppUrlKey | quote }}
+                  key: {{ (default .Values.secrets.dbAppUrlKey .Values.secrets.workerDbAppUrlKey) | quote }}
             - name: SCOUT_AUTH_HMAC_SECRET
               valueFrom:
                 secretKeyRef:

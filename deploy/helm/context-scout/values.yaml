@@ -55,6 +55,7 @@ serviceAccount:
 secrets:
   existingSecret: "context-scout-secrets"
   dbAppUrlKey: "SCOUT_DB_APP_URL"
+  workerDbAppUrlKey: ""
   redisUrlKey: ""
   redisCaCertKey: ""
   authHmacSecretKey: "SCOUT_AUTH_HMAC_SECRET"
