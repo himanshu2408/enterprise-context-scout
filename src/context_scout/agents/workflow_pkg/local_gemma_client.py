@@ -35,7 +35,10 @@ from context_scout.agents.mlx_process_cache import (
 )
 from context_scout.agents.workflow_pkg.code_pointer_fallback import CodePointerFallbackMixin
 from context_scout.agents.workflow_pkg.doc_brief_synthesizer import DocBriefSynthesizerMixin
-from context_scout.agents.workflow_pkg.mlx_streaming_cache import stream_mlx_with_cache
+from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
+    record_mlx_synthesis_telemetry,
+    stream_mlx_with_cache,
+)
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     _CLIENT_ACTIVE_DOMAINS,
     _CLIENT_GPU_DEGRADED,
@@ -676,16 +679,21 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
                         user_text = user_text[len(bench_prefix) :]
                         break
 
+            template_kwargs: dict[str, Any] = {
+                "tokenize": False,
+                "add_generation_prompt": True,
+                "enable_thinking": False,
+            }
+            if "gpt-oss" in mlx_model_id.lower():
+                template_kwargs["reasoning_effort"] = "low"
             try:
                 formatted = tokenizer.apply_chat_template(
                     [{"role": "user", "content": user_text}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=False,
+                    **template_kwargs,
                 )
             except TypeError as exc:
                 logger.debug(
-                    "Tokenizer chat template without enable_thinking (%s)",
+                    "Tokenizer chat template fallback without optional kwargs (%s)",
                     type(exc).__name__,
                 )
                 formatted = tokenizer.apply_chat_template(
@@ -726,6 +734,9 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             }
             if sampler is not None:
                 gen_kwargs["sampler"] = sampler
+            import time
+
+            t_gen_start = time.perf_counter()
             try:
                 raw = str(mlx_lm.generate(model, tokenizer, **gen_kwargs))
             except TypeError:
@@ -738,6 +749,18 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
                         verbose=False,
                     )
                 )
+            gen_ms = (time.perf_counter() - t_gen_start) * 1000.0
+            record_mlx_synthesis_telemetry(
+                model_id=mlx_model_id,
+                prompt_chars=len(formatted),
+                prompt_tokens=0,
+                output_tokens=0,
+                ttft_ms=gen_ms,
+                prefill_tps=0.0,
+                decode_tps=0.0,
+                synthesis_total_ms=gen_ms,
+                peak_metal_mb=0.0,
+            )
             return _strip_gemma4_thought_blocks(raw)
 
     def _call_mlx_raw(

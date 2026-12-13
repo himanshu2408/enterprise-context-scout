@@ -857,7 +857,13 @@ def run_layer_b_live_eval(
     layer_a_cache_tag: str | None = None,
 ) -> dict[str, Any]:
     """Runs sequential Layer B live MLX synthesis & answer-fact completeness scoring."""
-    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import build_bench_reranker
+    from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
+        reset_mlx_synthesis_telemetry,
+    )
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+        build_bench_reranker,
+        build_layer_b_telemetry_fields,
+    )
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
 
     if subset == "dev50" and split != "dev":
@@ -924,12 +930,17 @@ def run_layer_b_live_eval(
                 cached_entry = cached_layer_a.get(q.query_id)
                 if cached_entry is not None:
                     layer_a_cache_hits += 1
+                reset_mlx_synthesis_telemetry()
                 res = run_bench_workflow_query(
                     workflow,
                     user_prompt=q.query,
                     principal=eval_p,
                     domain_id=domain_id,
                     cached_entry=cached_entry,
+                )
+                telem_fields = build_layer_b_telemetry_fields(
+                    cached_entry=cached_entry,
+                    fallback_model_id=getattr(workflow.local_client, "model_id", None),
                 )
                 doc_scores = resolve_retriever_doc_scores(
                     res, cached_entry=cached_entry, local_client=workflow.local_client
@@ -968,6 +979,7 @@ def run_layer_b_live_eval(
                     "cited_doc_ids": cited_doc_ids,
                     "answer": ans_text,
                     "answer_excerpt": ans_text[:2000],
+                    **telem_fields,
                 }
                 fh.write(json.dumps(row_rec) + "\n")
                 fh.flush()

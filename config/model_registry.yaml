@@ -100,6 +100,9 @@ byo_open_weights:
     - family: "IBM Granite-3.3"
       patterns: ["ibm-granite/granite-3.3-*"]
       runtime: ["vllm", "sglang"]
+    - family: "gpt-oss"
+      patterns: ["openai/gpt-oss-*", "mlx-community/gpt-oss-*"]
+      runtime: ["vllm", "sglang", "mlx-lm"]
   embeddings:
     - family: "Qwen3-Embedding"
       patterns: ["Qwen/Qwen3-Embedding-*"]
