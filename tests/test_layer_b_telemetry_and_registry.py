@@ -327,3 +327,21 @@ def test_stream_mlx_with_cache_logs_debug_when_peak_metal_query_unavailable(
     assert out == "ok"
     assert get_mlx_synthesis_telemetry()["peak_metal_mb"] == 0.0
     assert any("Peak Metal memory query unavailable (RuntimeError)" in m for m in caplog.messages)
+
+
+def test_seeded_public_docs_avoid_b_rand_03_decoy_token_collision() -> None:
+    """Prevents prose edits in seed-demo Markdown docs from triggering B-RAND-03 FTS false hits."""
+    import re
+
+    from context_scout.cli_pkg.seed_helpers import _discover_public_demo_docs
+
+    repo_root = Path(__file__).resolve().parents[1]
+    decoy_terms = re.compile(r"\b(?:fifa|qatar|shootout)\b", re.IGNORECASE)
+    for md_path in _discover_public_demo_docs(repo_root):
+        text = md_path.read_text(encoding="utf-8")
+        # Strip markdown link targets so underscore report filenames stay allowed.
+        prose = re.sub(r"\]\([^)]+\)", "]()", text)
+        matches = decoy_terms.findall(prose)
+        assert matches == [], (
+            f"{md_path.relative_to(repo_root)} contains B-RAND-03 decoy terms {matches}"
+        )
