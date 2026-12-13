@@ -11,7 +11,7 @@ output "gke_endpoint" {
 
 output "cmek_key_id" {
   description = "Cloud KMS CMEK key resource ID."
-  value       = google_kms_crypto_key.cmek.id
+  value       = local.use_cmek ? google_kms_crypto_key.cmek[0].id : null
 }
 
 output "cloud_sql_connection_name" {
@@ -27,6 +27,23 @@ output "cloud_sql_psc_service_attachment" {
 output "redis_host" {
   description = "Memorystore Redis HA private host."
   value       = google_redis_instance.cache.host
+}
+
+output "redis_port" {
+  description = "Memorystore Redis port."
+  value       = google_redis_instance.cache.port
+}
+
+output "redis_auth_string" {
+  description = "Memorystore Redis AUTH string."
+  value       = google_redis_instance.cache.auth_string
+  sensitive   = true
+}
+
+output "redis_server_ca_pem" {
+  description = "Memorystore Redis server CA certificate PEM."
+  value       = try(google_redis_instance.cache.server_ca_certs[0].cert, null)
+  sensitive   = true
 }
 
 output "artifact_bucket_name" {
@@ -56,7 +73,7 @@ output "scout_vllm_service_account_email" {
 
 output "cloud_armor_security_policy_name" {
   description = "Cloud Armor WAF security policy name."
-  value       = google_compute_security_policy.edge_armor.name
+  value       = local.is_prod ? google_compute_security_policy.edge_armor[0].name : null
 }
 
 output "scout_app_service_account_email" {

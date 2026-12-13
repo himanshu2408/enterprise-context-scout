@@ -119,7 +119,29 @@ def upgrade() -> None:
     )
 
     op.execute(
-        "ALTER ROLE scout_app_user NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;"
+        """
+        DO $$
+        DECLARE
+            cur_is_super BOOLEAN := COALESCE(
+                (SELECT rolsuper FROM pg_roles WHERE rolname = current_user),
+                FALSE
+            );
+            app_is_super BOOLEAN := COALESCE(
+                (SELECT rolsuper FROM pg_roles WHERE rolname = 'scout_app_user'),
+                FALSE
+            );
+        BEGIN
+            IF cur_is_super THEN
+                ALTER ROLE scout_app_user NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
+            ELSE
+                IF app_is_super THEN
+                    RAISE EXCEPTION 'scout_app_user must not have SUPERUSER privilege';
+                END IF;
+                ALTER ROLE scout_app_user NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
+            END IF;
+        END
+        $$;
+        """
     )
     op.execute("GRANT USAGE ON SCHEMA public TO scout_app_user;")
     table_list = ", ".join(_ALL_TABLES)

@@ -20,8 +20,18 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     op.execute("SET lock_timeout = '4s';")
     op.execute("SET statement_timeout = '60s';")
-    op.execute("ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) LEAKPROOF;")
-    op.execute("ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) LEAKPROOF;")
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), FALSE) THEN
+                ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) LEAKPROOF;
+                ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) LEAKPROOF;
+            END IF;
+        END
+        $$;
+        """
+    )
     op.execute(
         "ALTER TABLE doc_chunks ADD COLUMN IF NOT EXISTS chunk_ordinal BIGINT NOT NULL DEFAULT 0;"
     )
@@ -98,7 +108,17 @@ def downgrade() -> None:
     )
     op.execute("ALTER TABLE doc_chunks DROP COLUMN IF EXISTS is_low_signal;")
     op.execute("ALTER TABLE doc_chunks DROP COLUMN IF EXISTS chunk_ordinal;")
-    op.execute("ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) NOT LEAKPROOF;")
-    op.execute("ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) NOT LEAKPROOF;")
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), FALSE) THEN
+                ALTER FUNCTION pg_catalog.ts_match_qv(tsquery, tsvector) NOT LEAKPROOF;
+                ALTER FUNCTION pg_catalog.ts_match_vq(tsvector, tsquery) NOT LEAKPROOF;
+            END IF;
+        END
+        $$;
+        """
+    )
     op.execute("RESET lock_timeout;")
     op.execute("RESET statement_timeout;")

@@ -68,6 +68,17 @@ spec:
                   name: {{ .Values.secrets.existingSecret | quote }}
                   key: {{ .Values.secrets.scimBearerTokenKey | quote }}
                   optional: true
+            {{- if .Values.secrets.redisUrlKey }}
+            - name: SCOUT_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | quote }}
+                  key: {{ .Values.secrets.redisUrlKey | quote }}
+            {{- end }}
+            {{- if .Values.secrets.redisCaCertKey }}
+            - name: SCOUT_REDIS_CA_CERT_PATH
+              value: "/etc/scout-redis-ca/ca.pem"
+            {{- end }}
           lifecycle:
             preStop:
               exec:
@@ -91,10 +102,24 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.secrets.redisCaCertKey }}
+            - name: redis-ca-cert
+              mountPath: /etc/scout-redis-ca
+              readOnly: true
+            {{- end }}
         {{- if .Values.cloudSqlAuthProxy.enabled }}
         {{- include "context-scout.cloudSqlAuthProxyContainer" . | nindent 8 }}
         {{- end }}
       volumes:
         - name: tmp
           emptyDir:
-            sizeLimit: 128Mi
+            sizeLimit: {{ .Values.api.tmpSizeLimit | default "128Mi" }}
+        {{- if .Values.secrets.redisCaCertKey }}
+        - name: redis-ca-cert
+          secret:
+            secretName: {{ .Values.secrets.existingSecret | quote }}
+            optional: true
+            items:
+              - key: {{ .Values.secrets.redisCaCertKey | quote }}
+                path: ca.pem
+        {{- end }}

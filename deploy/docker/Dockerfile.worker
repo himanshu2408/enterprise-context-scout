@@ -36,8 +36,18 @@ COPY --from=builder /usr/local/lib/python3.12 /usr/local/lib/python3.12
 COPY --from=builder --chown=65532:65532 /app/.venv /app/.venv
 COPY --from=builder --chown=65532:65532 /app/src /app/src
 COPY --chown=65532:65532 alembic.ini /app/alembic.ini
+COPY --chown=65532:65532 README.md /app/README.md
 COPY --chown=65532:65532 config /app/config
 COPY --chown=65532:65532 domains /app/domains
+COPY --chown=65532:65532 docs/ARCHITECTURE_DEEP_DIVE.md \
+    docs/BENCHMARKS_AND_ENGINEERING_LOG.md \
+    docs/CUSTOM_DOMAINS_AND_TRAINING.md \
+    docs/M4_DESIGN.md \
+    docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md \
+    docs/ROADMAP_AND_KNOWN_LIMITS.md \
+    docs/SECURITY_AND_GOVERNANCE.md \
+    /app/docs/
+COPY --chown=65532:65532 examples/sample_corpora /app/examples/sample_corpora
 COPY --chown=65532:65532 sql /app/sql
 
 USER 65532:65532

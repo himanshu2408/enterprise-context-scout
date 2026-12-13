@@ -55,6 +55,9 @@ serviceAccount:
 secrets:
   existingSecret: "context-scout-secrets"
   dbAppUrlKey: "SCOUT_DB_APP_URL"
+  workerDbAppUrlKey: ""
+  redisUrlKey: ""
+  redisCaCertKey: ""
   authHmacSecretKey: "SCOUT_AUTH_HMAC_SECRET"
   vllmAdminApiKeyKey: "SCOUT_VLLM_ADMIN_API_KEY"
   metricsBearerTokenKey: "SCOUT_METRICS_BEARER_TOKEN"
@@ -115,6 +118,7 @@ cloudSqlAuthProxy:
 api:
   replicaCount: 2
   terminationGracePeriodSeconds: 310
+  tmpSizeLimit: "128Mi"
   image:
     repository: ghcr.io/enterprise-context-scout/api
     tag: "1.1.1"
@@ -137,6 +141,7 @@ api:
 worker:
   replicaCount: 2
   terminationGracePeriodSeconds: 60
+  tmpSizeLimit: "256Mi"
   image:
     repository: ghcr.io/enterprise-context-scout/worker
     tag: "1.1.1"

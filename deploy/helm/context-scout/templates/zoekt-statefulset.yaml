@@ -30,11 +30,13 @@ spec:
         - name: zoekt
           image: {{ printf "%s:%s" .Values.zoekt.image.repository .Values.zoekt.image.tag | quote }}
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          command: ["zoekt-webserver"]
           args:
             - "-index"
             - "/data/zoekt"
             - "-listen"
             - {{ printf ":%d" (int .Values.zoekt.port) | quote }}
+            - "-rpc"
           ports:
             - name: http
               containerPort: {{ int .Values.zoekt.port }}

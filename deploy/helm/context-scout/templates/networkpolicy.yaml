@@ -79,7 +79,19 @@ spec:
         - protocol: TCP
           port: 3307
         - protocol: TCP
+          port: 6378
+        - protocol: TCP
           port: 6379
+    {{- if eq .Values.serviceAccount.workloadIdentity.provider "gcp" }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 988
+    {{- end }}
     {{- if .Values.networkPolicy.allowDnsEgress }}
     - ports:
         - protocol: UDP
@@ -135,7 +147,19 @@ spec:
         - protocol: TCP
           port: 3307
         - protocol: TCP
+          port: 6378
+        - protocol: TCP
           port: 6379
+    {{- if eq .Values.serviceAccount.workloadIdentity.provider "gcp" }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 988
+    {{- end }}
     {{- if .Values.networkPolicy.allowDnsEgress }}
     - ports:
         - protocol: UDP

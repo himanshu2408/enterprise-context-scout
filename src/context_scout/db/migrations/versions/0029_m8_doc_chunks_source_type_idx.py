@@ -21,8 +21,21 @@ def upgrade() -> None:
     with op.get_context().autocommit_block():
         op.execute("SET lock_timeout = '2s';")
         op.execute("SET statement_timeout = '600s';")
-        op.execute("ALTER FUNCTION pg_catalog.lower(text) LEAKPROOF;")
-        op.execute("ALTER FUNCTION pg_catalog.btrim(text) LEAKPROOF;")
+        op.execute(
+            """
+            DO $$
+            BEGIN
+                IF COALESCE(
+                    (SELECT rolsuper FROM pg_roles WHERE rolname = current_user),
+                    FALSE
+                ) THEN
+                    ALTER FUNCTION pg_catalog.lower(text) LEAKPROOF;
+                    ALTER FUNCTION pg_catalog.btrim(text) LEAKPROOF;
+                END IF;
+            END
+            $$;
+            """
+        )
         op.execute(
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_doc_chunks_source_type "
             "ON doc_chunks (tenant_id, domain_id, LOWER(btrim(source_type))) "
@@ -37,7 +50,20 @@ def downgrade() -> None:
         op.execute("SET lock_timeout = '2s';")
         op.execute("SET statement_timeout = '600s';")
         op.execute("DROP INDEX CONCURRENTLY IF EXISTS idx_doc_chunks_source_type;")
-        op.execute("ALTER FUNCTION pg_catalog.btrim(text) NOT LEAKPROOF;")
-        op.execute("ALTER FUNCTION pg_catalog.lower(text) NOT LEAKPROOF;")
+        op.execute(
+            """
+            DO $$
+            BEGIN
+                IF COALESCE(
+                    (SELECT rolsuper FROM pg_roles WHERE rolname = current_user),
+                    FALSE
+                ) THEN
+                    ALTER FUNCTION pg_catalog.btrim(text) NOT LEAKPROOF;
+                    ALTER FUNCTION pg_catalog.lower(text) NOT LEAKPROOF;
+                END IF;
+            END
+            $$;
+            """
+        )
         op.execute("RESET lock_timeout;")
         op.execute("RESET statement_timeout;")

@@ -745,3 +745,148 @@ def test_indexing_worker_run_once_fails_fast_when_unconfigured() -> None:
     worker = IndexingWorker(task_queue=queue, repository=None)
     with pytest.raises(RuntimeError, match="requires a configured repository"):
         worker.run_once()
+
+
+def test_resp2_clients_private_ca_tls_handshake_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_StdlibRESP2Client & _QuotaRESP2Client verify private-CA TLS via env/query param."""
+    import datetime
+    import ipaddress
+    import os
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    from context_scout.security.permission_mirror import _StdlibRESP2Client
+
+    def _make_ca_and_leaf(prefix: str) -> tuple[Path, Path, Path]:
+        now = datetime.datetime.now(datetime.UTC)
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"{prefix}-ca")])
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(ca_key, hashes.SHA256())
+        )
+        leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+        leaf_cert = (
+            x509.CertificateBuilder()
+            .subject_name(leaf_name)
+            .issuer_name(ca_name)
+            .public_key(leaf_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(
+                x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        ca_path = tmp_path / f"{prefix}-ca.pem"
+        cert_path = tmp_path / f"{prefix}-leaf.pem"
+        key_path = tmp_path / f"{prefix}-leaf.key"
+        ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+        cert_path.write_bytes(leaf_cert.public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(
+            leaf_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        return ca_path, cert_path, key_path
+
+    ca_a, cert_a, key_a = _make_ca_and_leaf("trusted")
+    ca_untrusted, _cert_b, _key_b = _make_ca_and_leaf("untrusted")
+
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    server_ctx.load_cert_chain(certfile=str(cert_a), keyfile=str(key_a))
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    port = int(listener.getsockname()[1])
+    stop_event = threading.Event()
+
+    def _serve() -> None:
+        listener.settimeout(0.2)
+        while not stop_event.is_set():
+            try:
+                raw_conn, _addr = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                with server_ctx.wrap_socket(raw_conn, server_side=True) as tls_conn:
+                    while True:
+                        chunk = tls_conn.recv(4096)
+                        if not chunk:
+                            break
+                        if b"AUTH" in chunk:
+                            tls_conn.sendall(b"+OK\r\n")
+                        elif b"PING" in chunk:
+                            tls_conn.sendall(b"+PONG\r\n")
+                        else:
+                            tls_conn.sendall(b":1\r\n")
+            except OSError:
+                continue
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    orig_ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+    try:
+        # 1. SCOUT_REDIS_CA_CERT_PATH env var works for both _StdlibRESP2Client & _QuotaRESP2Client.
+        monkeypatch.setenv("SCOUT_REDIS_CA_CERT_PATH", str(ca_a))
+        stdlib_client = _StdlibRESP2Client(f"rediss://:secret-pw@127.0.0.1:{port}/0")
+        assert stdlib_client.ping() == "PONG"
+        ctx_stdlib = stdlib_client._build_ssl_context()
+        assert ctx_stdlib.verify_mode == ssl.CERT_REQUIRED
+        assert ctx_stdlib.minimum_version >= ssl.TLSVersion.TLSv1_2
+        stdlib_client.close()
+
+        quota_client = _QuotaRESP2Client(f"rediss://:secret-pw@127.0.0.1:{port}/0")
+        assert quota_client.ping() == "PONG"
+        quota_client.close()
+        assert os.environ.get("SSL_CERT_FILE") == orig_ssl_cert_file
+
+        # 2. ?ssl_ca_certs= query param overrides env var.
+        monkeypatch.delenv("SCOUT_REDIS_CA_CERT_PATH", raising=False)
+        query_client = _StdlibRESP2Client(
+            f"rediss://:secret-pw@127.0.0.1:{port}/0?ssl_ca_certs={ca_a}"
+        )
+        assert query_client.ping() == "PONG"
+        query_client.close()
+
+        # 3. Wrong CA fails closed with SSLCertVerificationError (never CERT_NONE).
+        wrong_ca_client = _StdlibRESP2Client(
+            f"rediss://:secret-pw@127.0.0.1:{port}/0?ssl_ca_certs={ca_untrusted}"
+        )
+        with pytest.raises(ssl.SSLCertVerificationError):
+            wrong_ca_client.ping()
+        wrong_ca_client.close()
+
+        # 4. Missing CA file fails closed with FileNotFoundError.
+        missing_ca_client = _StdlibRESP2Client(
+            f"rediss://:secret-pw@127.0.0.1:{port}/0?ssl_ca_certs={tmp_path / 'missing.pem'}"
+        )
+        with pytest.raises(FileNotFoundError, match="Redis CA certificate file not found"):
+            missing_ca_client.ping()
+        missing_ca_client.close()
+    finally:
+        stop_event.set()
+        listener.close()
+        srv_thread.join(timeout=2.0)

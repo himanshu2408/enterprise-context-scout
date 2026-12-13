@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import socket
 import ssl
@@ -11,8 +12,9 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum, StrEnum
+from pathlib import Path
 from typing import Any, Final, Protocol, runtime_checkable
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
@@ -454,18 +456,37 @@ class _StdlibRESP2Client:
         self._db = int(db_str) if db_str else 0
         self._timeout = timeout
         self._ssl_context = ssl_context
+        query_params = parse_qs(parsed.query)
+        ca_certs_vals = query_params.get("ssl_ca_certs", [])
+        url_ca_certs = ca_certs_vals[0] if ca_certs_vals else None
+        env_ca_certs = os.environ.get("SCOUT_REDIS_CA_CERT_PATH")
+        raw_ca_path = url_ca_certs if url_ca_certs else env_ca_certs
+        self._ca_cert_path: str | None = (
+            raw_ca_path.strip() if raw_ca_path and raw_ca_path.strip() else None
+        )
         self._lock = threading.RLock()
         self._sock: socket.socket | None = None
         self._reader: Any = None
 
+    def _build_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is not None:
+            return self._ssl_context
+        if self._ca_cert_path is not None:
+            ca_path = Path(self._ca_cert_path)
+            if not ca_path.is_file():
+                raise FileNotFoundError(
+                    f"Redis CA certificate file not found: {self._ca_cert_path}"
+                )
+            ctx = ssl.create_default_context(cafile=str(ca_path))
+        else:
+            ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+
     def _connect(self) -> None:
         raw_sock = socket.create_connection((self._host, self._port), timeout=self._timeout)
         if self._use_tls:
-            if self._ssl_context is not None:
-                ctx = self._ssl_context
-            else:
-                ctx = ssl.create_default_context()
-                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx = self._build_ssl_context()
             raw_sock = ctx.wrap_socket(raw_sock, server_hostname=self._host)
         self._sock = raw_sock
         self._reader = raw_sock.makefile("rb")

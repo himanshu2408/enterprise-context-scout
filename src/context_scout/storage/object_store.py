@@ -351,10 +351,12 @@ class GCSObjectStore:
         http_client: httpx.Client | None = None,
         client: Any | None = None,
         max_object_bytes: int = DEFAULT_MAX_OBJECT_BYTES,
+        requester_pays: bool = False,
     ) -> None:
         self._bucket = _normalize_gcs_bucket_name(bucket)
         self._max_object_bytes = max(1, int(max_object_bytes))
         self._project = project.strip() if project and project.strip() else None
+        self._requester_pays = bool(requester_pays)
         raw_emulator = (
             emulator_host if emulator_host is not None else os.environ.get("STORAGE_EMULATOR_HOST")
         )
@@ -392,7 +394,7 @@ class GCSObjectStore:
     def _resolve_auth_headers(self) -> dict[str, str]:
         if self._emulator_host is not None and self._credentials is None:
             headers = {"Authorization": "Bearer gcs-emulator-token"}
-            if self._project:
+            if self._requester_pays and self._project:
                 headers["x-goog-user-project"] = self._project
             return headers
 
@@ -419,7 +421,7 @@ class GCSObjectStore:
                 "Keyless GCP Application Default Credentials did not yield an access token."
             )
         headers = {"Authorization": f"Bearer {token}"}
-        if self._project:
+        if self._requester_pays and self._project:
             headers["x-goog-user-project"] = self._project
         return headers
 
