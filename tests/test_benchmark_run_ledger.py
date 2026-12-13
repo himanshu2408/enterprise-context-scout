@@ -1,0 +1,231 @@
+"""Tests for append-only per-benchmark ledgers, split isolation & matched-subset projections."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from context_scout.evals.benchmark_run_ledger import (
+    BenchmarkLedgerEntry,
+    append_ledger_entries,
+    load_ledger_entries,
+    make_entry_id,
+    project_erb_layer_a_dev50,
+    project_erb_layer_b_subsets,
+    record_erb_official_eval_run,
+    render_ledger_markdown,
+)
+
+
+def _entry(
+    *,
+    split_id: str,
+    run_tag: str,
+    r_at_10: float = 0.80,
+    recorded_at_utc: str = "2026-12-13T10:00:00+00:00",
+    entry_kind: str = "direct_run",
+) -> BenchmarkLedgerEntry:
+    return BenchmarkLedgerEntry(
+        entry_id=make_entry_id(
+            benchmark_id="erb_512k_layer_a",
+            split_id=split_id,
+            stage="layer_a",
+            rubric="retrieval",
+            run_tag=run_tag,
+            entry_kind=entry_kind,  # type: ignore[arg-type]
+        ),
+        recorded_at_utc=recorded_at_utc,
+        run_tag=run_tag,
+        entry_kind=entry_kind,  # type: ignore[arg-type]
+        source_artifact=f".cache/context_scout/benchmarks/reports/{run_tag}.json",
+        benchmark_id="erb_512k_layer_a",
+        split_id=split_id,
+        stage="layer_a",
+        rubric="retrieval",
+        r_at_10=r_at_10,
+    )
+
+
+def test_ledger_append_dedup_and_split_partitioning(tmp_path: Path) -> None:
+    """Append-only JSONL deduplicates by entry_id and partitions Markdown tables by split_id."""
+    e1 = _entry(split_id="dev50", run_tag="run_a", r_at_10=0.81)
+    e2 = _entry(
+        split_id="dev150",
+        run_tag="run_b",
+        r_at_10=0.80,
+        recorded_at_utc="2026-12-13T11:00:00+00:00",
+    )
+    jsonl_p = append_ledger_entries("erb_512k_layer_a", [e1, e2], ledger_dir=tmp_path)
+
+    # Re-appending same entry_id updates idempotently without duplicate rows; new run_tag appends
+    e1_upd = _entry(split_id="dev50", run_tag="run_a", r_at_10=0.82)
+    e3 = _entry(
+        split_id="dev50", run_tag="run_c", r_at_10=0.85, recorded_at_utc="2026-12-13T12:00:00+00:00"
+    )
+    append_ledger_entries("erb_512k_layer_a", [e1_upd, e3], ledger_dir=tmp_path)
+
+    loaded = load_ledger_entries(jsonl_p)
+    assert len(loaded) == 3
+    by_tag = {(e.split_id, e.run_tag): e for e in loaded}
+    assert by_tag[("dev50", "run_a")].r_at_10 == pytest.approx(0.82)
+    assert by_tag[("dev50", "run_c")].r_at_10 == pytest.approx(0.85)
+
+    md = (tmp_path / "erb_512k_layer_a.md").read_text(encoding="utf-8")
+    assert "## Split: `dev50` (`2` runs)" in md
+    assert "## Split: `dev150` (`1` runs)" in md
+    assert (tmp_path / "README.md").is_file()
+    rendered = render_ledger_markdown("erb_512k_layer_a", loaded)
+    assert rendered == md
+
+
+def test_ledger_rejects_host_paths_and_secrets() -> None:
+    """Validator rejects user home paths and secret patterns in source_artifact/notes."""
+    with pytest.raises(ValueError, match="Disallowed host path"):
+        BenchmarkLedgerEntry(
+            entry_id="x",
+            recorded_at_utc="2026-12-13T10:00:00+00:00",
+            run_tag="bad",
+            source_artifact="/" + "Users/alice/secret.json",
+            benchmark_id="erb_512k_layer_a",
+            split_id="dev50",
+            stage="layer_a",
+            rubric="retrieval",
+        )
+
+
+def test_matched_subset_projections_for_layer_a_and_b(tmp_path: Path) -> None:
+    """Dev-150 Layer A & B runs project matched Dev-50 and dev50_timing15 rows accurately."""
+    chunks_p = tmp_path / "layer_a_chunks_512k_dev_testrun.jsonl"
+    chunks_p.write_text(
+        "\n".join(
+            [
+                json.dumps({"query_id": "q1", "ranked_doc_ids": ["g1", "d2"]}),
+                json.dumps({"query_id": "q2", "ranked_doc_ids": ["d1", "g2"]}),
+                json.dumps({"query_id": "q_other", "ranked_doc_ids": ["d9"]}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    q_map = {
+        "q1": SimpleNamespace(gold_doc_ids=["g1"], category="basic"),
+        "q2": SimpleNamespace(gold_doc_ids=["g2"], category="semantic"),
+        "q_other": SimpleNamespace(gold_doc_ids=["g9"], category="basic"),
+    }
+    proj_a = project_erb_layer_a_dev50(
+        chunks_jsonl=chunks_p,
+        questions_by_id=q_map,
+        dev50_ids=["q1", "q2"],
+        run_tag="testrun",
+        git_sha="abc1234",
+        git_branch="feat/test",
+        git_dirty=False,
+        recorded_at_utc="2026-12-13T12:00:00+00:00",
+        repo_root=tmp_path,
+    )
+    assert proj_a is not None
+    assert proj_a.split_id == "dev50"
+    assert proj_a.entry_kind == "matched_subset_projection"
+    assert proj_a.r_at_5 == pytest.approx(1.0)
+    assert proj_a.semantic_r_at_10 == pytest.approx(1.0)
+
+    gen_p = tmp_path / "layer_b_generations_512k_dev_testrun.jsonl"
+    gen_p.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "query_id": "q1",
+                        "answer_correct": 1,
+                        "completeness": 1.0,
+                        "synthesis_mode": "live_base_gemma4_json",
+                        "prompt_chars": 24000,
+                        "prompt_tokens": 7000,
+                        "output_tokens": 500,
+                        "ttft_ms": 14000.0,
+                        "synthesis_total_ms": 50000.0,
+                        "prefill_tps": 500.0,
+                        "decode_tps": 16.0,
+                        "peak_metal_mb": 19500.0,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "query_id": "q2",
+                        "answer_correct": 0,
+                        "completeness": 0.5,
+                        "synthesis_mode": "live_base_gemma4_json",
+                        "prompt_chars": 26000,
+                        "prompt_tokens": 7500,
+                        "output_tokens": 600,
+                        "ttft_ms": 16000.0,
+                        "synthesis_total_ms": 60000.0,
+                        "prefill_tps": 480.0,
+                        "decode_tps": 16.5,
+                        "peak_metal_mb": 19600.0,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "query_id": "q_other",
+                        "answer_correct": 1,
+                        "completeness": 1.0,
+                        "synthesis_mode": "live_base_gemma4_json",
+                        "ttft_ms": 99000.0,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proj_b = project_erb_layer_b_subsets(
+        generations_jsonl=gen_p,
+        run_tag="testrun",
+        git_sha="abc1234",
+        git_branch="feat/test",
+        git_dirty=False,
+        recorded_at_utc="2026-12-13T12:00:00+00:00",
+        synthesis_model="Qwen3.8-27B-4bit",
+        dev50_ids=["q1", "q2"],
+        timing15_ids=["q1"],
+        include_dev50_projection=True,
+        repo_root=tmp_path,
+    )
+    assert len(proj_b) == 2
+    by_split = {e.split_id: e for e in proj_b}
+    assert by_split["dev50"].overall_score == pytest.approx(0.5)
+    assert by_split["dev50_timing15"].ttft_p50_ms == pytest.approx(14000.0)
+
+
+def test_official_eval_recorder_respects_env_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """record_erb_official_eval_run writes only to SCOUT_BENCHMARK_LEDGER_DIR."""
+    ledger_dir = tmp_path / "ledger"
+    monkeypatch.setenv("SCOUT_BENCHMARK_LEDGER_DIR", str(ledger_dir))
+    out_p = tmp_path / "official_eval_v2_dev50_sample.json"
+    ans_p = tmp_path / "answers_512k_dev_dev50_sample.jsonl"
+    record_erb_official_eval_run(
+        result={
+            "overall": {
+                "count": 50,
+                "overall_score": 0.78,
+                "correctness": 0.82,
+                "completeness": 0.80,
+                "doc_recall": 0.75,
+                "invalid_extra_docs_avg": 0.85,
+            }
+        },
+        output_path=out_p,
+        answers_path=ans_p,
+        rubric="onyx_2stage",
+        judge_model="Gemma-4-26B",
+    )
+    entries = load_ledger_entries(ledger_dir / "erb_512k_layer_b.jsonl")
+    assert len(entries) == 1
+    assert entries[0].split_id == "dev50"
+    assert entries[0].overall_score == pytest.approx(0.78)
