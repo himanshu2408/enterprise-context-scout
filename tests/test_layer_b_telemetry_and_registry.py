@@ -41,6 +41,28 @@ REQUIRED_TELEMETRY_KEYS = (
 )
 
 
+def _fake_mlx_lm_modules() -> dict[str, Any]:
+    """Linux-safe sys.modules stubs for mlx_lm.models.cache when mlx-lm is absent."""
+    fake_cache_mod = SimpleNamespace(
+        can_trim_prompt_cache=lambda *_a, **_kw: False,
+        trim_prompt_cache=lambda *_a, **_kw: None,
+    )
+    fake_models_mod = SimpleNamespace(cache=fake_cache_mod)
+    return {
+        "mlx_lm": SimpleNamespace(models=fake_models_mod),
+        "mlx_lm.models": fake_models_mod,
+        "mlx_lm.models.cache": fake_cache_mod,
+    }
+
+
+def _fake_kv_prefix_store() -> Any:
+    return SimpleNamespace(
+        ensure_global_static_prefix=lambda *_a, **_kw: None,
+        checkout=lambda *_a, **_kw: (None, [1, 2, 3], "cold"),
+        store=lambda *_a, **_kw: None,
+    )
+
+
 def test_model_governance_approves_gpt_oss_and_qwen35() -> None:
     """Verify ModelGovernancePolicy approves gpt-oss and Qwen3.5 MLX/vLLM IDs."""
     policy = ModelGovernancePolicy.default()
@@ -86,16 +108,11 @@ def test_stream_mlx_with_cache_records_synthesis_telemetry() -> None:
 
     fake_tok = SimpleNamespace(bos_token=None, encode=lambda s, **_kw: list(range(len(s.split()))))
     with (
+        patch.dict("sys.modules", _fake_mlx_lm_modules()),
         patch(
             "context_scout.agents.workflow_pkg.mlx_streaming_cache.get_kv_prefix_store",
-            side_effect=lambda: SimpleNamespace(
-                ensure_global_static_prefix=lambda *_a, **_kw: None,
-                checkout=lambda *_a, **_kw: (None, [1, 2, 3], "cold"),
-                store=lambda *_a, **_kw: None,
-            ),
+            side_effect=_fake_kv_prefix_store,
         ),
-        patch("mlx_lm.models.cache.can_trim_prompt_cache", return_value=False),
-        patch("mlx_lm.models.cache.trim_prompt_cache"),
     ):
         out = stream_mlx_with_cache(
             model=object(),
@@ -299,17 +316,18 @@ def test_stream_mlx_with_cache_logs_debug_when_peak_metal_query_unavailable(
             logging.DEBUG,
             logger="context_scout.agents.workflow_pkg.mlx_synthesis_telemetry",
         ),
-        patch.dict("sys.modules", {"mlx": SimpleNamespace(core=fake_mx), "mlx.core": fake_mx}),
+        patch.dict(
+            "sys.modules",
+            {
+                "mlx": SimpleNamespace(core=fake_mx),
+                "mlx.core": fake_mx,
+                **_fake_mlx_lm_modules(),
+            },
+        ),
         patch(
             "context_scout.agents.workflow_pkg.mlx_streaming_cache.get_kv_prefix_store",
-            side_effect=lambda: SimpleNamespace(
-                ensure_global_static_prefix=lambda *_a, **_kw: None,
-                checkout=lambda *_a, **_kw: (None, [1, 2, 3], "cold"),
-                store=lambda *_a, **_kw: None,
-            ),
+            side_effect=_fake_kv_prefix_store,
         ),
-        patch("mlx_lm.models.cache.can_trim_prompt_cache", return_value=False),
-        patch("mlx_lm.models.cache.trim_prompt_cache"),
     ):
         out = stream_mlx_with_cache(
             model=object(),
