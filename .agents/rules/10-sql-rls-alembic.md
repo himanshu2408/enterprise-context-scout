@@ -17,3 +17,8 @@ globs: "**/sql/**, **/alembic/**, **/src/context_scout/db/**"
    separate interactive `query_pool` from background `ingestion_pool`.
 5. **Vector Integrity:** Use `embedding_spaces` with `halfvec(D)` FP16 HNSW indexes and
    reject zero-norm `[0.0]*D` vectors at insertion time.
+6. **Managed PostgreSQL (`rolsuper = false`) Compatibility:** On Cloud SQL PG17
+   (`cloudsqlsuperuser`), guard `LEAKPROOF` DDL and cross-role `ALTER ROLE` statements
+   behind `pg_roles.rolsuper` checks (keeping strict enforcement on self-hosted superuser
+   PG17), and verify IAM principals (`*@*.iam`) inherit `NOBYPASSRLS` table privileges
+   via `scout_app_user` with `rolsuper = false` and `rolbypassrls = false`.
