@@ -70,6 +70,7 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_gemini_executor.py": 8,
     "tests/test_enterprise_baseline_ledger.py": 8,
     "tests/test_auth_fail_closed_hmac.py": 8,
+    "tests/test_benchmark_run_ledger.py": 6,
     "tests/test_m1_03_gcs_embedder_halfvec.py": 8,
     "tests/test_cost_governance.py": 8,
     "tests/test_m4_security.py": 8,

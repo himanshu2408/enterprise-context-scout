@@ -242,9 +242,30 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional BYO base model ID for benchmark synthesis (sets SCOUT_BENCH_BASE_MODEL_ID)",
     )
+    parser.add_argument(
+        "--pr",
+        default=None,
+        help="Optional PR/MR label for the benchmark ledger (sets SCOUT_BENCH_PR)",
+    )
+    parser.add_argument(
+        "--why",
+        default=None,
+        help="Optional 1-line summary of what changed and why (sets SCOUT_BENCH_WHY)",
+    )
+    parser.add_argument(
+        "--verdict",
+        default=None,
+        help="Optional verdict tag (e.g. BASELINE, PROMOTED, PASS_GATE, HOLD_GATE, REJECTED)",
+    )
     args = parser.parse_args(argv)
     if args.base_model_id:
         os.environ["SCOUT_BENCH_BASE_MODEL_ID"] = str(args.base_model_id).strip()
+    if args.pr:
+        os.environ["SCOUT_BENCH_PR"] = str(args.pr).strip()
+    if args.why:
+        os.environ["SCOUT_BENCH_WHY"] = str(args.why).strip()
+    if args.verdict:
+        os.environ["SCOUT_BENCH_VERDICT"] = str(args.verdict).strip()
 
     if args.stage == "mps-probe":
         print(json.dumps(_cmd_mps_probe(), indent=2))
