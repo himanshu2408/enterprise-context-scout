@@ -675,6 +675,7 @@ class CachedLayerAEntry:
     doc_scores: dict[str, float]
     chunks: list[DocChunkRecord]
     multi_doc_mode: bool = False
+    layer_a_retrieval_ms: float = 0.0
 
 
 def serialize_doc_chunk(chunk: DocChunkRecord) -> dict[str, Any]:
@@ -800,6 +801,7 @@ def load_layer_a_retrieval_cache(
             doc_scores=doc_scores,
             chunks=visible_chunks,
             multi_doc_mode=bool(rec.get("multi_doc_mode", False)),
+            layer_a_retrieval_ms=float(rec.get("layer_a_retrieval_ms", 0.0) or 0.0),
         )
     return out
 
@@ -1057,3 +1059,33 @@ def build_bench_reranker() -> Any:
             stage2_top_n=int(top_n_raw) if top_n_raw.isdigit() else DEFAULT_STAGE2_TOP_N,
         )
     return stage1
+
+
+def build_layer_b_telemetry_fields(
+    *,
+    cached_entry: CachedLayerAEntry | None,
+    fallback_model_id: str | None = None,
+) -> dict[str, Any]:
+    """Builds the 11 per-query Layer B timing and Metal memory telemetry fields."""
+    from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
+        get_mlx_synthesis_telemetry,
+    )
+
+    telem = get_mlx_synthesis_telemetry()
+    layer_a_ms = (
+        round(float(cached_entry.layer_a_retrieval_ms), 3) if cached_entry is not None else 0.0
+    )
+    synth_ms = round(float(telem["synthesis_total_ms"]), 3)
+    return {
+        "layer_a_retrieval_ms": layer_a_ms,
+        "prompt_chars": int(telem["prompt_chars"]),
+        "prompt_tokens": int(telem["prompt_tokens"]),
+        "output_tokens": int(telem["output_tokens"]),
+        "ttft_ms": float(telem["ttft_ms"]),
+        "prefill_tps": float(telem["prefill_tps"]),
+        "decode_tps": float(telem["decode_tps"]),
+        "synthesis_total_ms": synth_ms,
+        "e2e_estimated_ms": round(layer_a_ms + synth_ms, 3),
+        "model_id": str(telem["model_id"] or fallback_model_id or ""),
+        "peak_metal_mb": float(telem["peak_metal_mb"]),
+    }

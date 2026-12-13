@@ -8,10 +8,10 @@ import threading
 from collections import OrderedDict
 from typing import Any, Final
 
+from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import run_timed_mlx_stream
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     _STREAM_CONTEXT,
     SpeedTier,
-    StreamingThoughtFilter,
     TenantKVCacheKey,
     _strip_gemma4_thought_blocks,
     build_tenant_kv_cache_key,
@@ -161,11 +161,6 @@ def _encode_tokens(tokenizer: Any, text: str) -> list[int]:
         return list(tokenizer.encode(text))
 
 
-def _emit(cb: Any, delta: str, model_id: str, tier: SpeedTier, idx: int) -> None:
-    msg = {"event_type": "token_delta", "delta": delta, "model_id": model_id}
-    cb({**msg, "speed_tier": tier, "token_index": idx})
-
-
 def stream_mlx_with_cache(
     *,
     model: Any,
@@ -217,19 +212,18 @@ def stream_mlx_with_cache(
         kw["prompt_cache"] = pcache
     if sampler is not None:
         kw["sampler"] = sampler
-    try:
-        gen = stream_generate_fn(model, tokenizer, **kw)
-    except TypeError:
-        gen = stream_generate_fn(model, tokenizer, prompt=formatted_prompt, max_tokens=max_tokens)
-    raw, tf, idx = [], StreamingThoughtFilter(), 0
-    for resp in gen:
-        if piece := getattr(resp, "text", str(resp)):
-            raw.append(piece)
-            if cb is not None and (vis := tf.feed(piece)):
-                idx += 1
-                _emit(cb, vis, mlx_model_id, tier, idx)
-    if cb is not None and (tail := tf.flush()):
-        _emit(cb, tail, mlx_model_id, tier, idx + 1)
+    raw = run_timed_mlx_stream(
+        stream_generate_fn=stream_generate_fn,
+        model=model,
+        tokenizer=tokenizer,
+        kw=kw,
+        formatted_prompt=formatted_prompt,
+        max_tokens=max_tokens,
+        mlx_model_id=mlx_model_id,
+        full_toks=full_toks,
+        cb=cb,
+        tier=tier,
+    )
     if key is not None and full_toks and pcache is not None and can_trim_prompt_cache(pcache):
         if (clen := int(getattr(pcache[0], "offset", len(full_toks)))) > len(full_toks):
             trim_prompt_cache(pcache, clen - len(full_toks))
