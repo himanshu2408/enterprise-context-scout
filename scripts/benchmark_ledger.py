@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,467 @@ def _pct(vals: list[float], q: float) -> float | None:
         return None
     s = sorted(vals)
     return round(float(s[int(q * (len(s) - 1))]), 2)
+
+
+_HIST_RULES: tuple[tuple[str, str, str, bool, str, str, str, str], ...] = (
+    # (prefix_or_substr, sha, branch, dirty, git_tag, pr_or_mr, verdict, what_and_why)
+    (
+        "unseen_repo_ab_report",
+        "43b1c463",
+        "main",
+        False,
+        "v1.0.0",
+        "PR #54",
+        "PROMOTED",
+        "30-PR unseen httpx/click A/B (File & Symbol Recall@5 30/30, 81.96% token savings)",
+    ),
+    (
+        "polyglot_unseen_v2_benchmark",
+        "43b1c463",
+        "main",
+        False,
+        "v1.0.0",
+        "PR #54",
+        "PROMOTED",
+        "50-repo polyglot scale (Recall@5 59/60 = 98.33%, 92.66% token savings)",
+    ),
+    (
+        "data_engineering_scout_benchmark",
+        "43b1c463",
+        "main",
+        False,
+        "v1.0.0",
+        "PR #54",
+        "PROMOTED",
+        "Data engineering holdout (Recall@5 37/40 = 92.50%, 99.81% token savings)",
+    ),
+    (
+        "m6_eval_report",
+        "fb086003",
+        "main",
+        False,
+        "v1.1.1",
+        "PR #86",
+        "PROMOTED",
+        "PG17 6-gate eval (Sufficiency 100%, Recall@5 100%, RBAC 22/22, PI 22/22)",
+    ),
+    (
+        "m7_qlora_benchmark_report",
+        "fb086003",
+        "main",
+        False,
+        "v1.1.1",
+        "PR #86",
+        "PROMOTED",
+        "Empirical Metal GPU M7 rsLoRA (schema 100%, Recall@5 100%, 67.67 tok/s)",
+    ),
+    (
+        "enterprise_wiki_10k_qualification",
+        "dca56044",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #90",
+        "PROMOTED",
+        "10K Enterprise Wiki (noise 12/12, v3 27/27, conflict 10/10, RBAC 12/12)",
+    ),
+    (
+        "tier1a_optb_dev50",
+        "3d7a11ed",
+        "feat/tier1a-zero-reindex",
+        True,
+        "v1.1.1+",
+        "Tier-1A WIP",
+        "PASS_GATE",
+        "Option B Hop-2 HyDE lexical anchor + min_rrf + Qwen3.8 helper (0 fail, 87.70% R@20)",
+    ),
+    (
+        "tier1a_optb_dev150",
+        "3d7a11ed",
+        "feat/tier1a-zero-reindex",
+        True,
+        "v1.1.1+",
+        "Tier-1A WIP",
+        "HOLD_GATE",
+        "Option B Dev-150 Layer A (78.43% R@10, 0 fail; held -2.07pp vs 80.50% PR-B gate)",
+    ),
+    (
+        "tier1a_dev50",
+        "3d7a11ed",
+        "feat/tier1a-zero-reindex",
+        True,
+        "v1.1.1+",
+        "Tier-1A WIP",
+        "PASS_GATE",
+        "Dynamic context pruning (26k/38k/46k) + 1-hop; +4.0pp corr & 2.53x faster TTFT",
+    ),
+    (
+        "tier1a_dev150",
+        "3d7a11ed",
+        "feat/tier1a-zero-reindex",
+        True,
+        "v1.1.1+",
+        "Tier-1A WIP",
+        "HOLD_GATE",
+        "Initial Tier-1A Dev-150 Layer A; paused (-2.78pp vs 80.50% gate) on Hop-2 HyDE loss",
+    ),
+    (
+        "timing_anchor_15",
+        "65574188",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #135",
+        "BASELINE",
+        "15-query Dev-50 MLX latency/TTFT/tok-per-sec timing anchor baseline",
+    ),
+    (
+        "qwen35_a3b",
+        "65574188",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #135",
+        "REJECTED",
+        "Dev-50 fast MoE shootout on pipeshub_v1 -> NO-GO (-8.56pp Stage-0 vs Qwen3.8-27B)",
+    ),
+    (
+        "gpt_oss_20b",
+        "65574188",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #135",
+        "REJECTED",
+        "Dev-50 fast MoE shootout on pipeshub_v1 -> NO-GO (-21.46pp Stage-0 vs Qwen3.8-27B)",
+    ),
+    (
+        "prd_",
+        "46d72880",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #131 (PR-D)",
+        "PROMOTED",
+        "PR-D ECS-307 same-entity supersession, Ubuntu CI & post-GA scorecard sync",
+    ),
+    (
+        "prc_",
+        "1c7d3ba2",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #130 (PR-C)",
+        "PROMOTED",
+        "PR-C multi-doc promotion, hit-ordinal hydration & metadata timestamps",
+    ),
+    (
+        "prb_dev150_fts_only_v5",
+        "def72c29",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #129 (PR-B)",
+        "PROMOTED",
+        "PR-B Quorum Anchor-Conjunction FTS + 0030 LEAKPROOF arrayoverlap (HEAD winner)",
+    ),
+    (
+        "prb_dev150_fts_only",
+        "def72c29",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #129 (PR-B)",
+        "ABLATION",
+        "PR-B Quorum Anchor-Conjunction PG17 FTS ablation iteration",
+    ),
+    (
+        "prb_dev150_qwen3_rr_06b",
+        "def72c29",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #129 (PR-B)",
+        "ABLATION",
+        "PR-B 4-bit MLX Qwen3-Reranker-0.6B cascade trial (v1 prompt bug -> v2 fixed)",
+    ),
+    (
+        "pra_dev150_26b_gap",
+        "423dfbac",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #128 (PR-A)",
+        "PROMOTED",
+        "PR-A stateless KV bypass & 26B gap-planner routing (+2.13pp vs E4B)",
+    ),
+    (
+        "pra_dev150_",
+        "423dfbac",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #128 (PR-A)",
+        "ABLATION",
+        "PR-A lazy mlx_lm init, stateless KV bypass & E4B gap-planner check",
+    ),
+    (
+        "v120_final_",
+        "57b09284",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #126/#127",
+        "SEALED_HOLDOUT",
+        "Frozen 57b09284 post-PR-5 SSE/KV-cache $0 qualification (blind Test-350 / MH)",
+    ),
+    (
+        "pr6_",
+        "57b09284",
+        "feat/pr6-metadata-prefix",
+        False,
+        "v1.1.1+",
+        "PR-6 (exp)",
+        "ABLATION",
+        "Experimental metadata-prefix & entity-graph branch vs no-LLM restore check",
+    ),
+    (
+        "pr4_v2_",
+        "9ccfd40f",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #125 (PR-4)",
+        "PROMOTED",
+        "PR-4 adaptive 14-doc synthesis, fuzzy citation repair & suffix JSON repair",
+    ),
+    (
+        "pr4_",
+        "9ccfd40f",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #125 (PR-4)",
+        "ABLATION",
+        "PR-4 adaptive synthesis initial iteration before v2 citation repair",
+    ),
+    (
+        "pr3_dev150_v4",
+        "67ee397c",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #124 (PR-3)",
+        "PROMOTED",
+        "PR-3 confidence-gated selective multi-hop & typed PG17 RLS search tools (v4)",
+    ),
+    (
+        "pr3_dev150_",
+        "67ee397c",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #124 (PR-3)",
+        "ABLATION",
+        "PR-3 selective multi-hop ablation iterations",
+    ),
+    (
+        "pr2_dev150_",
+        "2ad63e73",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #123 (PR-2)",
+        "ABLATION",
+        "PR-2 Pool-200 diversity/pinning & rerank pool cap sweep (96/128/180)",
+    ),
+    (
+        "pr1_head_dev150",
+        "33ea9a2c",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #122 (PR-1)",
+        "BASELINE",
+        "PR-1 Onyx 2-stage evaluator parity, bench_db pooling & citation/JSON floor fixes",
+    ),
+    (
+        "pipeshub_v1_gemma4",
+        "e83d14eb",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #104",
+        "ABLATION",
+        "Gemma-4-26B-A4B (3.8B active) synthesis comparison on pipeshub_v1 cache",
+    ),
+    (
+        "pipeshub_v1",
+        "e83d14eb",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #104",
+        "PROMOTED",
+        "Source-modality routing, stratified rerank pool & adaptive hydration",
+    ),
+    (
+        "ablate_",
+        "e83d14eb",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #104",
+        "ABLATION",
+        "LLM vs no-LLM gap-planner & gate ablation on 512k Dev-50/150",
+    ),
+    (
+        "devfull_concise",
+        "e83d14eb",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #104",
+        "ABLATION",
+        "Concise synthesis prompt ablation on ablate_nollm_devfull Layer A cache",
+    ),
+    (
+        "nollm_gatefix",
+        "e83d14eb",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #104",
+        "ABLATION",
+        "No-LLM confidence gate fix check on blind Test-350",
+    ),
+    (
+        "fulldoc_v4",
+        "5965a817",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #102",
+        "PROMOTED",
+        "Full-document envelope hydration + Qwen3.8-27B-4bit BYO & Gemma-4 judge",
+    ),
+    (
+        "pr91_iter1",
+        "473e4567",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #101",
+        "REJECTED",
+        "Initial bounded-LLM agentic iteration (0% recall bug before GIN fix)",
+    ),
+    (
+        "pr91_",
+        "473e4567",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #101",
+        "ABLATION",
+        "Bounded-LLM AgenticDocRetriever + MATERIALIZED GIN scan limit=3000",
+    ),
+    (
+        "mapreduce_",
+        "473e4567",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #101",
+        "ABLATION",
+        "Map-reduce vs full-doc synthesis & retrieval ablations on Dev-50",
+    ),
+    (
+        "pr3_rslora",
+        "dca56044",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #90",
+        "REJECTED",
+        "54-row prose rsLoRA+DPO; quarantined due to -10.0pp MultiHopRAG OOD drop",
+    ),
+    (
+        "pr2_agentic",
+        "371d9a25",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #89",
+        "PROMOTED",
+        "Tier-1 deterministic AgenticDocRetriever multi-hop recall + Onyx exporter",
+    ),
+    (
+        "zeroshot",
+        "9743c69c",
+        "main",
+        False,
+        "v1.1.1+",
+        "PR #88",
+        "BASELINE",
+        "512k (2.1M-chunk) zero-shot HNSW-only baseline before LEAKPROOF FTS",
+    ),
+)
+
+
+def _resolve_historical_provenance(run_tag: str, iso_ts: str) -> dict[str, Any]:
+    low = run_tag.lower()
+    for pat, sha, branch, dirty, tag, pr, verdict, why in _HIST_RULES:
+        if pat in low:
+            eff_verdict = "PASS_GATE" if (pat == "v120_final_" and "mh40" in low) else verdict
+            return {
+                "git_sha": sha,
+                "git_branch": branch,
+                "git_dirty": dirty,
+                "git_tag": tag,
+                "pr_or_mr": pr,
+                "verdict": eff_verdict,
+                "what_and_why": why,
+            }
+    if low in {"dev", "test"} or "stage0" in low or low.startswith("layer_b_512k_"):
+        return {
+            "git_sha": "9743c69c",
+            "git_branch": "main",
+            "git_dirty": False,
+            "git_tag": "v1.1.1+",
+            "pr_or_mr": "PR #88",
+            "verdict": "BASELINE",
+            "what_and_why": "512k (2.1M-chunk) PG17 LEAKPROOF FTS + HNSW Stage-0 baseline",
+        }
+    try:
+        out = subprocess.check_output(
+            ["git", "log", "-1", f"--until={iso_ts}", "--format=%h|%s", "HEAD"],
+            cwd=REPO_ROOT,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if "|" in out:
+            sha, subj = out.split("|", 1)
+            pr_m = re.search(r"\(#(\d+)\)", subj)
+            return {
+                "git_sha": sha[:8],
+                "git_branch": "main",
+                "git_dirty": False,
+                "git_tag": "v1.1.1+",
+                "pr_or_mr": f"PR #{pr_m.group(1)}" if pr_m else "main",
+                "verdict": None,
+                "what_and_why": subj[:120],
+            }
+    except Exception:
+        pass
+    return {
+        "git_sha": "unknown",
+        "git_branch": "unknown",
+        "git_dirty": False,
+        "git_tag": None,
+        "pr_or_mr": None,
+        "verdict": None,
+        "what_and_why": None,
+    }
 
 
 def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
@@ -76,6 +539,16 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
         fail = d.get("agentic_failure_counts") or {}
         rr = "Qwen3-Reranker-0.6B" if "qwen3_rr_06b" in tag else "BAAI/bge-reranker-v2-m3"
         ts = _mtime_utc(p)
+        prov = _resolve_historical_provenance(tag, ts)
+        helper_m = (
+            "mlx-community/Qwen3.8-27B-4bit"
+            if "tier1a_optb" in tag
+            else (
+                "mlx-community/gemma-4-e4b-it-4bit"
+                if "e4b" in tag
+                else ("mlx-community/gemma-4-26b-a4b-it-4bit" if d.get("use_agentic_llm") else None)
+            )
+        )
         la_entries.append(
             BenchmarkLedgerEntry(
                 entry_id=make_entry_id(
@@ -87,6 +560,13 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                     entry_kind="direct_run",
                 ),
                 recorded_at_utc=ts,
+                git_sha=prov["git_sha"],
+                git_branch=prov["git_branch"],
+                git_dirty=prov["git_dirty"],
+                git_tag=prov["git_tag"],
+                pr_or_mr=prov["pr_or_mr"],
+                verdict=prov["verdict"],
+                what_and_why=prov["what_and_why"],
                 run_tag=tag,
                 entry_kind="direct_run",
                 is_blind_holdout=(split_id == "test350_blind"),
@@ -101,6 +581,7 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                 embedder_model="google/embeddinggemma-2",
                 reranker_config=rr,
                 agentic_retriever=bool(d.get("use_agentic_retriever")),
+                agentic_helper_model=helper_m,
                 r_at_5=ov.get("doc_recall_at_5"),
                 r_at_10=ov.get("doc_recall_at_10"),
                 r_at_20=ov.get("doc_recall_at_20"),
@@ -125,12 +606,17 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                 questions_by_id=q_by_id,
                 dev50_ids=dev50_ids,
                 run_tag=tag,
-                git_sha="hist",
-                git_branch="hist",
-                git_dirty=False,
+                git_sha=prov["git_sha"],
+                git_branch=prov["git_branch"],
+                git_dirty=prov["git_dirty"],
+                git_tag=prov["git_tag"],
+                pr_or_mr=prov["pr_or_mr"],
+                verdict=prov["verdict"],
+                what_and_why=prov["what_and_why"],
                 recorded_at_utc=ts,
                 manifest_sha256=d.get("manifest_sha256"),
                 reranker_config=rr,
+                agentic_helper_model=helper_m,
                 repo_root=REPO_ROOT,
             ):
                 la_entries.append(proj)
@@ -167,6 +653,7 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                 else ("Gemma-4-26B-A4B" if "gemma4" in tag else None)
             )
         ts = _mtime_utc(p)
+        prov = _resolve_historical_provenance(tag, ts)
         eff_split = "dev50_timing15" if "timing_anchor_15" in tag else split_id
         lb_entries.append(
             BenchmarkLedgerEntry(
@@ -179,6 +666,13 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                     entry_kind="direct_run",
                 ),
                 recorded_at_utc=ts,
+                git_sha=prov["git_sha"],
+                git_branch=prov["git_branch"],
+                git_dirty=prov["git_dirty"],
+                git_tag=prov["git_tag"],
+                pr_or_mr=prov["pr_or_mr"],
+                verdict=prov["verdict"],
+                what_and_why=prov["what_and_why"],
                 run_tag=tag,
                 entry_kind="direct_run",
                 is_blind_holdout=(eff_split == "test350_blind"),
@@ -215,9 +709,13 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                 project_erb_layer_b_subsets(
                     generations_jsonl=gen_p,
                     run_tag=tag,
-                    git_sha="hist",
-                    git_branch="hist",
-                    git_dirty=False,
+                    git_sha=prov["git_sha"],
+                    git_branch=prov["git_branch"],
+                    git_dirty=prov["git_dirty"],
+                    git_tag=prov["git_tag"],
+                    pr_or_mr=prov["pr_or_mr"],
+                    verdict=prov["verdict"],
+                    what_and_why=prov["what_and_why"],
                     recorded_at_utc=ts,
                     synthesis_model=synth_model,
                     layer_a_cache_tag=d.get("layer_a_cache_tag"),
@@ -227,6 +725,7 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                     repo_root=REPO_ROOT,
                 )
             )
+    lb_by_tag = {e.run_tag: e for e in lb_entries if e.entry_kind == "direct_run"}
     for p in sorted(rep_dir.glob("official_*.json")):
         d = json.loads(p.read_text(encoding="utf-8"))
         ov = d.get("overall") or {}
@@ -249,6 +748,32 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
             split_id = "dev150"
         rubric: Any = "onyx_2stage" if "onyx" in p.name else "compact"
         tag = p.stem.removeprefix("official_eval_v2_").removeprefix("official_")
+        ts = _mtime_utc(p)
+        prov = _resolve_historical_provenance(tag, ts)
+        cand_tag = (
+            Path(str(d.get("answers_file") or ""))
+            .stem.removeprefix("answers_512k_dev_dev50_")
+            .removeprefix("answers_512k_dev_")
+            .removeprefix("answers_512k_test_")
+        )
+        comp = lb_by_tag.get(cand_tag)
+        inferred_synth = (
+            comp.synthesis_model
+            if comp and comp.synthesis_model
+            else (
+                "Qwen3.8-27B-4bit"
+                if "qwen38" in cand_tag or "v120_final" in cand_tag or "prc_" in cand_tag
+                else (
+                    "Qwen3.5-35B-A3B-4bit"
+                    if "qwen35" in cand_tag
+                    else (
+                        "gpt-oss-20b-MXFP4-Q8"
+                        if "gpt_oss" in cand_tag
+                        else ("Gemma-4-26B-A4B" if "gemma4" in cand_tag else None)
+                    )
+                )
+            )
+        )
         lb_entries.append(
             BenchmarkLedgerEntry(
                 entry_id=make_entry_id(
@@ -259,7 +784,14 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                     run_tag=tag,
                     entry_kind="direct_run",
                 ),
-                recorded_at_utc=_mtime_utc(p),
+                recorded_at_utc=ts,
+                git_sha=prov["git_sha"],
+                git_branch=prov["git_branch"],
+                git_dirty=prov["git_dirty"],
+                git_tag=prov["git_tag"],
+                pr_or_mr=prov["pr_or_mr"],
+                verdict=prov["verdict"],
+                what_and_why=prov["what_and_why"],
                 run_tag=tag,
                 entry_kind="direct_run",
                 is_blind_holdout=(split_id == "test350_blind"),
@@ -269,7 +801,9 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                 stage="layer_b_official",
                 rubric=rubric,
                 total_queries=n or None,
+                synthesis_model=inferred_synth,
                 judge_model=str(d.get("judge_model_id") or "Gemma-4-26B-A4B"),
+                layer_a_cache_tag=comp.layer_a_cache_tag if comp else None,
                 overall_score=ov.get("overall_score"),
                 correctness=ov.get("correctness")
                 if ov.get("correctness") is not None
@@ -303,6 +837,24 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
             .replace("_official_eval_compact", "")
             .replace("_official_eval", "")
         )
+        ts = _mtime_utc(p)
+        prov = _resolve_historical_provenance(tag, ts)
+        la_path = mh_rep_dir / f"multihop_{tag}_layer_a.json"
+        if not la_path.is_file() and tag == "prd_mh_dev40_qwen38":
+            la_path = mh_rep_dir / "multihop_prc_mh_dev40_qwen38_layer_a.json"
+        la_ov = (
+            (json.loads(la_path.read_text(encoding="utf-8")).get("overall") or {})
+            if la_path.is_file()
+            else {}
+        )
+        synth_m = (
+            "Qwen3.8-27B-4bit"
+            if any(
+                k in tag
+                for k in ("qwen38", "fulldoc_v4", "pipeshub_v1", "v120_final", "prc_", "prd_")
+            )
+            else "Gemma-4-26B-A4B"
+        )
         mh_entries.append(
             BenchmarkLedgerEntry(
                 entry_id=make_entry_id(
@@ -313,7 +865,14 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
                     run_tag=tag,
                     entry_kind="direct_run",
                 ),
-                recorded_at_utc=_mtime_utc(p),
+                recorded_at_utc=ts,
+                git_sha=prov["git_sha"],
+                git_branch=prov["git_branch"],
+                git_dirty=prov["git_dirty"],
+                git_tag=prov["git_tag"],
+                pr_or_mr=prov["pr_or_mr"],
+                verdict=prov["verdict"],
+                what_and_why=prov["what_and_why"],
                 run_tag=tag,
                 entry_kind="direct_run",
                 is_blind_holdout=(split_id == "mh_160_blind"),
@@ -323,7 +882,11 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
                 stage="e2e",
                 rubric=rubric,
                 total_queries=n or None,
+                synthesis_model=synth_m,
                 judge_model=str(d.get("judge_model_id") or "") or None,
+                lora_enabled=("rslora" in tag),
+                r_at_10=la_ov.get("doc_recall_at_10"),
+                r_at_20=la_ov.get("doc_recall_at_20"),
                 overall_score=ov.get("overall_score"),
                 correctness=ov.get("correctness")
                 if ov.get("correctness") is not None
@@ -333,6 +896,7 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
                 else ov.get("answer_completeness"),
                 cited_doc_recall=ov.get("doc_recall"),
                 invalid_extra_docs=ov.get("invalid_extra_docs_avg"),
+                acl_leaks=la_ov.get("cross_tenant_or_acl_leaks"),
                 fallbacks=ov.get("extractive_fallbacks"),
             )
         )
@@ -375,6 +939,8 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
     for split_id, fname, notes in suite_specs:
         p = reports_dir / fname
         if p.is_file():
+            ts = _mtime_utc(p)
+            prov = _resolve_historical_provenance(p.stem, ts)
             suite_entries.append(
                 BenchmarkLedgerEntry(
                     entry_id=make_entry_id(
@@ -385,7 +951,14 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
                         run_tag=p.stem,
                         entry_kind="direct_run",
                     ),
-                    recorded_at_utc=_mtime_utc(p),
+                    recorded_at_utc=ts,
+                    git_sha=prov["git_sha"],
+                    git_branch=prov["git_branch"],
+                    git_dirty=prov["git_dirty"],
+                    git_tag=prov["git_tag"],
+                    pr_or_mr=prov["pr_or_mr"],
+                    verdict=prov["verdict"],
+                    what_and_why=prov["what_and_why"] or notes,
                     run_tag=p.stem,
                     source_artifact=repo_relative_artifact(p, REPO_ROOT),
                     benchmark_id="core_and_domain_suites",
@@ -408,12 +981,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     bf.add_argument("--reports-dir", type=Path, default=REPO_ROOT / "reports")
     bf.add_argument("--ledger-dir", type=Path, default=REPO_ROOT / "reports" / "benchmarks")
+    bf.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Clear existing ledger JSONL files before backfilling cleanly.",
+    )
 
     sm = sub.add_parser("summary", help="Print entry counts per ledger and split.")
     sm.add_argument("--ledger-dir", type=Path, default=REPO_ROOT / "reports" / "benchmarks")
     args = parser.parse_args(argv)
 
     if args.cmd == "backfill":
+        if args.rebuild:
+            for fam in LEDGER_FILES:
+                jf = args.ledger_dir / f"{fam}.jsonl"
+                if jf.is_file():
+                    jf.unlink()
         _backfill_erb(args.cache_dir, args.ledger_dir)
         _backfill_multihop_and_suites(args.cache_dir, args.reports_dir, args.ledger_dir)
         print(f"[LEDGER] Backfilled ledgers into {args.ledger_dir}")

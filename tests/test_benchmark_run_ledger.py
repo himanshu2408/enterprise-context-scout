@@ -17,6 +17,7 @@ from context_scout.evals.benchmark_run_ledger import (
     project_erb_layer_b_subsets,
     record_erb_official_eval_run,
     render_ledger_markdown,
+    should_auto_record_to_ledger,
 )
 
 
@@ -51,7 +52,15 @@ def _entry(
 
 def test_ledger_append_dedup_and_split_partitioning(tmp_path: Path) -> None:
     """Append-only JSONL deduplicates by entry_id and partitions Markdown tables by split_id."""
-    e1 = _entry(split_id="dev50", run_tag="run_a", r_at_10=0.81)
+    e1 = _entry(split_id="dev50", run_tag="run_a", r_at_10=0.81).model_copy(
+        update={
+            "git_sha": "def72c29",
+            "git_tag": "v1.1.1+",
+            "pr_or_mr": "PR #129",
+            "verdict": "PROMOTED",
+            "what_and_why": "Quorum FTS test",
+        }
+    )
     e2 = _entry(
         split_id="dev150",
         run_tag="run_b",
@@ -61,7 +70,7 @@ def test_ledger_append_dedup_and_split_partitioning(tmp_path: Path) -> None:
     jsonl_p = append_ledger_entries("erb_512k_layer_a", [e1, e2], ledger_dir=tmp_path)
 
     # Re-appending same entry_id updates idempotently without duplicate rows; new run_tag appends
-    e1_upd = _entry(split_id="dev50", run_tag="run_a", r_at_10=0.82)
+    e1_upd = e1.model_copy(update={"r_at_10": 0.82})
     e3 = _entry(
         split_id="dev50", run_tag="run_c", r_at_10=0.85, recorded_at_utc="2026-12-13T12:00:00+00:00"
     )
@@ -76,9 +85,38 @@ def test_ledger_append_dedup_and_split_partitioning(tmp_path: Path) -> None:
     md = (tmp_path / "erb_512k_layer_a.md").read_text(encoding="utf-8")
     assert "## Split: `dev50` (`2` runs)" in md
     assert "## Split: `dev150` (`1` runs)" in md
+    assert "Date (UTC)" in md
+    assert "Git / PR / Tag" in md
+    assert "Verdict" in md
+    assert "What Changed & Why" in md
+    assert "2026-12-13 10:00Z" in md
+    assert "`def72c29` · PR #129 · `v1.1.1+`" in md
+    assert "`PROMOTED`" in md
+    assert "Quorum FTS test" in md
     assert (tmp_path / "README.md").is_file()
     rendered = render_ledger_markdown("erb_512k_layer_a", loaded)
     assert rendered == md
+
+    lb_md = render_ledger_markdown(
+        "erb_512k_layer_b",
+        [
+            BenchmarkLedgerEntry(
+                entry_id="lb:1",
+                recorded_at_utc="2026-12-13T10:00:00+00:00",
+                run_tag="lb_a",
+                source_artifact="reports/lb.json",
+                benchmark_id="erb_512k_layer_b",
+                split_id="dev50",
+                stage="layer_b_stage0",
+                rubric="stage0_fact",
+                layer_a_cache_tag="tier1a_dev50",
+                verdict="PASS_GATE",
+                what_and_why="Dynamic pruning check",
+            )
+        ],
+    )
+    assert "LA Cache" in lb_md
+    assert "`tier1a_dev50`" in lb_md
 
 
 def test_ledger_rejects_host_paths_and_secrets() -> None:
@@ -229,3 +267,28 @@ def test_official_eval_recorder_respects_env_dir(
     assert len(entries) == 1
     assert entries[0].split_id == "dev50"
     assert entries[0].overall_score == pytest.approx(0.78)
+
+
+def test_auto_record_skips_pytest_tmp_runs_without_explicit_ledger_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEV-0 regression: pytest runs must never contaminate tracked reports/benchmarks/."""
+    monkeypatch.delenv("SCOUT_BENCHMARK_LEDGER_DIR", raising=False)
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST", "tests/test_layer_b_telemetry_and_registry.py::test_x"
+    )
+    out_p = tmp_path / "official_eval_v2_telem_test.json"
+    ans_p = tmp_path / "answers_512k_dev_telem_test.jsonl"
+    assert should_auto_record_to_ledger(out_p, explicit_ledger_dir=None) is False
+    # Calling recorder under PYTEST_CURRENT_TEST with no explicit ledger dir is a safe no-op.
+    record_erb_official_eval_run(
+        result={"overall": {"count": 1, "overall_score": 1.0, "correctness": 1.0}},
+        output_path=out_p,
+        answers_path=ans_p,
+        rubric="compact",
+        judge_model="Gemma-4-26B",
+    )
+    # Explicit SCOUT_BENCHMARK_LEDGER_DIR still enables recording.
+    explicit_dir = tmp_path / "explicit_ledger"
+    monkeypatch.setenv("SCOUT_BENCHMARK_LEDGER_DIR", str(explicit_dir))
+    assert should_auto_record_to_ledger(out_p, explicit_ledger_dir=None) is True

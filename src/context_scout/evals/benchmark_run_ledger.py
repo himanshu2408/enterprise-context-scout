@@ -61,6 +61,10 @@ class BenchmarkLedgerEntry(BaseModel):
     git_sha: str = "unknown"
     git_branch: str = "unknown"
     git_dirty: bool = False
+    git_tag: str | None = None
+    pr_or_mr: str | None = None
+    verdict: str | None = None
+    what_and_why: str | None = None
     run_tag: str
     entry_kind: EntryKind = "direct_run"
     is_blind_holdout: bool = False
@@ -116,7 +120,7 @@ class BenchmarkLedgerEntry(BaseModel):
     peak_metal_mb: float | None = None
     notes: str | None = None
 
-    @field_validator("source_artifact", "notes")
+    @field_validator("source_artifact", "notes", "pr_or_mr", "what_and_why")
     @classmethod
     def _reject_host_paths_and_secrets(cls, v: str | None) -> str | None:
         if v is None:
@@ -159,7 +163,10 @@ def get_git_provenance(repo_root: Path | None = None) -> tuple[str, str, bool]:
     cwd = repo_root or Path(__file__).resolve().parents[3]
     try:
         sha = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=cwd, text=True, stderr=subprocess.DEVNULL
+            ["git", "rev-parse", "--short=8", "HEAD"],
+            cwd=cwd,
+            text=True,
+            stderr=subprocess.DEVNULL,
         ).strip()
         branch = subprocess.check_output(
             ["git", "branch", "--show-current"], cwd=cwd, text=True, stderr=subprocess.DEVNULL
@@ -173,6 +180,99 @@ def get_git_provenance(repo_root: Path | None = None) -> tuple[str, str, bool]:
     except Exception as exc:
         logger.debug("Git provenance lookup skipped (%s): %s", type(exc).__name__, exc)
         return "unknown", "unknown", False
+
+
+def should_auto_record_to_ledger(
+    artifact_path: Path,
+    explicit_ledger_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> bool:
+    """Blocks pytest tmp runs from writing into tracked reports/benchmarks/ unless explicit."""
+    if (
+        explicit_ledger_dir is not None
+        or (os.environ.get("SCOUT_BENCHMARK_LEDGER_DIR") or "").strip()
+    ):
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    root = (repo_root or Path(__file__).resolve().parents[3]).resolve()
+    try:
+        artifact_path.resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_live_run_provenance(repo_root: Path | None = None) -> dict[str, Any]:
+    """Resolves git sha/branch/dirty/tag plus PR/MR, verdict, and why from git & env."""
+    cwd = repo_root or Path(__file__).resolve().parents[3]
+    sha, branch, dirty = get_git_provenance(cwd)
+    git_tag: str | None = None
+    commit_subj = ""
+    try:
+        exact = subprocess.check_output(
+            ["git", "describe", "--tags", "--exact-match", "HEAD"],
+            cwd=cwd,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        git_tag = exact or None
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.debug("Exact git tag lookup skipped (%s)", type(exc).__name__)
+        try:
+            nearest = subprocess.check_output(
+                ["git", "describe", "--tags", "--abbrev=0", "HEAD"],
+                cwd=cwd,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            git_tag = f"{nearest}+" if nearest else None
+        except (subprocess.SubprocessError, OSError) as exc2:
+            logger.debug("Nearest git tag lookup skipped (%s)", type(exc2).__name__)
+            git_tag = None
+    try:
+        commit_subj = subprocess.check_output(
+            ["git", "log", "-1", "--format=%s", "HEAD"],
+            cwd=cwd,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.debug("Git commit subject lookup skipped (%s)", type(exc).__name__)
+        commit_subj = ""
+
+    env_pr = (os.environ.get("SCOUT_BENCH_PR") or "").strip()
+    if env_pr:
+        pr_or_mr: str | None = env_pr
+    elif m := re.search(r"\(#(\d+)\)", commit_subj):
+        pr_or_mr = f"PR #{m.group(1)}"
+    elif branch not in ("main", "master", "unknown", "detached"):
+        pr_or_mr = f"branch:{branch}"
+    elif branch in ("main", "master"):
+        pr_or_mr = branch
+    else:
+        pr_or_mr = None
+
+    verdict = (os.environ.get("SCOUT_BENCH_VERDICT") or "").strip() or None
+    env_why = (
+        os.environ.get("SCOUT_BENCH_WHY") or os.environ.get("SCOUT_BENCH_NOTE") or ""
+    ).strip()
+    if env_why:
+        what_and_why: str | None = env_why
+    elif commit_subj:
+        suffix = " [dirty]" if dirty else ""
+        what_and_why = f"HEAD: {commit_subj}"[: 140 - len(suffix)] + suffix
+    else:
+        what_and_why = None
+    return {
+        "git_sha": sha,
+        "git_branch": branch,
+        "git_dirty": dirty,
+        "git_tag": git_tag,
+        "pr_or_mr": pr_or_mr,
+        "verdict": verdict,
+        "what_and_why": what_and_why,
+    }
 
 
 def resolve_ledger_dir(explicit_dir: Path | None = None, repo_root: Path | None = None) -> Path:
@@ -216,6 +316,46 @@ def load_ledger_entries(jsonl_path: Path) -> list[BenchmarkLedgerEntry]:
     return out
 
 
+def _esc_md(text: str | None) -> str:
+    if not text:
+        return "—"
+    return text.replace("|", "\\|").replace("\n", " ").strip() or "—"
+
+
+def _fmt_utc(iso_str: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%MZ")
+    except ValueError:
+        return iso_str[:16]
+
+
+def _fmt_prov(r: BenchmarkLedgerEntry) -> str:
+    sha = f"`{r.git_sha}{'*' if r.git_dirty else ''}`"
+    parts = [sha]
+    if r.pr_or_mr:
+        parts.append(_esc_md(r.pr_or_mr))
+    if r.git_tag:
+        parts.append(f"`{_esc_md(r.git_tag)}`")
+    return " · ".join(parts)
+
+
+def _fmt_layer_a_cfg(r: BenchmarkLedgerEntry) -> str:
+    rr = (r.reranker_config or r.embedder_model or "—").replace(
+        "BAAI/bge-reranker-v2-m3", "bge-v2-m3"
+    )
+    if r.agentic_retriever is False:
+        mode = "single-shot"
+    elif r.agentic_helper_model:
+        helper = r.agentic_helper_model.removeprefix("mlx-community/")
+        mode = f"agentic+LLM ({helper})"
+    elif r.agentic_retriever:
+        mode = "agentic"
+    else:
+        mode = ""
+    return _esc_md(f"{rr} · {mode}" if mode else rr)
+
+
 def render_ledger_markdown(family: BenchmarkFamily, entries: Sequence[BenchmarkLedgerEntry]) -> str:
     """Renders split-partitioned Markdown tables from append-only JSONL entries."""
     by_split: dict[str, list[BenchmarkLedgerEntry]] = {}
@@ -240,61 +380,80 @@ def render_ledger_markdown(family: BenchmarkFamily, entries: Sequence[BenchmarkL
         lines.append("")
         if family == "erb_512k_layer_a":
             lines.append(
-                "| Run Tag | Kind | Git | Reranker / Config | R@5 | R@10 | R@20 | "
-                "Semantic R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail / ACL |"
+                "| Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | "
+                "R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | "
+                "Fail/ACL | Verdict | What Changed & Why |"
             )
-            lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+            lines.append("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
             for r in rows:
-                cfg = r.reranker_config or r.embedder_model or "—"
                 f_s = str(r.agentic_failures) if r.agentic_failures is not None else "—"
                 a_s = str(r.acl_leaks) if r.acl_leaks is not None else "—"
+                why = _esc_md(r.what_and_why or r.notes)
                 lines.append(
-                    f"| `{r.run_tag}` | `{r.entry_kind}` | `{r.git_sha}` | `{cfg}` | "
+                    f"| {_fmt_utc(r.recorded_at_utc)} | `{r.run_tag}` | `{r.entry_kind}` | "
+                    f"{_fmt_prov(r)} | `{_fmt_layer_a_cfg(r)}` | "
                     f"{_fmt(r.r_at_5, pct=True)} | {_fmt(r.r_at_10, pct=True)} | "
                     f"{_fmt(r.r_at_20, pct=True)} | {_fmt(r.semantic_r_at_10, pct=True)} | "
                     f"{_fmt(r.completeness_r_at_10, pct=True)} | {_fmt(r.agentic_p50_ms, dec=1)} | "
-                    f"{_fmt(r.agentic_p95_ms, dec=1)} | {f_s} / {a_s} |"
+                    f"{_fmt(r.agentic_p95_ms, dec=1)} | {f_s} / {a_s} | "
+                    f"`{_esc_md(r.verdict)}` | {why} |"
                 )
         elif family == "erb_512k_layer_b":
             lines.append(
-                "| Run Tag | Kind | Rubric | Synth / Judge | Overall | Corr | Comp | "
-                "Doc Recall | Extra Docs | Chars P50 | TTFT P50 s | Synth P50 s | FB |"
+                "| Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | "
+                "Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | "
+                "Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |"
             )
-            lines.append("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+            lines.append(
+                "|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"
+            )
             for r in rows:
                 sj = f"{r.synthesis_model or '—'} / {r.judge_model or 'stage0'}"
                 ttft_s = _fmt(r.ttft_p50_ms / 1000.0 if r.ttft_p50_ms else None, dec=2)
                 syn_s = _fmt(r.synth_p50_ms / 1000.0 if r.synth_p50_ms else None, dec=2)
                 ch_p50 = f"{round(r.prompt_chars_p50):,}" if r.prompt_chars_p50 else "—"
+                la_c = f"`{_esc_md(r.layer_a_cache_tag)}`" if r.layer_a_cache_tag else "—"
+                why = _esc_md(r.what_and_why or r.notes)
                 lines.append(
-                    f"| `{r.run_tag}` | `{r.entry_kind}` | `{r.rubric}` | `{sj}` | "
+                    f"| {_fmt_utc(r.recorded_at_utc)} | `{r.run_tag}` | `{r.entry_kind}` | "
+                    f"{_fmt_prov(r)} | {la_c} | `{r.rubric}` | `{_esc_md(sj)}` | "
                     f"{_fmt(r.overall_score, pct=True)} | {_fmt(r.correctness, pct=True)} | "
                     f"{_fmt(r.completeness, pct=True)} | {_fmt(r.cited_doc_recall, pct=True)} | "
                     f"{_fmt(r.invalid_extra_docs, dec=3)} | {ch_p50} | {ttft_s} | {syn_s} | "
-                    f"{_fmt(r.fallbacks)} |"
+                    f"{_fmt(r.fallbacks)} | `{_esc_md(r.verdict)}` | {why} |"
                 )
         elif family == "multihop_rag":
             lines.append(
-                "| Run Tag | Rubric | Synth / Judge | R@10 | R@20 | Overall | "
-                "Doc Recall | Extra Docs | FB / ACL |"
+                "| Date (UTC) | Run Tag | Git / PR / Tag | Rubric | Synth / Judge | "
+                "R@10 | R@20 | Overall | Corr | Comp | Doc Rec | Extra | FB/ACL | "
+                "Verdict | What Changed & Why |"
             )
-            lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|")
+            lines.append("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
             for r in rows:
                 sj = f"{r.synthesis_model or '—'} / {r.judge_model or '—'}"
                 fb_s = str(r.fallbacks) if r.fallbacks is not None else "—"
                 ac_s = str(r.acl_leaks) if r.acl_leaks is not None else "—"
+                why = _esc_md(r.what_and_why or r.notes)
                 lines.append(
-                    f"| `{r.run_tag}` | `{r.rubric}` | `{sj}` | {_fmt(r.r_at_10, pct=True)} | "
+                    f"| {_fmt_utc(r.recorded_at_utc)} | `{r.run_tag}` | {_fmt_prov(r)} | "
+                    f"`{r.rubric}` | `{_esc_md(sj)}` | {_fmt(r.r_at_10, pct=True)} | "
                     f"{_fmt(r.r_at_20, pct=True)} | {_fmt(r.overall_score, pct=True)} | "
+                    f"{_fmt(r.correctness, pct=True)} | {_fmt(r.completeness, pct=True)} | "
                     f"{_fmt(r.cited_doc_recall, pct=True)} | "
-                    f"{_fmt(r.invalid_extra_docs, dec=3)} | {fb_s} / {ac_s} |"
+                    f"{_fmt(r.invalid_extra_docs, dec=3)} | {fb_s} / {ac_s} | "
+                    f"`{_esc_md(r.verdict)}` | {why} |"
                 )
         else:
-            lines.append("| Run Tag | Stage | Notes / Key Metrics | Source Artifact |")
-            lines.append("|---|---|---|---|")
+            lines.append(
+                "| Date (UTC) | Run Tag | Git / PR / Tag | Stage | Verdict | "
+                "Key Metrics & What/Why | Source Artifact |"
+            )
+            lines.append("|---|---|---|---|---|---|---|")
             for r in rows:
+                why = _esc_md(r.what_and_why or r.notes)
                 lines.append(
-                    f"| `{r.run_tag}` | `{r.stage}` | {r.notes or '—'} | `{r.source_artifact}` |"
+                    f"| {_fmt_utc(r.recorded_at_utc)} | `{r.run_tag}` | {_fmt_prov(r)} | "
+                    f"`{r.stage}` | `{_esc_md(r.verdict)}` | {why} | `{r.source_artifact}` |"
                 )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -360,6 +519,10 @@ def project_erb_layer_a_dev50(
     git_branch: str,
     git_dirty: bool,
     recorded_at_utc: str,
+    git_tag: str | None = None,
+    pr_or_mr: str | None = None,
+    verdict: str | None = None,
+    what_and_why: str | None = None,
     manifest_sha256: str | None = None,
     reranker_config: str | None = None,
     agentic_helper_model: str | None = None,
@@ -411,6 +574,10 @@ def project_erb_layer_a_dev50(
         git_sha=git_sha,
         git_branch=git_branch,
         git_dirty=git_dirty,
+        git_tag=git_tag,
+        pr_or_mr=pr_or_mr,
+        verdict=verdict,
+        what_and_why=what_and_why,
         run_tag=run_tag,
         entry_kind="matched_subset_projection",
         source_artifact=repo_relative_artifact(chunks_jsonl, repo_root),
@@ -444,6 +611,10 @@ def project_erb_layer_b_subsets(
     git_dirty: bool,
     recorded_at_utc: str,
     synthesis_model: str | None,
+    git_tag: str | None = None,
+    pr_or_mr: str | None = None,
+    verdict: str | None = None,
+    what_and_why: str | None = None,
     layer_a_cache_tag: str | None = None,
     dev50_ids: Sequence[str] = (),
     timing15_ids: Sequence[str] = (),
@@ -558,6 +729,8 @@ def record_erb_layer_a_run(
     ledger_dir: Path | None = None,
 ) -> None:
     """Auto-appends an EnterpriseRAG-Bench Layer A run (and Dev-50 slice if Dev-150)."""
+    if not should_auto_record_to_ledger(report_path, ledger_dir):
+        return
     scale = str(report.get("scale") or "")
     split = str(report.get("split") or "")
     subset = str(report.get("subset") or "full")
@@ -565,7 +738,7 @@ def record_erb_layer_a_run(
         return
     split_id = "test350_blind" if split == "test" else ("dev50" if subset == "dev50" else "dev150")
     run_tag = str(report.get("run_tag") or report_path.stem)
-    sha, branch, dirty = get_git_provenance()
+    prov = resolve_live_run_provenance()
     now_utc = datetime.now(UTC).isoformat()
     ov = report.get("overall") or {}
     cats = report.get("by_category") or {}
@@ -580,9 +753,13 @@ def record_erb_layer_a_run(
             entry_kind="direct_run",
         ),
         recorded_at_utc=now_utc,
-        git_sha=sha,
-        git_branch=branch,
-        git_dirty=dirty,
+        git_sha=prov["git_sha"],
+        git_branch=prov["git_branch"],
+        git_dirty=prov["git_dirty"],
+        git_tag=prov["git_tag"],
+        pr_or_mr=prov["pr_or_mr"],
+        verdict=prov["verdict"],
+        what_and_why=prov["what_and_why"],
         run_tag=run_tag,
         entry_kind="direct_run",
         is_blind_holdout=(split_id == "test350_blind"),
@@ -625,9 +802,13 @@ def record_erb_layer_a_run(
             questions_by_id=questions_by_id,
             dev50_ids=dev50_ids,
             run_tag=run_tag,
-            git_sha=sha,
-            git_branch=branch,
-            git_dirty=dirty,
+            git_sha=prov["git_sha"],
+            git_branch=prov["git_branch"],
+            git_dirty=prov["git_dirty"],
+            git_tag=prov["git_tag"],
+            pr_or_mr=prov["pr_or_mr"],
+            verdict=prov["verdict"],
+            what_and_why=prov["what_and_why"],
             recorded_at_utc=now_utc,
             manifest_sha256=report.get("manifest_sha256"),
             reranker_config=entry.reranker_config,
@@ -649,6 +830,8 @@ def record_erb_layer_b_stage0_run(
     ledger_dir: Path | None = None,
 ) -> None:
     """Auto-appends a Layer B Stage-0 run plus dev50 / dev50_timing15 projections."""
+    if not should_auto_record_to_ledger(summary_path, ledger_dir):
+        return
     scale = str(summary.get("scale") or "")
     split = str(summary.get("split") or "")
     subset = str(summary.get("subset") or "full")
@@ -656,7 +839,7 @@ def record_erb_layer_b_stage0_run(
         return
     split_id = "test350_blind" if split == "test" else ("dev50" if subset == "dev50" else "dev150")
     tag = run_tag or summary_path.stem
-    sha, branch, dirty = get_git_provenance()
+    prov = resolve_live_run_provenance()
     now_utc = datetime.now(UTC).isoformat()
     live_rows = [r for r in rows_out if float(r.get("ttft_ms") or 0) > 0]
     synth_model = next((str(r.get("model_id")) for r in live_rows if r.get("model_id")), None)
@@ -670,9 +853,13 @@ def record_erb_layer_b_stage0_run(
             entry_kind="direct_run",
         ),
         recorded_at_utc=now_utc,
-        git_sha=sha,
-        git_branch=branch,
-        git_dirty=dirty,
+        git_sha=prov["git_sha"],
+        git_branch=prov["git_branch"],
+        git_dirty=prov["git_dirty"],
+        git_tag=prov["git_tag"],
+        pr_or_mr=prov["pr_or_mr"],
+        verdict=prov["verdict"],
+        what_and_why=prov["what_and_why"],
         run_tag=tag,
         entry_kind="direct_run",
         is_blind_holdout=(split_id == "test350_blind"),
@@ -722,9 +909,13 @@ def record_erb_layer_b_stage0_run(
     projs = project_erb_layer_b_subsets(
         generations_jsonl=generations_jsonl,
         run_tag=tag,
-        git_sha=sha,
-        git_branch=branch,
-        git_dirty=dirty,
+        git_sha=prov["git_sha"],
+        git_branch=prov["git_branch"],
+        git_dirty=prov["git_dirty"],
+        git_tag=prov["git_tag"],
+        pr_or_mr=prov["pr_or_mr"],
+        verdict=prov["verdict"],
+        what_and_why=prov["what_and_why"],
         recorded_at_utc=now_utc,
         synthesis_model=synth_model,
         layer_a_cache_tag=summary.get("layer_a_cache_tag"),
@@ -745,6 +936,8 @@ def record_erb_official_eval_run(
     ledger_dir: Path | None = None,
 ) -> None:
     """Auto-appends an official cross-family judge result (onyx_2stage or compact)."""
+    if not should_auto_record_to_ledger(output_path, ledger_dir):
+        return
     ov = result.get("overall") or {}
     n = int(ov.get("count") or ov.get("questions_scored") or 0)
     out_name = output_path.name.lower()
@@ -763,7 +956,7 @@ def record_erb_official_eval_run(
         split_id = "dev50"
     else:
         split_id = "dev150"
-    sha, branch, dirty = get_git_provenance()
+    prov = resolve_live_run_provenance()
     run_tag = output_path.stem.removeprefix("official_eval_v2_").removeprefix("official_")
     entry = BenchmarkLedgerEntry(
         entry_id=make_entry_id(
@@ -775,9 +968,13 @@ def record_erb_official_eval_run(
             entry_kind="direct_run",
         ),
         recorded_at_utc=datetime.now(UTC).isoformat(),
-        git_sha=sha,
-        git_branch=branch,
-        git_dirty=dirty,
+        git_sha=prov["git_sha"],
+        git_branch=prov["git_branch"],
+        git_dirty=prov["git_dirty"],
+        git_tag=prov["git_tag"],
+        pr_or_mr=prov["pr_or_mr"],
+        verdict=prov["verdict"],
+        what_and_why=prov["what_and_why"],
         run_tag=run_tag,
         entry_kind="direct_run",
         is_blind_holdout=(split_id == "test350_blind"),
@@ -810,9 +1007,11 @@ def record_multihop_run(
     ledger_dir: Path | None = None,
 ) -> None:
     """Auto-appends MultiHopRAG runs (mh_dev40 or mh_160_blind)."""
+    if not should_auto_record_to_ledger(reports_dir, ledger_dir):
+        return
     subset = str(summary.get("subset") or "")
     split_id = "mh_160_blind" if subset == "holdout_160" else "mh_dev40"
-    sha, branch, dirty = get_git_provenance()
+    prov = resolve_live_run_provenance()
     now_utc = datetime.now(UTC).isoformat()
     la = summary.get("layer_a") or {}
     la_ov = la.get("overall") or {}
@@ -836,9 +1035,13 @@ def record_multihop_run(
                     entry_kind="direct_run",
                 ),
                 recorded_at_utc=now_utc,
-                git_sha=sha,
-                git_branch=branch,
-                git_dirty=dirty,
+                git_sha=prov["git_sha"],
+                git_branch=prov["git_branch"],
+                git_dirty=prov["git_dirty"],
+                git_tag=prov["git_tag"],
+                pr_or_mr=prov["pr_or_mr"],
+                verdict=prov["verdict"],
+                what_and_why=prov["what_and_why"],
                 run_tag=run_tag,
                 entry_kind="direct_run",
                 is_blind_holdout=(split_id == "mh_160_blind"),
