@@ -35,9 +35,9 @@ from context_scout.agents.mlx_process_cache import (
 )
 from context_scout.agents.workflow_pkg.code_pointer_fallback import CodePointerFallbackMixin
 from context_scout.agents.workflow_pkg.doc_brief_synthesizer import DocBriefSynthesizerMixin
-from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
+from context_scout.agents.workflow_pkg.mlx_streaming_cache import stream_mlx_with_cache
+from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
     record_mlx_synthesis_telemetry,
-    stream_mlx_with_cache,
 )
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     _CLIENT_ACTIVE_DOMAINS,

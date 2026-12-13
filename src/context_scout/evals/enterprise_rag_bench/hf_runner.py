@@ -857,7 +857,7 @@ def run_layer_b_live_eval(
     layer_a_cache_tag: str | None = None,
 ) -> dict[str, Any]:
     """Runs sequential Layer B live MLX synthesis & answer-fact completeness scoring."""
-    from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
+    from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
         reset_mlx_synthesis_telemetry,
     )
     from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (

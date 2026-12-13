@@ -1067,7 +1067,7 @@ def build_layer_b_telemetry_fields(
     fallback_model_id: str | None = None,
 ) -> dict[str, Any]:
     """Builds the 11 per-query Layer B timing and Metal memory telemetry fields."""
-    from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
+    from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
         get_mlx_synthesis_telemetry,
     )
 

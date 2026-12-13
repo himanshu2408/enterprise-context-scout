@@ -10,10 +10,10 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
-from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
+from context_scout.agents.workflow_pkg.mlx_streaming_cache import stream_mlx_with_cache
+from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
     get_mlx_synthesis_telemetry,
     reset_mlx_synthesis_telemetry,
-    stream_mlx_with_cache,
 )
 from context_scout.config import ModelGovernancePolicy
 from context_scout.db.schema import DocChunkRecord
@@ -201,7 +201,7 @@ def test_run_layer_b_live_eval_emits_timing_telemetry(tmp_path: Path) -> None:
     )
 
     def _fake_run_workflow(*_args: Any, **_kwargs: Any) -> ImplementationContextPack:
-        from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
+        from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
             record_mlx_synthesis_telemetry,
         )
 
@@ -261,3 +261,69 @@ def test_run_layer_b_live_eval_emits_timing_telemetry(tmp_path: Path) -> None:
     assert row["e2e_estimated_ms"] == 2595.5
     assert row["model_id"] == "mlx-community/Qwen3.5-35B-A3B-4bit"
     assert row["peak_metal_mb"] == 20480.0
+
+
+def test_stream_mlx_with_cache_logs_debug_when_peak_metal_query_unavailable(
+    caplog: Any,
+) -> None:
+    """Narrowed exception handler logs debug and falls back to 0.0 when Metal query fails."""
+    import logging
+
+    reset_mlx_synthesis_telemetry()
+
+    @dataclass
+    class _ZeroMemResp:
+        text: str
+        prompt_tokens: int
+        prompt_tps: float
+        generation_tokens: int
+        generation_tps: float
+        peak_memory: float
+
+    def _fake_stream_generate(*_args: Any, **_kwargs: Any) -> Any:
+        yield _ZeroMemResp(
+            text="ok",
+            prompt_tokens=10,
+            prompt_tps=100.0,
+            generation_tokens=1,
+            generation_tps=50.0,
+            peak_memory=0.0,
+        )
+
+    fake_tok = SimpleNamespace(bos_token=None, encode=lambda s, **_kw: list(range(len(s.split()))))
+    fake_mx = SimpleNamespace(
+        get_peak_memory=MagicMock(side_effect=RuntimeError("metal device unavailable"))
+    )
+    with (
+        caplog.at_level(
+            logging.DEBUG,
+            logger="context_scout.agents.workflow_pkg.mlx_synthesis_telemetry",
+        ),
+        patch.dict("sys.modules", {"mlx": SimpleNamespace(core=fake_mx), "mlx.core": fake_mx}),
+        patch(
+            "context_scout.agents.workflow_pkg.mlx_streaming_cache.get_kv_prefix_store",
+            side_effect=lambda: SimpleNamespace(
+                ensure_global_static_prefix=lambda *_a, **_kw: None,
+                checkout=lambda *_a, **_kw: (None, [1, 2, 3], "cold"),
+                store=lambda *_a, **_kw: None,
+            ),
+        ),
+        patch("mlx_lm.models.cache.can_trim_prompt_cache", return_value=False),
+        patch("mlx_lm.models.cache.trim_prompt_cache"),
+    ):
+        out = stream_mlx_with_cache(
+            model=object(),
+            tokenizer=fake_tok,
+            formatted_prompt="hello",
+            mlx_model_id="mlx-community/Qwen3.5-35B-A3B-4bit",
+            adapter_path=None,
+            domain_id="bench_redwood_512k",
+            principal=None,
+            max_tokens=16,
+            max_kv_size=1024,
+            stream_generate_fn=_fake_stream_generate,
+        )
+
+    assert out == "ok"
+    assert get_mlx_synthesis_telemetry()["peak_metal_mb"] == 0.0
+    assert any("Peak Metal memory query unavailable (RuntimeError)" in m for m in caplog.messages)
