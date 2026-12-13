@@ -1479,3 +1479,113 @@ def test_helm_smoke_values_and_worker_seed_inputs() -> None:
     assert "docs/*" in dockerignore
     assert "!docs/SECURITY_AND_GOVERNANCE.md" in dockerignore
     assert "!examples/sample_corpora/**/*.md" in dockerignore
+
+
+def test_helm_live_gke_regression_fixes() -> None:
+    """Verifies live GKE Helm regressions: workerDbAppUrlKey, proxy healthz, zoekt, webui FQDN."""
+    chart_dir = REPO_ROOT / "deploy" / "helm" / "context-scout"
+    base_values = yaml.safe_load((chart_dir / "values.yaml").read_text(encoding="utf-8"))
+    smoke_values = yaml.safe_load((chart_dir / "values-gcp-smoke.yaml").read_text(encoding="utf-8"))
+    assert base_values["secrets"]["workerDbAppUrlKey"] == ""
+    assert smoke_values["secrets"]["workerDbAppUrlKey"] == "SCOUT_WORKER_DB_APP_URL"
+
+    helm_bin = shutil.which("helm")
+    if os.environ.get("CI", "").lower() == "true":
+        assert helm_bin is not None, "helm CLI must be installed in CI"
+    if not helm_bin:
+        return
+
+    # 1. Default values: worker falls back to dbAppUrlKey.
+    default_tpl = subprocess.run(
+        [helm_bin, "template", "scout-default", str(chart_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert default_tpl.returncode == 0, default_tpl.stderr
+    default_docs = [d for d in yaml.safe_load_all(default_tpl.stdout) if isinstance(d, dict)]
+    default_worker = next(
+        d
+        for d in default_docs
+        if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-worker")
+    )
+    default_worker_env = {
+        e["name"]: e for e in default_worker["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert default_worker_env["SCOUT_DB_APP_URL"]["valueFrom"]["secretKeyRef"]["key"] == (
+        "SCOUT_DB_APP_URL"
+    )
+
+    # 2. Smoke values: worker uses workerDbAppUrlKey, cloud-sql-proxy binds 0.0.0.0,
+    #    zoekt uses zoekt-webserver -rpc, webui uses .svc.cluster.local FQDN,
+    #    and worker probes use fast find_spec with timeoutSeconds >= 10.
+    smoke_tpl = subprocess.run(
+        [
+            helm_bin,
+            "template",
+            "scout-smoke",
+            str(chart_dir),
+            "-f",
+            str(chart_dir / "values-gcp-smoke.yaml"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert smoke_tpl.returncode == 0, smoke_tpl.stderr
+    smoke_docs = [d for d in yaml.safe_load_all(smoke_tpl.stdout) if isinstance(d, dict)]
+
+    api_dep = next(
+        d
+        for d in smoke_docs
+        if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-api")
+    )
+    worker_dep = next(
+        d
+        for d in smoke_docs
+        if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-worker")
+    )
+    webui_dep = next(
+        d
+        for d in smoke_docs
+        if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-webui")
+    )
+    zoekt_ss = next(
+        d
+        for d in smoke_docs
+        if d.get("kind") == "StatefulSet" and d["metadata"]["name"].endswith("-zoekt")
+    )
+
+    api_env = {e["name"]: e for e in api_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+    worker_main = next(
+        c for c in worker_dep["spec"]["template"]["spec"]["containers"] if c["name"] == "worker"
+    )
+    worker_env = {e["name"]: e for e in worker_main["env"]}
+    assert api_env["SCOUT_DB_APP_URL"]["valueFrom"]["secretKeyRef"]["key"] == "SCOUT_DB_APP_URL"
+    assert (
+        worker_env["SCOUT_DB_APP_URL"]["valueFrom"]["secretKeyRef"]["key"]
+        == "SCOUT_WORKER_DB_APP_URL"
+    )
+
+    for dep in (api_dep, worker_dep):
+        proxy = next(
+            c
+            for c in dep["spec"]["template"]["spec"]["containers"]
+            if c["name"] == "cloud-sql-proxy"
+        )
+        assert "--health-check" in proxy["args"]
+        assert "--http-address=0.0.0.0" in proxy["args"]
+
+    for probe_name in ("livenessProbe", "readinessProbe"):
+        probe = worker_main[probe_name]
+        assert probe["timeoutSeconds"] >= 10
+        assert "importlib.util.find_spec('context_scout.cli')" in " ".join(probe["exec"]["command"])
+
+    zoekt_c = zoekt_ss["spec"]["template"]["spec"]["containers"][0]
+    assert zoekt_c["command"] == ["zoekt-webserver"]
+    assert "-rpc" in zoekt_c["args"]
+
+    webui_env = {
+        e["name"]: e for e in webui_dep["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    assert webui_env["SCOUT_API_UPSTREAM"]["value"].endswith(".svc.cluster.local:8080")

@@ -235,6 +235,76 @@ def test_gcs_object_store_emulator_and_keyless_adc(monkeypatch: pytest.MonkeyPat
     assert store_s3_gs.bucket == "my-s3-interop-gcs-bucket"
 
 
+def test_gcs_object_store_requester_pays_header_scoping() -> None:
+    """x-goog-user-project is sent ONLY when requester_pays=True and project is non-empty."""
+    seen_headers: list[dict[str, str]] = []
+
+    def _capture_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(200, json={"items": []})
+
+    http_client = httpx.Client(transport=httpx.MockTransport(_capture_handler))
+    tenant_id = uuid.uuid4()
+
+    class _FakeCreds:
+        valid = True
+        token = "fake-adc-token"
+
+        def refresh(self, request: Any) -> None:
+            del request
+
+    # 1. Default requester_pays=False omits x-goog-user-project (emulator & ADC).
+    emu_default = GCSObjectStore(
+        "scout-bucket",
+        project="gcp-eu-prod-01",
+        emulator_host="http://127.0.0.1:9023",
+        http_client=http_client,
+    )
+    emu_default.list_keys(f"tenants/{tenant_id}/", expected_tenant_id=tenant_id)
+    assert "x-goog-user-project" not in seen_headers[-1]
+
+    adc_default = GCSObjectStore(
+        "scout-bucket",
+        project="gcp-eu-prod-01",
+        credentials=_FakeCreds(),
+        http_client=http_client,
+    )
+    adc_default.list_keys(f"tenants/{tenant_id}/", expected_tenant_id=tenant_id)
+    assert "x-goog-user-project" not in seen_headers[-1]
+
+    # 2. requester_pays=True with project emits x-goog-user-project (emulator & ADC).
+    emu_rp = GCSObjectStore(
+        "scout-bucket",
+        project="gcp-eu-prod-01",
+        emulator_host="http://127.0.0.1:9023",
+        http_client=http_client,
+        requester_pays=True,
+    )
+    emu_rp.list_keys(f"tenants/{tenant_id}/", expected_tenant_id=tenant_id)
+    assert seen_headers[-1].get("x-goog-user-project") == "gcp-eu-prod-01"
+
+    adc_rp = GCSObjectStore(
+        "scout-bucket",
+        project="gcp-eu-prod-01",
+        credentials=_FakeCreds(),
+        http_client=http_client,
+        requester_pays=True,
+    )
+    adc_rp.list_keys(f"tenants/{tenant_id}/", expected_tenant_id=tenant_id)
+    assert seen_headers[-1].get("x-goog-user-project") == "gcp-eu-prod-01"
+
+    # 3. requester_pays=True without project omits header safely.
+    adc_no_proj = GCSObjectStore(
+        "scout-bucket",
+        project=None,
+        credentials=_FakeCreds(),
+        http_client=http_client,
+        requester_pays=True,
+    )
+    adc_no_proj.list_keys(f"tenants/{tenant_id}/", expected_tenant_id=tenant_id)
+    assert "x-goog-user-project" not in seen_headers[-1]
+
+
 def test_embedding_provider_spi_local_vllm_tei_and_vertex_governance() -> None:
     """Verifies EmbeddingProviderSPI across local Gemma-2, vLLM/TEI Qwen3/bge-m3, and Vertex ADC."""
     # 1. Local default google/embeddinggemma-2 (768d + 256d Matryoshka)

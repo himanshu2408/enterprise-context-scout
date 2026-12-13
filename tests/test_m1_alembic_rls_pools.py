@@ -1469,3 +1469,103 @@ def test_rls_catalog_audit_module_and_skill_delegation() -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.main.__module__ == "context_scout.db.rls_catalog_audit"
+
+
+def test_cloud_sql_non_superuser_alter_role_guard_in_0006_and_runner() -> None:
+    """Cloud SQL PG17 (rolsuper=False): 0006 and migrations_runner omit NOSUPERUSER safely."""
+    from typing import Any
+    from unittest.mock import patch
+
+    from psycopg import sql as pg_sql
+
+    from context_scout.db.migrations_runner import run_alembic_upgrade
+
+    mig_0006 = (
+        REPO_ROOT
+        / "src"
+        / "context_scout"
+        / "db"
+        / "migrations"
+        / "versions"
+        / "0006_m1_validate_fks_and_force_rls.py"
+    ).read_text(encoding="utf-8")
+    assert "cur_is_super" in mig_0006
+    assert "app_is_super" in mig_0006
+    assert "ALTER ROLE scout_app_user NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;" in mig_0006
+    assert "scout_app_user must not have SUPERUSER privilege" in mig_0006
+
+    settings = ScoutSettings()
+
+    class _AlterRoleConn:
+        def __init__(self, *, cur_super: bool, app_super: bool) -> None:
+            self.cur_super = cur_super
+            self.app_super = app_super
+            self.queries: list[str] = []
+
+        def __enter__(self) -> _AlterRoleConn:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, query: Any, params: Any = None) -> Any:
+            del params
+            sql_txt = query.as_string(None) if isinstance(query, pg_sql.Composed) else str(query)
+            self.queries.append(sql_txt)
+            if "FROM pg_authid" in sql_txt:
+                raise psycopg.errors.InsufficientPrivilege("permission denied for table pg_authid")
+
+            class _Res:
+                def __init__(self, row: tuple[object, ...] | None) -> None:
+                    self._row = row
+
+                def fetchone(self) -> tuple[object, ...] | None:
+                    return self._row
+
+            if "FROM pg_roles" in sql_txt and "rolcanlogin" in sql_txt:
+                # rolinherit=True triggers needs_alter=True
+                return _Res((True, self.app_super, False, False, False, True, True))
+            if "rolname = current_user" in sql_txt:
+                return _Res((self.cur_super,))
+            if "rolname = 'scout_app_user'" in sql_txt and "SELECT COALESCE" in sql_txt:
+                return _Res((self.app_super,))
+            return _Res((1,))
+
+        def commit(self) -> None:
+            return None
+
+    # 1. Non-superuser Cloud SQL admin + non-superuser app role: omits NOSUPERUSER.
+    conn_non_super = _AlterRoleConn(cur_super=False, app_super=False)
+    with (
+        patch("context_scout.db.migrations_runner.psycopg.connect", return_value=conn_non_super),
+        patch("context_scout.db.migrations_runner.command.upgrade"),
+        patch("context_scout.db.migrations_runner._reconcile_m1_halfvec_spaces"),
+    ):
+        run_alembic_upgrade(admin_db_url=settings.db_admin_url, app_role_password=None)
+    alter_stmts = [q for q in conn_non_super.queries if "ALTER ROLE scout_app_user" in q]
+    assert len(alter_stmts) == 1
+    assert "NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT" in alter_stmts[0]
+    assert "NOSUPERUSER" not in alter_stmts[0]
+
+    # 2. Non-superuser Cloud SQL admin + superuser app role: fails closed before ALTER ROLE.
+    conn_bad_app = _AlterRoleConn(cur_super=False, app_super=True)
+    with (
+        patch("context_scout.db.migrations_runner.psycopg.connect", return_value=conn_bad_app),
+        patch("context_scout.db.migrations_runner.command.upgrade"),
+        patch("context_scout.db.migrations_runner._reconcile_m1_halfvec_spaces"),
+        pytest.raises(RuntimeError, match="violates least privilege"),
+    ):
+        run_alembic_upgrade(admin_db_url=settings.db_admin_url, app_role_password=None)
+    assert not any("ALTER ROLE scout_app_user" in q for q in conn_bad_app.queries)
+
+    # 3. Superuser admin: keeps NOSUPERUSER.
+    conn_super = _AlterRoleConn(cur_super=True, app_super=False)
+    with (
+        patch("context_scout.db.migrations_runner.psycopg.connect", return_value=conn_super),
+        patch("context_scout.db.migrations_runner.command.upgrade"),
+        patch("context_scout.db.migrations_runner._reconcile_m1_halfvec_spaces"),
+    ):
+        run_alembic_upgrade(admin_db_url=settings.db_admin_url, app_role_password=None)
+    super_alters = [q for q in conn_super.queries if "ALTER ROLE scout_app_user" in q]
+    assert len(super_alters) == 1
+    assert "NOSUPERUSER" in super_alters[0]

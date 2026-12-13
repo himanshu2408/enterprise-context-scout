@@ -28,6 +28,16 @@ htmlcov/
 *credentials*.json
 *service-account*.json
 
+# Terraform & Kubernetes (NEVER COMMIT)
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+*kubeconfig*
+
 # Model Weights, Adapters & Large Datasets
 *.safetensors
 *.gguf

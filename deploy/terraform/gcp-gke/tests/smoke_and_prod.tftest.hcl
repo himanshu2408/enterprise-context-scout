@@ -153,6 +153,16 @@ run "dev_smoke_mode" {
     condition     = output.redis_port == 6378 && output.redis_auth_string == "mock-redis-auth" && output.redis_server_ca_pem != null
     error_message = "Expected Redis port, auth_string, and server_ca_pem outputs."
   }
+
+  assert {
+    condition     = google_compute_global_address.psc_endpoint_ip.purpose == "PRIVATE_SERVICE_CONNECT" && google_compute_global_address.psc_endpoint_ip.address_type == "INTERNAL" && google_compute_global_address.psc_endpoint_ip.address == "10.255.0.1" && google_compute_global_forwarding_rule.psc_google_apis.target == "all-apis" && google_compute_global_forwarding_rule.psc_google_apis.load_balancing_scheme == ""
+    error_message = "Expected global PRIVATE_SERVICE_CONNECT address and global all-apis PSC forwarding rule."
+  }
+
+  assert {
+    condition     = google_sql_database_instance.postgres17.settings[0].edition == "ENTERPRISE" && tolist(google_container_cluster.primary.monitoring_config[0].enable_components) == tolist(["SYSTEM_COMPONENTS"])
+    error_message = "Expected Cloud SQL ENTERPRISE edition and GKE SYSTEM_COMPONENTS monitoring."
+  }
 }
 
 run "prod_defaults_preserved" {

@@ -921,3 +921,102 @@ def test_public_docs_have_valid_cli_targets_and_version() -> None:
             continue
         loc = len(py_path.read_text(encoding="utf-8").splitlines())
         assert loc <= 1200, f"{py_path.relative_to(REPO_ROOT)} exceeded 1,200 LOC ({loc})"
+
+
+def test_tracked_files_contain_zero_secrets_tfstate_or_host_paths() -> None:
+    """Blocks tfstate/tfvars/keys, GCP API/OAuth tokens, billing IDs, GSA emails, & host paths."""
+    import fnmatch
+
+    tracked_files = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "ls-files"], text=True
+    ).splitlines()
+    assert tracked_files, "Expected non-empty git ls-files inventory"
+
+    forbidden_globs = (
+        "*.tfstate",
+        "*.tfstate.*",
+        "*.tfvars",
+        "*.tfvars.json",
+        ".terraform/*",
+        "*/.terraform/*",
+        ".terraform.lock.hcl",
+        "*/.terraform.lock.hcl",
+        "*.tfplan",
+        "*.pem",
+        "*.key",
+        "*credentials*.json",
+        "*service-account*.json",
+        "*kubeconfig*",
+    )
+    bad_files = [
+        rel
+        for rel in tracked_files
+        if any(
+            fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(Path(rel).name, pat)
+            for pat in forbidden_globs
+        )
+    ]
+    assert bad_files == [], f"Forbidden secret/tfstate files tracked in git: {bad_files}"
+
+    private_key_re = re.compile(r"-----BEGIN [A-Z0-9 ]*KEY-----")
+    gcp_api_key_re = re.compile(r"AIza[0-9A-Za-z_-]{35}")
+    gcp_oauth_re = re.compile(r"ya29\.[0-9A-Za-z_.-]{8,}")
+    billing_id_re = re.compile(r"\b[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}\b")
+    gsa_email_re = re.compile(r"[a-zA-Z0-9._-]+@([a-zA-Z0-9._-]+)\.iam\.gserviceaccount\.com")
+    host_path_re = re.compile(r"/Users/(?!\{)[a-zA-Z0-9_.-]+/")
+    exclude_doc_re = re.compile(
+        "|".join(
+            (
+                r"\.learn" + r"ing/",
+                "ecs-remediation-" + "gate",
+                "ENTERPRISE_" + "PRODUCTION_MASTER_PLAN",
+                "ANTIGRAVITY_" + "EXECUTION_PLAYBOOK",
+                "DISCOVERY_" + "LEDGER",
+            )
+        )
+    )
+
+    allowed_gsa_placeholders = {"PROJECT_ID", "test-project", "example", "proj"}
+    allowed_test_oauth_mocks = {
+        "tests/test_m1_03_gcs_embedder_halfvec.py": {"ya29." + "keyless_wif_adc_token"},
+        "tests/test_m4_01_vllm_sidecar_and_asi05.py": {"ya29." + "gke-workload-identity-ephemeral"},
+        "tests/test_vertex_residency.py": {
+            "ya29." + "test-read-only-bearer-token",
+            "ya29." + "blocked-token",
+        },
+    }
+
+    violations: list[str] = []
+    for rel_path in tracked_files:
+        abs_path = REPO_ROOT / rel_path
+        if not abs_path.is_file():
+            continue
+        raw = abs_path.read_bytes()
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if private_key_re.search(line):
+                violations.append(f"{rel_path}:L{line_no} (private key header)")
+            if gcp_api_key_re.search(line):
+                violations.append(f"{rel_path}:L{line_no} (GCP AIza API key)")
+            for m in gcp_oauth_re.finditer(line):
+                if m.group(0) not in allowed_test_oauth_mocks.get(rel_path, set()):
+                    violations.append(f"{rel_path}:L{line_no} (GCP ya29 OAuth token)")
+            if billing_id_re.search(line):
+                violations.append(f"{rel_path}:L{line_no} (GCP billing account ID)")
+            for m in gsa_email_re.finditer(line):
+                if m.group(1) not in allowed_gsa_placeholders:
+                    violations.append(f"{rel_path}:L{line_no} (non-placeholder GSA {m.group(0)})")
+            if (
+                rel_path != "src/context_scout/security/guardrails_pkg/secret_redactor.py"
+                and host_path_re.search(line)
+            ):
+                violations.append(f"{rel_path}:L{line_no} (/Users/ host path)")
+            if exclude_doc_re.search(line):
+                violations.append(f"{rel_path}:L{line_no} (.git/info/exclude private doc)")
+
+    assert violations == [], (
+        "Secret/GCP-ID/host-path/exclude violations in tracked files:\n"
+        + "\n".join(violations[:50])
+    )
