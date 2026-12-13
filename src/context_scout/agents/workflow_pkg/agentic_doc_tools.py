@@ -265,6 +265,7 @@ class FollowUpSearchAction:
     section_query: str | None = None
     start_ordinal: int = 0
     doc_ids: tuple[str, ...] = ()
+    limit: int = 24
 
 
 @dataclass(frozen=True)

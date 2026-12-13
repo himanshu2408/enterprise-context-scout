@@ -42,8 +42,8 @@ from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
     build_json_suffix_repair_prompt,
     build_synthesis_grounding_rules,
     is_compact_active_model,
+    is_sharp_single_doc_posterior,
     parse_suffix_repaired_brief,
-    resolve_adaptive_single_max_docs,
     should_use_overflow_mapreduce,
 )
 from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
@@ -81,12 +81,11 @@ def _single_doc_hydration_budget(
     """Returns (max_docs, max_chars_top, max_chars_later, max_total_chars) for single-doc mode."""
     if is_compact_active_model(model_id):
         return (5, 9_500, 6_000, 42_000)
-    max_docs = (
-        10
-        if doc_scores is None
-        else resolve_adaptive_single_max_docs(doc_scores, model_id=model_id, default_unscored=10)
-    )
-    return (max_docs, 9_000, 4_500, 62_000)
+    if doc_scores is None:
+        return (10, 9_000, 4_500, 62_000)
+    if is_sharp_single_doc_posterior(doc_scores):
+        return (5, 7_500, 3_200, 26_000)
+    return (10, 7_000, 1_600, 38_000)
 
 
 class DocBriefSynthesizerMixin:
@@ -628,7 +627,7 @@ class DocBriefSynthesizerMixin:
                                     domain_id=domain_id,
                                     max_tokens=max_toks,
                                     principal=active_principal,
-                                    use_helper_model=max_toks <= 512,
+                                    use_helper_model=False,
                                 )
                         return self.complete(
                             prompt=prompt_txt,
@@ -871,17 +870,21 @@ class DocBriefSynthesizerMixin:
                 key=lambda did: (-float(local_doc_scores.get(did, 0.0)), seen_doc_order.index(did)),
             )
             if effective_multi_doc_mode is False:
+                if is_compact_active_model(model_id_str):
+                    fmt_top_count = 4
+                elif single_max_docs <= 5:
+                    fmt_top_count = 2
+                else:
+                    fmt_top_count = 3
                 fmt_cfg = (
                     single_max_docs,
-                    4,
+                    fmt_top_count,
                     single_top_chars,
                     single_later_chars,
                     single_total_chars,
                 )
-            elif is_compact_active_model(model_id_str):
-                fmt_cfg = (14, 4, 7_000, 3_800, 58_000)
             else:
-                fmt_cfg = (14, 3, 6_500, 3_600, MULTI_DOC_SINGLE_SHOT_MAX_CHARS)
+                fmt_cfg = (14, 5, 5_500, 1_500, MULTI_DOC_SINGLE_SHOT_MAX_CHARS)
             fmt_max_docs, fmt_top_n, fmt_top_c, fmt_later_c, fmt_total_c = fmt_cfg
             target_doc_ids = ranked_doc_order[:fmt_max_docs]
             chunk_lines = format_reconstructed_full_docs_for_synthesis(

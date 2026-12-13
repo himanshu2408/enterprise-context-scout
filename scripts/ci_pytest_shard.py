@@ -128,6 +128,7 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_rslora_dpo_specialization.py": 10,
     "tests/test_scale_hardening_rls_fts_and_bounds.py": 12,
     "tests/test_streaming_distiller_and_bench_harness.py": 12,
+    "tests/test_tier1a_pruning_eviction_and_enumerate.py": 8,
 }
 
 # Co-located module groups that share large in-RAM embedding caches (_SYMBOL_EMBEDDING_CACHE
