@@ -103,44 +103,74 @@ _HIST_RULES: tuple[tuple[str, str, str, bool, str, str, str, str], ...] = (
         "10K Enterprise Wiki (noise 12/12, v3 27/27, conflict 10/10, RBAC 12/12)",
     ),
     (
-        "tier1a_optb_dev50",
-        "3d7a11ed",
+        "tier1a_clean_dev150",
+        "f4055f8e",
         "feat/tier1a-zero-reindex",
-        True,
+        False,
         "v1.1.1+",
-        "Tier-1A WIP",
+        "Tier-1A",
+        "PROMOTED",
+        "Clean Tier-1A (0-eviction Qwen3.8 + Top-40 enum + 1-shot HyDE + bucket interleave)",
+    ),
+    (
+        "tier1a_gaprestore_dev150",
+        "f4055f8e",
+        "feat/tier1a-zero-reindex",
+        False,
+        "v1.1.1+",
+        "Tier-1A",
+        "REJECTED",
+        "1-shot analyze_gaps_with_llm <0.74 restore (79.11% R@10 < 79.73% clean; reverted)",
+    ),
+    (
+        "tier1a_optb_dev50",
+        "f4055f8e",
+        "feat/tier1a-zero-reindex",
+        False,
+        "v1.1.1+",
+        "Tier-1A",
         "PASS_GATE",
         "Option B Hop-2 HyDE lexical anchor + min_rrf + Qwen3.8 helper (0 fail, 87.70% R@20)",
     ),
     (
         "tier1a_optb_dev150",
-        "3d7a11ed",
+        "f4055f8e",
         "feat/tier1a-zero-reindex",
-        True,
+        False,
         "v1.1.1+",
-        "Tier-1A WIP",
+        "Tier-1A",
         "HOLD_GATE",
         "Option B Dev-150 Layer A (78.43% R@10, 0 fail; held -2.07pp vs 80.50% PR-B gate)",
     ),
     (
         "tier1a_dev50",
-        "3d7a11ed",
+        "f4055f8e",
         "feat/tier1a-zero-reindex",
-        True,
+        False,
         "v1.1.1+",
-        "Tier-1A WIP",
-        "PASS_GATE",
-        "Dynamic context pruning (26k/38k/46k) + 1-hop; +4.0pp corr & 2.53x faster TTFT",
+        "Tier-1A",
+        "PROMOTED",
+        "Tier-1A Dynamic Context Pruning (26k/38k/46k): +1.85pp onyx_2stage & 2.53x faster TTFT",
     ),
     (
         "tier1a_dev150",
-        "3d7a11ed",
+        "f4055f8e",
         "feat/tier1a-zero-reindex",
-        True,
+        False,
         "v1.1.1+",
-        "Tier-1A WIP",
+        "Tier-1A",
         "HOLD_GATE",
         "Initial Tier-1A Dev-150 Layer A; paused (-2.78pp vs 80.50% gate) on Hop-2 HyDE loss",
+    ),
+    (
+        "tier1a_v",
+        "f4055f8e",
+        "feat/tier1a-zero-reindex",
+        False,
+        "v1.1.1+",
+        "Tier-1A",
+        "ABLATION",
+        "Intermediate Tier-1A Hop-2/3 retrieval ablation superseded by tier1a_clean_dev150",
     ),
     (
         "timing_anchor_15",
@@ -542,7 +572,7 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
         prov = _resolve_historical_provenance(tag, ts)
         helper_m = (
             "mlx-community/Qwen3.8-27B-4bit"
-            if "tier1a_optb" in tag
+            if ("tier1a_" in tag and tag not in {"tier1a_dev50", "tier1a_dev150"})
             else (
                 "mlx-community/gemma-4-e4b-it-4bit"
                 if "e4b" in tag
@@ -815,6 +845,55 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                 invalid_extra_docs=ov.get("invalid_extra_docs_avg"),
             )
         )
+        if split_id == "dev150" and dev50_ids:
+            pq_all = d.get("per_question") or []
+            pq_50 = [x for x in pq_all if x.get("question_id") in set(dev50_ids)]
+            if len(pq_50) == len(dev50_ids):
+                n50 = len(pq_50)
+                rec50 = [float(x["doc_recall"]) for x in pq_50 if x.get("doc_recall") is not None]
+                ex50 = [
+                    float(x["invalid_extra_docs"])
+                    for x in pq_50
+                    if x.get("invalid_extra_docs") is not None
+                ]
+                lb_entries.append(
+                    BenchmarkLedgerEntry(
+                        entry_id=make_entry_id(
+                            benchmark_id="erb_512k_layer_b",
+                            split_id="dev50",
+                            stage="layer_b_official",
+                            rubric=rubric,
+                            run_tag=tag,
+                            entry_kind="matched_subset_projection",
+                        ),
+                        recorded_at_utc=ts,
+                        git_sha=prov["git_sha"],
+                        git_branch=prov["git_branch"],
+                        git_dirty=prov["git_dirty"],
+                        git_tag=prov["git_tag"],
+                        pr_or_mr=prov["pr_or_mr"],
+                        verdict=prov["verdict"],
+                        what_and_why=prov["what_and_why"],
+                        run_tag=tag,
+                        entry_kind="matched_subset_projection",
+                        is_blind_holdout=False,
+                        source_artifact=repo_relative_artifact(p, REPO_ROOT),
+                        benchmark_id="erb_512k_layer_b",
+                        split_id="dev50",
+                        stage="layer_b_official",
+                        rubric=rubric,
+                        total_queries=n50,
+                        synthesis_model=inferred_synth,
+                        judge_model=str(d.get("judge_model_id") or "Gemma-4-26B-A4B"),
+                        layer_a_cache_tag=comp.layer_a_cache_tag if comp else None,
+                        overall_score=round(sum(float(x["overall"]) for x in pq_50) / n50, 6),
+                        correctness=round(sum(int(x["correctness"]) for x in pq_50) / n50, 6),
+                        completeness=round(sum(float(x["completeness"]) for x in pq_50) / n50, 6),
+                        cited_doc_recall=(round(sum(rec50) / len(rec50), 6) if rec50 else None),
+                        invalid_extra_docs=(round(sum(ex50) / len(ex50), 6) if ex50 else None),
+                        notes=f"Matched Dev-50 ({n50}q) sliced from Dev-150 {tag}",
+                    )
+                )
     if lb_entries:
         append_ledger_entries("erb_512k_layer_b", lb_entries, ledger_dir=ledger_dir)
 
