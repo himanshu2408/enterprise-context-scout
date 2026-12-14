@@ -61,9 +61,25 @@ class DiskEmbeddingCache:
     def _entry_path(self, key_hex: str) -> Path:
         return self.cache_dir / key_hex[:2] / f"{key_hex}.f16"
 
+    LEGACY_EMBEDDING_SPACE_ID = "embeddinggemma-2-768"
+
     @staticmethod
-    def chunk_text_key(chunk: DocChunkRecord) -> str:
-        payload = f"{chunk.embedding_space_id}\n{chunk.contextual_header}\n{chunk.verbatim_content}"
+    def chunk_text_key(chunk: DocChunkRecord, *, formatted_text: str | None = None) -> str:
+        is_legacy = (
+            formatted_text is None
+            and chunk.embedding_space_id == DiskEmbeddingCache.LEGACY_EMBEDDING_SPACE_ID
+        )
+        if is_legacy:
+            payload = (
+                f"{chunk.embedding_space_id}\n{chunk.contextual_header}\n{chunk.verbatim_content}"
+            )
+        elif formatted_text is not None:
+            payload = f"{chunk.embedding_space_id}\n{formatted_text}"
+        else:
+            payload = (
+                f"{chunk.embedding_space_id}\n{chunk.doc_title}\n"
+                f"{chunk.contextual_header}\n{chunk.verbatim_content}"
+            )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _read_vec(self, key_hex: str) -> list[float] | None:
@@ -91,6 +107,7 @@ class DiskEmbeddingCache:
         *,
         embed_fn: Callable[[list[str]], list[list[float]]],
         batch_size: int = 128,
+        format_text_fn: Callable[[DocChunkRecord], str] | None = None,
     ) -> list[list[float]]:
         results: list[list[float] | None] = [None] * len(chunks)
         missing_indices: list[int] = []
@@ -98,7 +115,8 @@ class DiskEmbeddingCache:
         missing_texts: list[str] = []
 
         for idx, ch in enumerate(chunks):
-            key = self.chunk_text_key(ch)
+            formatted = format_text_fn(ch) if format_text_fn is not None else None
+            key = self.chunk_text_key(ch, formatted_text=formatted)
             cached = self._read_vec(key)
             if cached is not None:
                 results[idx] = cached
@@ -107,7 +125,11 @@ class DiskEmbeddingCache:
                 self.misses += 1
                 missing_indices.append(idx)
                 missing_keys.append(key)
-                missing_texts.append(f"{ch.contextual_header}\n{ch.verbatim_content}")
+                missing_texts.append(
+                    formatted
+                    if formatted is not None
+                    else f"{ch.contextual_header}\n{ch.verbatim_content}"
+                )
 
         for start in range(0, len(missing_texts), max(1, batch_size)):
             end = start + max(1, batch_size)

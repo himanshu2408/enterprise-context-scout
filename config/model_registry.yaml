@@ -107,6 +107,16 @@ byo_open_weights:
     - family: "Qwen3-Embedding"
       patterns: ["Qwen/Qwen3-Embedding-*"]
       runtime: ["vllm", "tei", "sentence-transformers"]
+    - family: "Octen-Embedding"
+      patterns: ["Octen/Octen-Embedding-*"]
+      dimensions: 1024
+      license: "Apache-2.0"
+      runtime: ["vllm", "tei", "sentence-transformers"]
+    - family: "harrier-oss"
+      patterns: ["microsoft/harrier-oss-*"]
+      dimensions: 1024
+      license: "MIT"
+      runtime: ["vllm", "tei", "sentence-transformers"]
     - family: "BAAI/bge-m3"
       patterns: ["BAAI/bge-m3"]
       dimensions: 1024
