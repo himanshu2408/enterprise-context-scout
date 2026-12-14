@@ -8,6 +8,7 @@ import math
 import re
 from datetime import date
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
@@ -502,6 +503,7 @@ def test_llm_bounded_loop_stops_at_hop1_when_sufficient_and_expands_to_hop3_on_g
             vec_limit: int = 220,
             per_probe_limit: int = 45,
             include_stale: bool = False,
+            **kwargs: Any,
         ) -> list[tuple[DocChunkRecord, float, int]]:
             rows = super().fetch_agentic_candidate_pool(
                 principal,
@@ -511,6 +513,7 @@ def test_llm_bounded_loop_stops_at_hop1_when_sufficient_and_expands_to_hop3_on_g
                 vec_limit=vec_limit,
                 per_probe_limit=per_probe_limit,
                 include_stale=include_stale,
+                **kwargs,
             )
             return [(r, c, f) for r, c, f in rows if c >= 0.85]
 

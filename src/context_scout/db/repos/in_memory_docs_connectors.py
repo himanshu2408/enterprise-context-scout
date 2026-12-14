@@ -685,42 +685,73 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
         *,
         phrase_queries: list[str] | tuple[str, ...] = (),
         source_types: list[str] | tuple[str, ...] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
         date_from: date | None = None,
         date_to: date | None = None,
+        title_query: str | None = None,
         top_k: int = 15,
         include_stale: bool = False,
     ) -> list[DocChunkRecord]:
-        """In-memory mirror of LEAKPROOF exact/phrase lexical search."""
+        """In-memory mirror of Corpus-IDF BM25 + compound-token exact/phrase lexical search."""
+        from context_scout.db.bm25 import tokenize_bm25
+
+        eff_after = published_after if published_after is not None else date_from
+        eff_before = published_before if published_before is not None else date_to
         src_set = {str(s).strip().lower() for s in (source_types or ()) if str(s).strip()}
         terms = [str(t).strip().lower() for t in exact_terms if str(t).strip()]
         phrases = [str(p).strip().lower() for p in phrase_queries if str(p).strip()]
+        title_toks = tokenize_bm25(title_query or "")
+
+        visible = [
+            d
+            for d in self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale)
+            if d.authority_weight > 0.0
+            and not d.is_low_signal
+            and (not src_set or d.source_type.lower() in src_set)
+            and (eff_after is None or d.published_date is None or d.published_date >= eff_after)
+            and (eff_before is None or d.published_date is None or d.published_date <= eff_before)
+        ]
+        if title_toks:
+            visible = [
+                d
+                for d in visible
+                if set(title_toks).issubset(
+                    set(tokenize_bm25(f"{d.doc_title} {d.section_heading}"))
+                )
+            ]
+        if not visible:
+            return []
+
+        bm25_body = BM25Okapi(
+            [f"{d.contextual_header} {d.section_heading} {d.verbatim_content}" for d in visible],
+            k1=1.2,
+            b=0.75,
+        )
+        bm25_title = BM25Okapi(
+            [f"{d.doc_title} {d.section_heading}" for d in visible],
+            k1=1.2,
+            b=0.75,
+        )
+        q_str = " ".join([*terms, *phrases, title_query or ""]).strip()
+        b_scores = bm25_body.get_scores(q_str)
+        t_scores = bm25_title.get_scores(q_str)
+
         scored: list[tuple[float, DocChunkRecord]] = []
-        for d in self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale):
-            if d.authority_weight <= 0.0:
-                continue
-            if src_set and d.source_type.lower() not in src_set:
-                continue
-            if (
-                date_from is not None
-                and d.published_date is not None
-                and d.published_date < date_from
-            ):
-                continue
-            if date_to is not None and d.published_date is not None and d.published_date > date_to:
-                continue
-            title_low = d.doc_title.lower()
+        for idx, d in enumerate(visible):
+            title_low = f"{d.doc_title} {d.section_heading}".lower()
             body_low = f"{d.contextual_header} {d.verbatim_content}".lower()
-            score = 0.0
-            for t in terms:
-                if t in title_low:
-                    score += 2.5
-                if t in body_low:
-                    score += 1.0
+            score = b_scores[idx] + 2.5 * t_scores[idx]
             for ph in phrases:
                 if ph in title_low:
                     score += 5.0
                 if ph in body_low:
                     score += 3.0
+            if score <= 0.0:
+                d_toks = set(tokenize_bm25(f"{title_low} {body_low}"))
+                q_toks = set(tokenize_bm25(q_str))
+                if q_toks and d_toks.intersection(q_toks):
+                    score = float(len(d_toks.intersection(q_toks))) * 0.1
             if score > 0.0:
                 scored.append((score * d.authority_weight, d))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -735,27 +766,69 @@ class _InMemoryDocsAndConnectorsMixin(_InMemoryStateBase):
         *,
         vec_limit: int = 220,
         per_probe_limit: int = 45,
+        source_types: Sequence[str] | None = None,
+        published_after: date | None = None,
+        published_before: date | None = None,
+        title_query: str | None = None,
+        title_boost_query: str | None = None,
         include_stale: bool = False,
+        include_quorum_fts: bool = True,
     ) -> list[tuple[DocChunkRecord, float, int]]:
-        """In-memory mirror of PG17 multi-branch HNSW + FTS candidate pool."""
-        _ = (vec_limit, per_probe_limit)
+        """In-memory mirror of PG17 multi-branch HNSW + Corpus-IDF BM25 candidate pool."""
+        _ = (vec_limit, per_probe_limit, include_quorum_fts)
+        src_set = {str(s).strip().lower() for s in (source_types or ()) if str(s).strip()}
         visible = [
             d
             for d in self.list_visible_doc_chunks(principal, domain_id, include_stale=include_stale)
-            if d.authority_weight > 0.0 and not d.is_low_signal
+            if d.authority_weight > 0.0
+            and not d.is_low_signal
+            and (not src_set or d.source_type.lower() in src_set)
+            and (
+                published_after is None
+                or d.published_date is None
+                or d.published_date >= published_after
+            )
+            and (
+                published_before is None
+                or d.published_date is None
+                or d.published_date <= published_before
+            )
         ]
-        probes_low = [p.lower().replace('"', "") for p in websearch_probes if p and p.strip()]
+        if not visible:
+            return []
+
+        bm25_body = BM25Okapi(
+            [f"{d.contextual_header} {d.section_heading} {d.verbatim_content}" for d in visible],
+            k1=1.2,
+            b=0.75,
+        )
+        bm25_title = BM25Okapi(
+            [f"{d.doc_title} {d.section_heading}" for d in visible],
+            k1=1.2,
+            b=0.75,
+        )
+        q_lex = " ".join(
+            p.replace('"', "")
+            for p in [title_query or "", title_boost_query or "", *websearch_probes]
+            if p
+        ).strip()
+        b_scores = bm25_body.get_scores(q_lex) if q_lex else [0.0] * len(visible)
+        t_scores = bm25_title.get_scores(q_lex) if q_lex else [0.0] * len(visible)
+        lex_scores = [
+            (b_scores[i] + 2.5 * t_scores[i]) * visible[i].authority_weight
+            for i in range(len(visible))
+        ]
+        lex_order = sorted(
+            (i for i, sc in enumerate(lex_scores) if sc > 0.0),
+            key=lambda i: (lex_scores[i], str(visible[i].chunk_id)),
+            reverse=True,
+        )
+        f_ranks = {visible[idx].chunk_id: rank for rank, idx in enumerate(lex_order, start=1)}
+
         out: list[tuple[DocChunkRecord, float, int]] = []
         for d in visible:
             cos_v = max(0.0, float(_cosine_similarity(d.embedding, query_embedding)))
-            txt = f"{d.doc_title} {d.contextual_header} {d.verbatim_content}".lower()
-            best_b = 99
-            for b_idx, pr in enumerate(probes_low):
-                toks = [t for t in pr.replace(" or ", " ").split() if len(t) >= 2]
-                if toks and any(t in txt for t in toks):
-                    best_b = b_idx
-                    break
-            out.append((d, cos_v, best_b))
+            out.append((d, cos_v, f_ranks.get(d.chunk_id, -1)))
         out.sort(key=lambda item: item[1], reverse=True)
         return out
 

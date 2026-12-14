@@ -35,11 +35,14 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     extract_effective_doc_date as extract_effective_doc_date,
 )
 from context_scout.agents.workflow_pkg.agentic_followup_helpers import (
+    build_best_dense_chunk_by_doc,
+    build_concise_title_boost,
     build_hop1_stage_rankings,
     collect_hop_action_bucket,
     compute_pool_stage1_scores,
     deduplicate_hop1_pool_per_doc,
     execute_hop1_pool_tasks,
+    fill_hop1_second_slot_pass,
     resolve_stage1_max_chunks_per_doc,
 )
 from context_scout.agents.workflow_pkg.agentic_tool_dispatch import (
@@ -99,18 +102,8 @@ def _resolve_hop1_rerank_cap(override: int | None) -> int:
 
 
 def _build_concise_title_boost(plan: QueryProbePlan) -> str | None:
-    """Selects selective >=2-term title boost for additive MATERIALIZED _fts_mt branch."""
-    if plan.title_query:
-        return None
-    raw_terms = (
-        list(plan.exact_terms[:4]) or extract_grammatical_content_tokens(plan.full_query)[:4]
-    )
-    clean = [t for t in raw_terms if len(t) >= 4 and " " not in t][:3]
-    if len(clean) >= 2:
-        return " ".join(clean[:2])
-    if plan.phrase_queries:
-        return str(plan.phrase_queries[0])
-    return None
+    """Delegates selective title-boost construction to agentic_followup_helpers."""
+    return build_concise_title_boost(plan)
 
 
 @dataclass
@@ -752,15 +745,15 @@ class AgenticDocRetriever:
             ):
                 top_multi_hit_docs.append(c.doc_id)
         top_anchor_set = set(top_rrf_docs) | set(top_multi_hit_docs)
-        for c in hop1_rrf_pool:
-            if len(scored_chunks) >= rerank_cap:
-                break
-            if c.chunk_id in scored_chunks:
-                continue
-            max_allowed = 2 if c.doc_id in top_anchor_set else 0
-            if per_doc_hop1.get(c.doc_id, 0) < max_allowed:
-                scored_chunks[c.chunk_id] = c
-                per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
+        best_dense_by_doc = build_best_dense_chunk_by_doc(hop1_all, cos_by_id)
+        fill_hop1_second_slot_pass(
+            hop1_rrf_pool=hop1_rrf_pool,
+            scored_chunks=scored_chunks,
+            per_doc_hop1=per_doc_hop1,
+            best_dense_by_doc=best_dense_by_doc,
+            rerank_cap=rerank_cap,
+            allowed_doc_ids=top_anchor_set,
+        )
 
         # Pass 3: Maximize unique-doc breadth across deduplicated Hop-1 pool (1 chunk/doc first)
         for c in hop1_sorted_all:
@@ -773,14 +766,13 @@ class AgenticDocRetriever:
                 per_doc_hop1[c.doc_id] = 1
 
         # Pass 4: Fill remaining budget up to 2 chunks/doc across top-220 deduplicated pool
-        for c in hop1_rrf_pool:
-            if len(scored_chunks) >= rerank_cap:
-                break
-            if c.chunk_id in scored_chunks:
-                continue
-            if per_doc_hop1.get(c.doc_id, 0) < 2:
-                scored_chunks[c.chunk_id] = c
-                per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
+        fill_hop1_second_slot_pass(
+            hop1_rrf_pool=hop1_rrf_pool,
+            scored_chunks=scored_chunks,
+            per_doc_hop1=per_doc_hop1,
+            best_dense_by_doc=best_dense_by_doc,
+            rerank_cap=rerank_cap,
+        )
 
         ce_probs, hop1_rr_fail = self._score_candidates(
             plan.full_query, list(scored_chunks.values()), hop1_rrf

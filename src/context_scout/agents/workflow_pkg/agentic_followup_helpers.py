@@ -547,6 +547,84 @@ def build_hop1_stage_rankings(
     }
 
 
+def build_concise_title_boost(plan: QueryProbePlan) -> str | None:
+    """Selects selective >=2-term title boost preserving short IDs/acronyms."""
+    if plan.title_query:
+        return plan.title_query
+    raw_terms = (
+        list(plan.exact_terms[:5]) or extract_grammatical_content_tokens(plan.full_query)[:5]
+    )
+    clean = [
+        t
+        for t in raw_terms
+        if " " not in t and (len(t) >= 4 or any(c.isdigit() for c in t) or t.isupper())
+    ][:3]
+    if len(clean) >= 2:
+        return " ".join(clean[:2])
+    if len(clean) == 1 and (any(c.isdigit() for c in clean[0]) or clean[0].isupper()):
+        return clean[0]
+    if plan.phrase_queries:
+        return str(plan.phrase_queries[0])
+    return None
+
+
+def build_best_dense_chunk_by_doc(
+    chunks: Sequence[DocChunkRecord],
+    cos_by_id: Mapping[UUID, float],
+) -> dict[str, DocChunkRecord]:
+    """Maps each doc_id to its highest-cosine chunk so 2-slot selection keeps semantic peaks."""
+    best: dict[str, DocChunkRecord] = {}
+    for ch in chunks:
+        prev = best.get(ch.doc_id)
+        if prev is None or cos_by_id.get(ch.chunk_id, 0.0) > cos_by_id.get(prev.chunk_id, 0.0):
+            best[ch.doc_id] = ch
+    return best
+
+
+def pick_second_hop1_chunk_with_dense_diversity(
+    candidate: DocChunkRecord,
+    *,
+    per_doc_count: int,
+    best_dense_by_doc: Mapping[str, DocChunkRecord],
+    scored_chunks: Mapping[UUID, DocChunkRecord],
+) -> DocChunkRecord:
+    """When adding slot #2 for a doc, prefers its top dense chunk if not already selected."""
+    if per_doc_count == 1:
+        dense_c = best_dense_by_doc.get(candidate.doc_id)
+        if dense_c is not None and dense_c.chunk_id not in scored_chunks:
+            return dense_c
+    return candidate
+
+
+def fill_hop1_second_slot_pass(
+    *,
+    hop1_rrf_pool: Sequence[DocChunkRecord],
+    scored_chunks: dict[UUID, DocChunkRecord],
+    per_doc_hop1: dict[str, int],
+    best_dense_by_doc: Mapping[str, DocChunkRecord],
+    rerank_cap: int,
+    allowed_doc_ids: Collection[str] | None = None,
+) -> None:
+    """Fills up to 2 chunks/doc in Hop-1 while preserving each doc's top-cosine chunk."""
+    for c in hop1_rrf_pool:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        if c.chunk_id in scored_chunks:
+            continue
+        if allowed_doc_ids is not None and c.doc_id not in allowed_doc_ids:
+            continue
+        cur_doc_cnt = per_doc_hop1.get(c.doc_id, 0)
+        if cur_doc_cnt < 2:
+            chosen = pick_second_hop1_chunk_with_dense_diversity(
+                c,
+                per_doc_count=cur_doc_cnt,
+                best_dense_by_doc=best_dense_by_doc,
+                scored_chunks=scored_chunks,
+            )
+            scored_chunks[chosen.chunk_id] = chosen
+            per_doc_hop1[chosen.doc_id] = cur_doc_cnt + 1
+
+
 def resolve_stage1_max_chunks_per_doc(explicit: int | None = None) -> int:
     """Returns opt-in Stage-1 per-doc dedup cap (0 = disabled by default)."""
     if explicit is not None:
@@ -559,6 +637,8 @@ def resolve_stage1_max_chunks_per_doc(explicit: int | None = None) -> int:
 
 __all__ = [
     "FOLLOWUP_RERANK_POOL_CAP",
+    "build_best_dense_chunk_by_doc",
+    "build_concise_title_boost",
     "build_hop1_stage_rankings",
     "build_low_ce_hop3_fallback_actions",
     "collect_hop_action_bucket",
@@ -567,6 +647,8 @@ __all__ = [
     "compute_pool_stage1_scores",
     "deduplicate_hop1_pool_per_doc",
     "execute_hop1_pool_tasks",
+    "fill_hop1_second_slot_pass",
+    "pick_second_hop1_chunk_with_dense_diversity",
     "resolve_stage1_fusion_mode",
     "resolve_stage1_max_chunks_per_doc",
     "select_hop_chunks_for_rerank",

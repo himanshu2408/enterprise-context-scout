@@ -558,6 +558,7 @@ def test_tier1a_option_b_no_hyde_self_confirm_flat_margin_bypass_and_tail_reserv
             vec_limit: int = 220,
             per_probe_limit: int = 45,
             include_stale: bool = False,
+            **kwargs: Any,
         ) -> list[tuple[DocChunkRecord, float, int]]:
             rows = super().fetch_agentic_candidate_pool(
                 principal,
@@ -567,6 +568,7 @@ def test_tier1a_option_b_no_hyde_self_confirm_flat_margin_bypass_and_tail_reserv
                 vec_limit=vec_limit,
                 per_probe_limit=per_probe_limit,
                 include_stale=include_stale,
+                **kwargs,
             )
             probes_str = " ".join(str(x) for x in websearch_probes).lower()
             if "hyde hypothetical" in probes_str:
@@ -765,6 +767,7 @@ def test_tier1a_hop1_timeout_hnsw_fallback_and_low_ce_clean_prompt() -> None:
             title_query: Any = None,
             include_stale: bool = False,
             include_quorum_fts: bool = True,
+            **kwargs: Any,
         ) -> list[tuple[DocChunkRecord, float, int]]:
             calls.append(include_quorum_fts)
             if list(websearch_probes) and include_quorum_fts:
@@ -776,7 +779,10 @@ def test_tier1a_hop1_timeout_hnsw_fallback_and_low_ce_clean_prompt() -> None:
                 websearch_probes,
                 vec_limit=vec_limit,
                 per_probe_limit=per_probe_limit,
+                title_query=title_query,
                 include_stale=include_stale,
+                include_quorum_fts=include_quorum_fts,
+                **kwargs,
             )
 
     repo = _TimeoutFallbackRepo()

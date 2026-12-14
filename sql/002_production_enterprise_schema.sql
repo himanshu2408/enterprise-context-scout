@@ -451,6 +451,67 @@ CREATE INDEX IF NOT EXISTS idx_scim_groups_members_gin ON scim_groups USING GIN 
 CREATE INDEX IF NOT EXISTS idx_scim_groups_members_json_gin ON scim_groups USING GIN (members_json jsonb_path_ops);
 
 -- -----------------------------------------------------------------------------
+-- 12b. Tier 2 Scope-Partitioned Lexical BM25 Companion Tables
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS doc_chunk_lexical (
+    chunk_id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL DEFAULT COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, '00000000-0000-0000-0000-000000000001'::uuid),
+    domain_id TEXT NOT NULL,
+    allowed_scopes TEXT[] NOT NULL,
+    source_type TEXT NOT NULL DEFAULT 'enterprise_doc',
+    published_date DATE,
+    authority_weight REAL NOT NULL DEFAULT 1.0,
+    is_stale BOOLEAN NOT NULL DEFAULT FALSE,
+    is_low_signal BOOLEAN NOT NULL DEFAULT FALSE,
+    title_fts TSVECTOR NOT NULL,
+    body_fts TSVECTOR NOT NULL,
+    title_token_count BIGINT NOT NULL DEFAULT 0 CHECK (title_token_count >= 0),
+    body_token_count BIGINT NOT NULL DEFAULT 0 CHECK (body_token_count >= 0),
+    CONSTRAINT fk_doc_chunk_lexical_chunk FOREIGN KEY (chunk_id)
+        REFERENCES doc_chunks(chunk_id) ON DELETE CASCADE,
+    CONSTRAINT fk_doc_chunk_lexical_tenant_domain FOREIGN KEY (tenant_id, domain_id)
+        REFERENCES domain_packs(tenant_id, domain_id) ON DELETE CASCADE,
+    CONSTRAINT chk_doc_chunk_lexical_tenant_nn CHECK (tenant_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_chunk_lexical_body_fts ON doc_chunk_lexical USING GIN (body_fts);
+CREATE INDEX IF NOT EXISTS idx_doc_chunk_lexical_title_fts ON doc_chunk_lexical USING GIN (title_fts);
+CREATE INDEX IF NOT EXISTS idx_doc_chunk_lexical_scopes ON doc_chunk_lexical USING GIN (allowed_scopes);
+CREATE INDEX IF NOT EXISTS idx_doc_chunk_lexical_tenant_domain ON doc_chunk_lexical (tenant_id, domain_id);
+
+CREATE TABLE IF NOT EXISTS doc_term_stats (
+    tenant_id UUID NOT NULL DEFAULT COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, '00000000-0000-0000-0000-000000000001'::uuid),
+    domain_id TEXT NOT NULL,
+    scope_signature TEXT NOT NULL,
+    term TEXT NOT NULL,
+    allowed_scopes TEXT[] NOT NULL,
+    doc_freq BIGINT NOT NULL DEFAULT 0 CHECK (doc_freq >= 0),
+    PRIMARY KEY (tenant_id, domain_id, scope_signature, term),
+    CONSTRAINT fk_doc_term_stats_tenant_domain FOREIGN KEY (tenant_id, domain_id)
+        REFERENCES domain_packs(tenant_id, domain_id) ON DELETE CASCADE,
+    CONSTRAINT chk_doc_term_stats_tenant_nn CHECK (tenant_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_term_stats_lookup ON doc_term_stats (tenant_id, domain_id, term);
+CREATE INDEX IF NOT EXISTS idx_doc_term_stats_scopes ON doc_term_stats USING GIN (allowed_scopes);
+
+CREATE TABLE IF NOT EXISTS doc_corpus_stats (
+    tenant_id UUID NOT NULL DEFAULT COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, '00000000-0000-0000-0000-000000000001'::uuid),
+    domain_id TEXT NOT NULL,
+    scope_signature TEXT NOT NULL,
+    allowed_scopes TEXT[] NOT NULL,
+    chunk_count BIGINT NOT NULL DEFAULT 0 CHECK (chunk_count >= 0),
+    total_body_tokens BIGINT NOT NULL DEFAULT 0 CHECK (total_body_tokens >= 0),
+    total_title_tokens BIGINT NOT NULL DEFAULT 0 CHECK (total_title_tokens >= 0),
+    PRIMARY KEY (tenant_id, domain_id, scope_signature),
+    CONSTRAINT fk_doc_corpus_stats_tenant_domain FOREIGN KEY (tenant_id, domain_id)
+        REFERENCES domain_packs(tenant_id, domain_id) ON DELETE CASCADE,
+    CONSTRAINT chk_doc_corpus_stats_tenant_nn CHECK (tenant_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_corpus_stats_scopes ON doc_corpus_stats USING GIN (allowed_scopes);
+
+-- -----------------------------------------------------------------------------
 -- 13. FORCE Row-Level Security (RLS) on All Enterprise Tables
 -- -----------------------------------------------------------------------------
 ALTER TABLE repositories ENABLE ROW LEVEL SECURITY;
@@ -630,6 +691,63 @@ CREATE POLICY rls_scim_groups_tenant ON scim_groups
     USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
     WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
 
+ALTER TABLE doc_chunk_lexical ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_chunk_lexical FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_doc_chunk_lexical_scope ON doc_chunk_lexical;
+CREATE POLICY rls_doc_chunk_lexical_scope ON doc_chunk_lexical
+    USING (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+        AND (
+            allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')
+            OR 'system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+        )
+    )
+    WITH CHECK (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+        AND (
+            allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')
+            OR 'system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+        )
+    );
+
+ALTER TABLE doc_term_stats ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_term_stats FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_doc_term_stats_scope ON doc_term_stats;
+CREATE POLICY rls_doc_term_stats_scope ON doc_term_stats
+    USING (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+        AND (
+            allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')
+            OR 'system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+        )
+    )
+    WITH CHECK (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+        AND (
+            allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')
+            OR 'system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+        )
+    );
+
+ALTER TABLE doc_corpus_stats ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_corpus_stats FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_doc_corpus_stats_scope ON doc_corpus_stats;
+CREATE POLICY rls_doc_corpus_stats_scope ON doc_corpus_stats
+    USING (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+        AND (
+            allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')
+            OR 'system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+        )
+    )
+    WITH CHECK (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+        AND (
+            allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')
+            OR 'system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+        )
+    );
+
 -- -----------------------------------------------------------------------------
 -- 14. Grant Permissions to scout_app_user Role
 -- -----------------------------------------------------------------------------
@@ -648,7 +766,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     model_artifacts,
     audit_events,
     scim_users,
-    scim_groups
+    scim_groups,
+    doc_chunk_lexical,
+    doc_term_stats,
+    doc_corpus_stats
 TO scout_app_user;
 
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_source_type

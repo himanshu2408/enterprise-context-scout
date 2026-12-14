@@ -286,6 +286,7 @@ def test_pr3_confidence_gate_bypasses_confident_hop1_and_splits_tier_a_vs_llm() 
             vec_limit: int = 220,
             per_probe_limit: int = 45,
             include_stale: bool = False,
+            **kwargs: Any,
         ) -> list[tuple[DocChunkRecord, float, int]]:
             rows = super().fetch_agentic_candidate_pool(
                 principal,
@@ -295,6 +296,7 @@ def test_pr3_confidence_gate_bypasses_confident_hop1_and_splits_tier_a_vs_llm() 
                 vec_limit=vec_limit,
                 per_probe_limit=per_probe_limit,
                 include_stale=include_stale,
+                **kwargs,
             )
             return [(r, cos, f) for r, cos, f in rows if cos >= 0.5]
 
@@ -415,6 +417,7 @@ def test_pr3_hop3_cross_ref_dedup_and_single_pass_batched_query_conditioned_scor
             vec_limit: int = 220,
             per_probe_limit: int = 45,
             include_stale: bool = False,
+            **kwargs: Any,
         ) -> list[tuple[DocChunkRecord, float, int]]:
             rows = super().fetch_agentic_candidate_pool(
                 principal,
@@ -424,6 +427,7 @@ def test_pr3_hop3_cross_ref_dedup_and_single_pass_batched_query_conditioned_scor
                 vec_limit=vec_limit,
                 per_probe_limit=per_probe_limit,
                 include_stale=include_stale,
+                **kwargs,
             )
             return [(r, cos, f) for r, cos, f in rows if cos >= 0.85]
 

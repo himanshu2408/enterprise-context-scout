@@ -34,6 +34,9 @@ CANONICAL_PG17_TABLES: Final[frozenset[str]] = frozenset(
         "audit_events",
         "scim_users",
         "scim_groups",
+        "doc_chunk_lexical",
+        "doc_term_stats",
+        "doc_corpus_stats",
     }
 )
 
@@ -587,6 +590,44 @@ class RankedSearchHit:
     vector_rank: int | None
 
 
+@dataclass(frozen=True)
+class DocChunkLexicalRecord:
+    chunk_id: UUID
+    domain_id: str
+    allowed_scopes: list[str]
+    source_type: str = "enterprise_doc"
+    published_date: date | None = None
+    authority_weight: float = 1.0
+    is_stale: bool = False
+    is_low_signal: bool = False
+    title_fts: str = ""
+    body_fts: str = ""
+    title_token_count: int = 0
+    body_token_count: int = 0
+    tenant_id: UUID = DEFAULT_TENANT_ID
+
+
+@dataclass(frozen=True)
+class DocTermStatsRecord:
+    domain_id: str
+    scope_signature: str
+    term: str
+    allowed_scopes: list[str]
+    doc_freq: int = 0
+    tenant_id: UUID = DEFAULT_TENANT_ID
+
+
+@dataclass(frozen=True)
+class DocCorpusStatsRecord:
+    domain_id: str
+    scope_signature: str
+    allowed_scopes: list[str]
+    chunk_count: int = 0
+    total_body_tokens: int = 0
+    total_title_tokens: int = 0
+    tenant_id: UUID = DEFAULT_TENANT_ID
+
+
 CANONICAL_TABLE_RECORD_CLASSES: Final[dict[str, type[Any]]] = {
     "domain_packs": DomainPackRecord,
     "code_files": CodeFileRecord,
@@ -611,4 +652,7 @@ CANONICAL_TABLE_RECORD_CLASSES: Final[dict[str, type[Any]]] = {
     "audit_events": AuditEventRecord,
     "scim_users": ScimUserRecord,
     "scim_groups": ScimGroupRecord,
+    "doc_chunk_lexical": DocChunkLexicalRecord,
+    "doc_term_stats": DocTermStatsRecord,
+    "doc_corpus_stats": DocCorpusStatsRecord,
 }

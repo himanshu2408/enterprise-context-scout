@@ -2,7 +2,7 @@
 
 Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own table so subsets (`dev50`, `dev150`, `test350_blind`) are never mixed.
 
-## Split: `dev50` (`48` runs)
+## Split: `dev50` (`53` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -54,8 +54,13 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-13 22:37Z | `tier1b_dev50_modernbert_qwen4b` | `direct_run` | `648e84e7*` · Tier-1B · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 84.50% | 86.28% | 69.23% | 65.00% | 17218.6 | 29545.0 | 0 / 0 | `ABLATION` | gte-reranker-modernbert-base@1024 -> Qwen3-Reranker-4B-mxfp8 cascade (k=60 RRF, ef=200) |
 | 2026-12-13 23:59Z | `tier1b_dev150_modernbert_qwen4b` | `matched_subset_projection` | `648e84e7*` · Tier-1B · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 84.50% | 86.28% | 69.23% | 65.00% | — | — | — / — | `ABLATION` | Dev-150 gte-reranker-modernbert-base@1024 -> Qwen3-Reranker-4B-mxfp8 (ef=200, dedup-2, k=60 RRF) |
 | 2026-12-14 00:21Z | `tier1b_dev150_bge_1024` | `matched_subset_projection` | `648e84e7*` · Tier-1B · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 79.15% | 81.84% | 85.57% | 69.23% | 65.00% | — | — | — / — | `ABLATION` | Dev-150 bge-v2-m3@1024 + ef=200 + dedup-2 + cap=200 + k=60 RRF |
+| 2026-12-14 13:06Z | `tier2_dev50` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 76.17% | 80.78% | 81.31% | 61.54% | 65.00% | 4843.7 | 13689.4 | 0 / 0 | `ABLATION` | PG17 FORCE RLS Corpus-IDF BM25 + direct Title-FTS + O(n) compound tokens |
+| 2026-12-14 13:21Z | `tier2_dev50_v2` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 78.30% | 82.91% | 83.44% | 61.54% | 65.00% | 4527.6 | 13894.0 | 0 / 0 | `ABLATION` | Slot-2 dense chunk preservation + f_pool_cap>=450 + PG17 FORCE RLS BM25 |
+| 2026-12-14 13:40Z | `tier2_dev150` | `matched_subset_projection` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 78.30% | 82.91% | 83.44% | 61.54% | 65.00% | — | — | — / — | `ABLATION` | PG17 FORCE RLS Corpus-IDF BM25 + direct Title-FTS + O(n) compound tokens + slot-2 dense diversity |
+| 2026-12-14 13:54Z | `tier2_dev50_v3` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.04% | 69.23% | 65.00% | 5871.5 | 15209.6 | 0 / 0 | `ABLATION` | PG17 FORCE RLS BM25 (<=2/doc, quorum +18, cap=135) + direct Title-FTS + slot-2 dense diversity + hop1 cap=280 |
+| 2026-12-14 14:16Z | `tier2_dev150_v2` | `matched_subset_projection` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.04% | 69.23% | 65.00% | — | — | — / — | `ABLATION` | PG17 FORCE RLS BM25 (<=2/doc, quorum +18, cap=135) + direct Title-FTS + slot-2 dense diversity + hop1 cap=280 |
 
-## Split: `dev150` (`36` runs)
+## Split: `dev150` (`38` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -95,6 +100,8 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-13 21:20Z | `tier1a_gaprestore_dev150` | `direct_run` | `f4055f8e` · Tier-1A · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 73.94% | 79.11% | 82.24% | 65.79% | 63.33% | 4856.5 | 47653.7 | 0 / 0 | `REJECTED` | 1-shot analyze_gaps_with_llm <0.74 restore (79.11% R@10 < 79.73% clean; reverted) |
 | 2026-12-13 23:59Z | `tier1b_dev150_modernbert_qwen4b` | `direct_run` | `648e84e7*` · Tier-1B · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic+LLM (Qwen3.8-27B-4bit)` | 73.12% | 79.49% | 81.50% | 65.79% | 59.86% | 21343.4 | 63899.3 | 0 / 0 | `ABLATION` | Dev-150 gte-reranker-modernbert-base@1024 -> Qwen3-Reranker-4B-mxfp8 (ef=200, dedup-2, k=60 RRF) |
 | 2026-12-14 00:21Z | `tier1b_dev150_bge_1024` | `direct_run` | `648e84e7*` · Tier-1B · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 73.59% | 78.88% | 82.36% | 65.79% | 61.25% | 5983.1 | 14735.4 | 0 / 0 | `ABLATION` | Dev-150 bge-v2-m3@1024 + ef=200 + dedup-2 + cap=200 + k=60 RRF |
+| 2026-12-14 13:40Z | `tier2_dev150` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 73.75% | 78.69% | 81.97% | 63.16% | 63.33% | 4806.0 | 13800.5 | 0 / 0 | `ABLATION` | PG17 FORCE RLS Corpus-IDF BM25 + direct Title-FTS + O(n) compound tokens + slot-2 dense diversity |
+| 2026-12-14 14:16Z | `tier2_dev150_v2` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 75.09% | 79.40% | 82.89% | 63.16% | 63.33% | 5928.4 | 14709.4 | 0 / 0 | `ABLATION` | PG17 FORCE RLS BM25 (<=2/doc, quorum +18, cap=135) + direct Title-FTS + slot-2 dense diversity + hop1 cap=280 |
 
 ## Split: `test350_blind` (`6` runs)
 

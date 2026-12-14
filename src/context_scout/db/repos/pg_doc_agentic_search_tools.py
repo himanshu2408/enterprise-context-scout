@@ -12,7 +12,6 @@ from psycopg import Connection
 
 from context_scout.db.repos.pg_doc_agentic_tools import (
     _DOC_CHUNK_SELECT_COLS,
-    _PG_ENGLISH_STOPWORDS,
     _build_metadata_where,
     _build_quorum_anchor_tsquery,
     _build_stale_where,
@@ -23,6 +22,13 @@ from context_scout.db.repos.pg_doc_agentic_tools import (
     _format_scope_gin_where,
     _read_principal_scopes,
     _row_to_full_doc_chunk,
+)
+from context_scout.db.repos.pg_lexical_bm25 import (
+    PG_ENGLISH_STOPWORDS as _PG_ENGLISH_STOPWORDS,
+)
+from context_scout.db.repos.pg_lexical_bm25 import (
+    build_compound_tsquery_expr,
+    search_lexical_exact_bm25,
 )
 from context_scout.db.schema import DocChunkRecord
 from context_scout.retrieval.zoekt.query_builder import (
@@ -401,40 +407,116 @@ class _PgDocAgenticSearchToolsMixin:
         )
 
         if clean_title:
-            title_tsq = _build_title_anchor_tsquery(clean_title)
-            t_fn = "to_tsquery" if title_tsq else "plainto_tsquery"
-            t_arg = title_tsq or clean_title
+            has_lex_row = (
+                conn.execute(
+                    "SELECT 1 FROM doc_corpus_stats WHERE domain_id = %s LIMIT 1;",
+                    (domain_id,),
+                ).fetchone()
+                if hasattr(conn, "info")
+                else None
+            )
             title_cap = min(gin_cap, 400)
-            cte_sql = f"""
-                _meta_fts AS MATERIALIZED (
-                    SELECT dc.chunk_id, dc.doc_title, dc.section_heading
-                    FROM doc_chunks dc
-                    WHERE dc.domain_id = %s
-                      {stale_sql}
-                      AND NOT dc.is_low_signal
-                      AND dc.authority_weight > 0.0
-                      {scope_sql}
-                      {meta_sql}
-                      AND dc.fts_doc @@ {t_fn}('english', %s)
-                    LIMIT %s
-                ),
-                _meta_pool AS MATERIALIZED (
-                    SELECT m.chunk_id, 0.0::float8 AS rank_score
-                    FROM _meta_fts m
-                    WHERE to_tsvector(
-                        'english',
-                        COALESCE(m.doc_title, '') || ' ' || COALESCE(m.section_heading, '')
-                    ) @@ {t_fn}('english', %s)
+            if has_lex_row is not None:
+                comp_title_tsq = build_compound_tsquery_expr(clean_title, max_terms=6)
+                t_fn = "to_tsquery" if comp_title_tsq else "plainto_tsquery"
+                t_arg = comp_title_tsq or clean_title
+                dcl_stale = _build_stale_where(alias="dcl", include_stale=include_stale)
+                dcl_scope, dcl_scope_p = _format_scope_gin_where(scopes, alias="dcl")
+                dcl_meta, dcl_meta_p = _build_metadata_where(
+                    alias="dcl",
+                    source_types=eff_source_types,
+                    published_after=published_after,
+                    published_before=published_before,
                 )
-            """
-            cte_params: list[Any] = [
-                domain_id,
-                *scope_params,
-                *meta_params,
-                t_arg,
-                title_cap,
-                t_arg,
-            ]
+                cte_sql = f"""
+                    _meta_pool AS MATERIALIZED (
+                        SELECT dcl.chunk_id,
+                               ts_rank_cd(dcl.title_fts, {t_fn}('english', %s)) AS rank_score
+                        FROM doc_chunk_lexical dcl
+                        WHERE dcl.domain_id = %s
+                          {dcl_stale}
+                          AND NOT dcl.is_low_signal
+                          AND dcl.authority_weight > 0.0
+                          {dcl_scope}
+                          {dcl_meta}
+                          AND dcl.title_fts @@ {t_fn}('english', %s)
+                        LIMIT %s
+                    )
+                """
+                cte_params = [
+                    t_arg,
+                    domain_id,
+                    *dcl_scope_p,
+                    *dcl_meta_p,
+                    t_arg,
+                    title_cap,
+                ]
+            else:
+                title_tsq = _build_title_anchor_tsquery(clean_title)
+                t_fn = "to_tsquery" if title_tsq else "plainto_tsquery"
+                t_arg = title_tsq or clean_title
+                cte_sql = f"""
+                    _meta_fts AS MATERIALIZED (
+                        SELECT dc.chunk_id, dc.doc_title, dc.section_heading
+                        FROM doc_chunks dc
+                        WHERE dc.domain_id = %s
+                          {stale_sql}
+                          AND NOT dc.is_low_signal
+                          AND dc.authority_weight > 0.0
+                          {scope_sql}
+                          {meta_sql}
+                          AND dc.fts_doc @@ {t_fn}('english', %s)
+                        LIMIT %s
+                    ),
+                    _meta_pool AS MATERIALIZED (
+                        SELECT m.chunk_id, 0.0::float8 AS rank_score
+                        FROM _meta_fts m
+                        WHERE to_tsvector(
+                            'english',
+                            COALESCE(m.doc_title, '') || ' ' || COALESCE(m.section_heading, '')
+                        ) @@ {t_fn}('english', %s)
+                    )
+                """
+                cte_params = [
+                    domain_id,
+                    *scope_params,
+                    *meta_params,
+                    t_arg,
+                    title_cap,
+                    t_arg,
+                ]
+        elif fts_seed:
+            bm25_meta_hits = (
+                search_lexical_exact_bm25(
+                    conn,
+                    domain_id,
+                    exact_terms=fts_seed.split(),
+                    phrase_queries=(),
+                    clean_title="",
+                    scopes=scopes,
+                    stale_sql=stale_sql,
+                    scope_sql=scope_sql,
+                    scope_params=scope_params,
+                    meta_sql=meta_sql,
+                    meta_params=meta_params,
+                    gin_cap=gin_cap,
+                    limit_k=limit_k,
+                    row_to_chunk_fn=_row_to_full_doc_chunk,
+                    chunk_select_cols=_DOC_CHUNK_SELECT_COLS,
+                )
+                if hasattr(conn, "info")
+                else None
+            )
+            if bm25_meta_hits is not None:
+                dedup_docs: list[DocChunkRecord] = []
+                seen_dids: set[str] = set()
+                for rec in bm25_meta_hits:
+                    if rec.doc_id not in seen_dids:
+                        seen_dids.add(rec.doc_id)
+                        dedup_docs.append(rec)
+                        if len(dedup_docs) >= limit_k:
+                            break
+                return dedup_docs
         elif fts_seed:
             quorum_tsq = _build_quorum_anchor_tsquery([fts_seed])
             ts_fn = "to_tsquery" if quorum_tsq else "plainto_tsquery"

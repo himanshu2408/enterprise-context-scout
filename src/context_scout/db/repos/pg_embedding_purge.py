@@ -12,6 +12,7 @@ from uuid import UUID
 
 from psycopg import Connection
 
+from context_scout.db.repos.pg_lexical_bm25 import purge_lexical_for_doc_filter
 from context_scout.db.repos.types_and_helpers import (
     _as_opt_dt,
     normalize_purge_selectors,
@@ -578,6 +579,7 @@ class _PgEmbeddingAndPurgeMixin:
             "code_files": 0,
             "repo_commits": 0,
             "repositories": 0,
+            "doc_chunk_lexical": 0,
             "doc_chunks": 0,
             "confluence_pages": 0,
             "jira_issues": 0,
@@ -589,6 +591,9 @@ class _PgEmbeddingAndPurgeMixin:
             target_doc_id = f"jira:{jira_issue_key}"
 
         if target_doc_id:
+            counts["doc_chunk_lexical"] += purge_lexical_for_doc_filter(
+                conn, domain_id, doc_id=target_doc_id
+            )
             cur = conn.execute(
                 "DELETE FROM doc_chunks WHERE domain_id = %s AND doc_id = %s;",
                 (domain_id, target_doc_id),
@@ -774,6 +779,9 @@ class _PgEmbeddingAndPurgeMixin:
 
         if include_derived_wiki and repo_name:
             clean_repo = repo_name.replace("/", "_")
+            counts["doc_chunk_lexical"] += purge_lexical_for_doc_filter(
+                conn, domain_id, wiki_doc_variants=(repo_name, clean_repo)
+            )
             cur_wiki = conn.execute(
                 """
                 DELETE FROM doc_chunks
