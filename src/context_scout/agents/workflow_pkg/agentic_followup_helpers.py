@@ -547,6 +547,16 @@ def build_hop1_stage_rankings(
     }
 
 
+def resolve_stage1_max_chunks_per_doc(explicit: int | None = None) -> int:
+    """Returns opt-in Stage-1 per-doc dedup cap (0 = disabled by default)."""
+    if explicit is not None:
+        return max(0, int(explicit))
+    raw = (os.environ.get("SCOUT_STAGE1_MAX_CHUNKS_PER_DOC") or "").strip()
+    if raw.isdigit():
+        return max(0, int(raw))
+    return 0
+
+
 __all__ = [
     "FOLLOWUP_RERANK_POOL_CAP",
     "build_hop1_stage_rankings",
@@ -558,5 +568,6 @@ __all__ = [
     "deduplicate_hop1_pool_per_doc",
     "execute_hop1_pool_tasks",
     "resolve_stage1_fusion_mode",
+    "resolve_stage1_max_chunks_per_doc",
     "select_hop_chunks_for_rerank",
 ]

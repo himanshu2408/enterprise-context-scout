@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from context_scout.agents.intent_router import decompose_query_facets
@@ -615,3 +619,88 @@ def enrich_layer_a_report_payload(
     report["helper_mlx_evictions"] = int(helper_stats.get("evictions", 0) or 0)
     report["peak_metal_gb"] = round(float(mem.get("active_plus_cache_peak_mib", 0.0)) / 1024.0, 3)
     return report
+
+
+def finalize_layer_a_report(
+    *,
+    report: dict[str, Any],
+    overall_rep: LayerARetrievalReport,
+    cat_reports: Mapping[str, LayerARetrievalReport],
+    reranker: Any | None,
+    report_path: Path,
+    cache_dir: Path,
+    questions: Sequence[Any],
+    run_tag: str | None,
+) -> dict[str, Any]:
+    """Enriches, writes, and auto-appends a Layer A evaluation report to the benchmark ledger."""
+    enrich_layer_a_report_payload(
+        report, overall_rep=overall_rep, cat_reports=cat_reports, reranker=reranker
+    )
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if run_tag or os.environ.get("SCOUT_BENCHMARK_LEDGER_DIR"):
+        try:
+            from context_scout.evals.benchmark_run_ledger import record_erb_layer_a_run
+
+            record_erb_layer_a_run(
+                report=report,
+                report_path=report_path,
+                cache_dir=cache_dir,
+                questions_by_id={q.query_id: q for q in questions},
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Layer A ledger append skipped (%s): %s", type(exc).__name__, exc
+            )
+    return report
+
+
+def finalize_layer_b_summary(
+    *,
+    summary: dict[str, Any],
+    rows_out: Sequence[Mapping[str, Any]],
+    reports_dir: Path,
+    scale: str,
+    split: str,
+    subset_suffix: str,
+    tag_suffix: str,
+    gen_path: Path,
+    run_tag: str | None,
+    cache_dir: Path,
+) -> dict[str, Any]:
+    """Exports Onyx answers, writes Layer B summary JSON, and auto-appends to the ledger."""
+    if run_tag:
+        from context_scout.evals.enterprise_rag_bench.official_bench_exporter import (
+            export_onyx_answers_jsonl,
+        )
+
+        export_onyx_answers_jsonl(
+            [
+                {
+                    "question_id": r["query_id"],
+                    "answer": r.get("answer") or r.get("answer_excerpt") or "",
+                    "document_ids": r.get("cited_doc_ids") or [],
+                    "abstained": bool(r.get("abstained", False)),
+                }
+                for r in rows_out
+            ],
+            reports_dir / f"answers_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl",
+        )
+    summary_path = reports_dir / f"layer_b_{scale}_{split}{subset_suffix}{tag_suffix}.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if run_tag or os.environ.get("SCOUT_BENCHMARK_LEDGER_DIR"):
+        try:
+            from context_scout.evals.benchmark_run_ledger import record_erb_layer_b_stage0_run
+
+            record_erb_layer_b_stage0_run(
+                summary=summary,
+                summary_path=summary_path,
+                generations_jsonl=gen_path,
+                rows_out=rows_out,
+                run_tag=run_tag,
+                cache_dir=cache_dir,
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Layer B ledger append skipped (%s): %s", type(exc).__name__, exc
+            )
+    return summary

@@ -40,6 +40,7 @@ from context_scout.agents.workflow_pkg.agentic_followup_helpers import (
     compute_pool_stage1_scores,
     deduplicate_hop1_pool_per_doc,
     execute_hop1_pool_tasks,
+    resolve_stage1_max_chunks_per_doc,
 )
 from context_scout.agents.workflow_pkg.agentic_tool_dispatch import (
     FOLLOWUP_RERANK_POOL_CAP,
@@ -681,8 +682,13 @@ class AgenticDocRetriever:
             reverse=True,
         )
 
-        hop1_dedup = deduplicate_hop1_pool_per_doc(
-            hop1_all, cos_by_id, fts_rank_by_id, max_chunks_per_doc=2
+        dedup_cap = resolve_stage1_max_chunks_per_doc()
+        hop1_dedup = (
+            deduplicate_hop1_pool_per_doc(
+                hop1_all, cos_by_id, fts_rank_by_id, max_chunks_per_doc=dedup_cap
+            )
+            if dedup_cap > 0
+            else hop1_all
         )
         hop1_rrf = self._compute_pool_rrf(hop1_dedup, cos_by_id, fts_rank_by_id)
 

@@ -98,7 +98,7 @@ class RLSConnectionManager:
         lock_timeout_ms: int | None = None,
         idle_tx_timeout_ms: int | None = None,
         connect_timeout_s: int | None = None,
-        hnsw_ef_search: int = 200,
+        hnsw_ef_search: int = 160,
         hnsw_max_scan_tuples: int = 80_000,
     ) -> None:
         self._app_db_url = app_db_url
@@ -107,7 +107,9 @@ class RLSConnectionManager:
         self._min_size = max(1, min_size)
         self._connect_timeout_s = _resolve_connect_timeout_s(connect_timeout_s)
         self._pool_timeout_s = _resolve_pool_timeout_s(self._connect_timeout_s)
-        self._hnsw_ef_search = max(10, hnsw_ef_search)
+        env_ef = (os.environ.get("SCOUT_HNSW_EF_SEARCH") or "").strip()
+        eff_ef = int(env_ef) if (hnsw_ef_search == 160 and env_ef.isdigit()) else hnsw_ef_search
+        self._hnsw_ef_search = max(10, eff_ef)
         self._hnsw_max_scan_tuples = max(1000, hnsw_max_scan_tuples)
         if pool_role == PoolRole.INGESTION:
             self._max_size = max_size if max_size is not None else 8

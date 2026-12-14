@@ -69,13 +69,22 @@ def _make_chunk(doc_id: str, ordinal: int, text: str = "body") -> DocChunkRecord
     )
 
 
-def test_hnsw_ef_search_raised_to_200_in_session_and_adapter() -> None:
+def test_hnsw_ef_search_defaults_160_and_honors_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SCOUT_HNSW_EF_SEARCH", raising=False)
     mgr = RLSConnectionManager(
         "postgresql://scout_app_user@127.0.0.1:5432/context_scout", use_pool=False
     )
-    assert mgr._hnsw_ef_search == 200
+    assert mgr._hnsw_ef_search == 160
+    monkeypatch.setenv("SCOUT_HNSW_EF_SEARCH", "200")
+    mgr_200 = RLSConnectionManager(
+        "postgresql://scout_app_user@127.0.0.1:5432/context_scout", use_pool=False
+    )
+    assert mgr_200._hnsw_ef_search == 200
     common_src = Path("src/context_scout/mcp_servers/common.py").read_text(encoding="utf-8")
-    assert "SET LOCAL hnsw.ef_search = '200';" in common_src
+    assert "SCOUT_HNSW_EF_SEARCH" in common_src
+    assert 'else "160"' in common_src
 
 
 def test_deduplicate_hop1_pool_per_doc_preserves_top_cos_and_top_fts() -> None:
@@ -130,7 +139,9 @@ def test_compute_pool_dbsf_zero_anchored_prevents_tail_lexical_floor() -> None:
     assert compute_pool_rrf(chunks[:2], cos_by_id, fts_by_id)
 
 
-def test_agentic_retriever_keeps_full_pool_for_multi_hit_and_pins_while_deduping_rerank() -> None:
+def test_agentic_retriever_keeps_full_pool_for_multi_hit_and_pins_while_deduping_rerank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     d_multi = [_make_chunk("doc_multi", i, f"ENG-77 detail {i}") for i in range(4)]
     d_extra = [_make_chunk(f"doc_{i}", 0, "general note") for i in range(6)]
     all_rows = [
@@ -179,6 +190,7 @@ def test_agentic_retriever_keeps_full_pool_for_multi_hit_and_pins_while_deduping
         allowed_scopes=["public_eng"],
         tenant_id=UUID("11111111-2222-4333-8444-555555555555"),
     )
+    monkeypatch.setenv("SCOUT_STAGE1_MAX_CHUNKS_PER_DOC", "2")
     res = retriever.retrieve(
         principal=principal,
         domain_id="dom",
@@ -228,6 +240,8 @@ def test_modernbert_registry_mps_kwargs_and_1024_overrides(
     monkeypatch.delenv("SCOUT_RERANKER_MODEL_ID", raising=False)
     monkeypatch.delenv("SCOUT_RERANKER_STAGE1_MAX_LENGTH", raising=False)
     monkeypatch.delenv("SCOUT_RERANKER_MAX_LENGTH", raising=False)
+    assert resolve_stage1_reranker_config(ScoutSettings()) == ("BAAI/bge-reranker-v2-m3", 512)
+    monkeypatch.setenv("SCOUT_RERANKER_STAGE1_MAX_LENGTH", "1024")
     assert resolve_stage1_reranker_config(ScoutSettings()) == ("BAAI/bge-reranker-v2-m3", 1024)
 
     monkeypatch.setenv("SCOUT_RERANKER_MODEL_ID", "Alibaba-NLP/gte-reranker-modernbert-base")

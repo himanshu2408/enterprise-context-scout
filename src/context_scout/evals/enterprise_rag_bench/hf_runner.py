@@ -5,8 +5,6 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
-import logging
-import os
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -39,8 +37,9 @@ from context_scout.evals.enterprise_rag_bench.chat_aware_chunker import (
 )
 from context_scout.evals.enterprise_rag_bench.evaluator import (
     BenchQueryCase,
-    enrich_layer_a_report_payload,
     evaluate_layer_a_with_breakdown,
+    finalize_layer_a_report,
+    finalize_layer_b_summary,
 )
 from context_scout.evals.enterprise_rag_bench.exact_knn_oracle import (
     evaluate_hnsw_vs_exact_knn,
@@ -774,9 +773,6 @@ def run_oracle_and_layer_a(
             stage_rankings_by_query_id=stage_rankings_by_qid,
             doc_scores_by_query_id=doc_scores_by_qid,
         )
-        telemetry_extra = enrich_layer_a_report_payload(
-            {}, overall_rep=overall_rep, cat_reports=cat_reports, reranker=reranker
-        )
     finally:
         if sub_dirty:
             q_sub_cache_path.write_text(json.dumps(cached_subvecs), encoding="utf-8")
@@ -851,33 +847,16 @@ def run_oracle_and_layer_a(
         },
         "by_category": by_cat,
     }
-    enrich_layer_a_report_payload(
-        report, overall_rep=overall_rep, cat_reports=cat_reports, reranker=reranker
+    return finalize_layer_a_report(
+        report=report,
+        overall_rep=overall_rep,
+        cat_reports=cat_reports,
+        reranker=reranker,
+        report_path=reports_dir / f"layer_a_{scale}_{split}{subset_suffix}{suffix}.json",
+        cache_dir=cache_dir,
+        questions=questions,
+        run_tag=run_tag,
     )
-    for k in (
-        "reranker_model_id",
-        "process_mlx_evictions",
-        "helper_mlx_evictions",
-        "peak_metal_gb",
-    ):
-        report[k] = telemetry_extra[k]
-    report_path = reports_dir / f"layer_a_{scale}_{split}{subset_suffix}{suffix}.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    if run_tag or os.environ.get("SCOUT_BENCHMARK_LEDGER_DIR"):
-        try:
-            from context_scout.evals.benchmark_run_ledger import record_erb_layer_a_run
-
-            record_erb_layer_a_run(
-                report=report,
-                report_path=report_path,
-                cache_dir=cache_dir,
-                questions_by_id={q.query_id: q for q in questions},
-            )
-        except Exception as exc:
-            logging.getLogger(__name__).warning(
-                "Layer A ledger append skipped (%s): %s", type(exc).__name__, exc
-            )
-    return report
 
 
 def run_layer_b_live_eval(
@@ -1053,39 +1032,15 @@ def run_layer_b_live_eval(
         "answer_correctness": round(sum(int(r["answer_correct"]) for r in rows_out) / n, 6),
         "answer_completeness": round(sum(float(r["completeness"]) for r in rows_out) / n, 6),
     }
-    if run_tag:
-        from context_scout.evals.enterprise_rag_bench.official_bench_exporter import (
-            export_onyx_answers_jsonl,
-        )
-
-        export_onyx_answers_jsonl(
-            [
-                {
-                    "question_id": r["query_id"],
-                    "answer": r.get("answer") or r.get("answer_excerpt") or "",
-                    "document_ids": r.get("cited_doc_ids") or [],
-                    "abstained": bool(r.get("abstained", False)),
-                }
-                for r in rows_out
-            ],
-            reports_dir / f"answers_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl",
-        )
-    summary_path = reports_dir / f"layer_b_{scale}_{split}{subset_suffix}{tag_suffix}.json"
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    if run_tag or os.environ.get("SCOUT_BENCHMARK_LEDGER_DIR"):
-        try:
-            from context_scout.evals.benchmark_run_ledger import record_erb_layer_b_stage0_run
-
-            record_erb_layer_b_stage0_run(
-                summary=summary,
-                summary_path=summary_path,
-                generations_jsonl=gen_path,
-                rows_out=rows_out,
-                run_tag=run_tag,
-                cache_dir=cache_dir,
-            )
-        except Exception as exc:
-            logging.getLogger(__name__).warning(
-                "Layer B ledger append skipped (%s): %s", type(exc).__name__, exc
-            )
-    return summary
+    return finalize_layer_b_summary(
+        summary=summary,
+        rows_out=rows_out,
+        reports_dir=reports_dir,
+        scale=scale,
+        split=split,
+        subset_suffix=subset_suffix,
+        tag_suffix=tag_suffix,
+        gen_path=gen_path,
+        run_tag=run_tag,
+        cache_dir=cache_dir,
+    )
