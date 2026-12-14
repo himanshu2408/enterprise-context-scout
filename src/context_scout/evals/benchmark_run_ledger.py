@@ -964,6 +964,30 @@ def record_erb_official_eval_run(
         split_id = "dev150"
     prov = resolve_live_run_provenance()
     run_tag = output_path.stem.removeprefix("official_eval_v2_").removeprefix("official_")
+    target_dir = resolve_ledger_dir(ledger_dir)
+    existing_lb = load_ledger_entries(target_dir / "erb_512k_layer_b.jsonl")
+    cand_tag = (
+        answers_path.stem.removeprefix("answers_512k_dev_dev50_")
+        .removeprefix("answers_512k_dev_")
+        .removeprefix("answers_512k_test_")
+    )
+    comp = next(
+        (
+            e
+            for e in existing_lb
+            if e.entry_kind == "direct_run"
+            and e.stage == "layer_b_stage0"
+            and e.run_tag == cand_tag
+        ),
+        None,
+    )
+    synthesis_model = (
+        comp.synthesis_model
+        if comp and comp.synthesis_model
+        else ("mlx-community/Qwen3.8-27B-4bit" if "qwen38" in cand_tag else None)
+    )
+    layer_a_cache_tag = comp.layer_a_cache_tag if comp else None
+    recorded_at_utc = datetime.now(UTC).isoformat()
     entry = BenchmarkLedgerEntry(
         entry_id=make_entry_id(
             benchmark_id="erb_512k_layer_b",
@@ -973,7 +997,7 @@ def record_erb_official_eval_run(
             run_tag=run_tag,
             entry_kind="direct_run",
         ),
-        recorded_at_utc=datetime.now(UTC).isoformat(),
+        recorded_at_utc=recorded_at_utc,
         git_sha=prov["git_sha"],
         git_branch=prov["git_branch"],
         git_dirty=prov["git_dirty"],
@@ -990,7 +1014,9 @@ def record_erb_official_eval_run(
         stage="layer_b_official",
         rubric=rubric,
         total_queries=n or None,
+        synthesis_model=synthesis_model,
         judge_model=judge_model,
+        layer_a_cache_tag=layer_a_cache_tag,
         overall_score=ov.get("overall_score"),
         correctness=ov.get("correctness")
         if ov.get("correctness") is not None
@@ -1002,7 +1028,63 @@ def record_erb_official_eval_run(
         invalid_extra_docs=ov.get("invalid_extra_docs_avg"),
         notes=f"Answers: {repo_relative_artifact(answers_path)}",
     )
-    append_ledger_entries("erb_512k_layer_b", [entry], ledger_dir=ledger_dir)
+    to_append = [entry]
+    if split_id == "dev150" and len(answers_path.parents) > 1:
+        m50_path = answers_path.parents[1] / "split_manifest_erb_dev50.json"
+        if m50_path.is_file():
+            dev50_ids = set(
+                json.loads(m50_path.read_text(encoding="utf-8")).get("selected_ids") or ()
+            )
+            pq_50 = [
+                x for x in (result.get("per_question") or ()) if x.get("question_id") in dev50_ids
+            ]
+            if dev50_ids and len(pq_50) == len(dev50_ids):
+                n50 = len(pq_50)
+                rec50 = [float(x["doc_recall"]) for x in pq_50 if x.get("doc_recall") is not None]
+                ex50 = [
+                    float(x["invalid_extra_docs"])
+                    for x in pq_50
+                    if x.get("invalid_extra_docs") is not None
+                ]
+                to_append.append(
+                    BenchmarkLedgerEntry(
+                        entry_id=make_entry_id(
+                            benchmark_id="erb_512k_layer_b",
+                            split_id="dev50",
+                            stage="layer_b_official",
+                            rubric=rubric,
+                            run_tag=run_tag,
+                            entry_kind="matched_subset_projection",
+                        ),
+                        recorded_at_utc=recorded_at_utc,
+                        git_sha=prov["git_sha"],
+                        git_branch=prov["git_branch"],
+                        git_dirty=prov["git_dirty"],
+                        git_tag=prov["git_tag"],
+                        pr_or_mr=prov["pr_or_mr"],
+                        verdict=prov["verdict"],
+                        what_and_why=prov["what_and_why"],
+                        run_tag=run_tag,
+                        entry_kind="matched_subset_projection",
+                        is_blind_holdout=False,
+                        source_artifact=repo_relative_artifact(output_path),
+                        benchmark_id="erb_512k_layer_b",
+                        split_id="dev50",
+                        stage="layer_b_official",
+                        rubric=rubric,
+                        total_queries=n50,
+                        synthesis_model=synthesis_model,
+                        judge_model=judge_model,
+                        layer_a_cache_tag=layer_a_cache_tag,
+                        overall_score=round(sum(float(x["overall"]) for x in pq_50) / n50, 6),
+                        correctness=round(sum(int(x["correctness"]) for x in pq_50) / n50, 6),
+                        completeness=round(sum(float(x["completeness"]) for x in pq_50) / n50, 6),
+                        cited_doc_recall=(round(sum(rec50) / len(rec50), 6) if rec50 else None),
+                        invalid_extra_docs=(round(sum(ex50) / len(ex50), 6) if ex50 else None),
+                        notes=f"Matched Dev-50 ({n50}q) sliced from Dev-150 {run_tag}",
+                    )
+                )
+    append_ledger_entries("erb_512k_layer_b", to_append, ledger_dir=ledger_dir)
 
 
 def record_multihop_run(

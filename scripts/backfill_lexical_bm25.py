@@ -10,7 +10,7 @@ import secrets
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlparse, urlunparse
 from uuid import UUID
 
@@ -605,6 +605,10 @@ def main(argv: list[str] | None = None) -> int:
             "dev150-layer-a",
             "dev50-layer-b",
             "dev150-layer-b",
+            "test350-layer-a",
+            "test350-layer-b",
+            "multihop-160",
+            "multihop-dev40",
         ),
     )
     parser.add_argument("--bench-admin-url", default=None)
@@ -659,13 +663,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(res, indent=2))
             return 0
-        if args.action in {"dev50-layer-a", "dev150-layer-a"}:
+        if args.action in {"dev50-layer-a", "dev150-layer-a", "test350-layer-a"}:
+            split_a: Literal["dev", "test"] = "test" if args.action == "test350-layer-a" else "dev"
             subset_a: SubsetLabel = "dev50" if args.action == "dev50-layer-a" else "full"
             res = run_oracle_and_layer_a(
                 bench_app_url=bench_app_url,
                 cache_dir=args.cache_dir,
                 scale="512k",
-                split="dev",
+                split=split_a,
                 subset=subset_a,
                 run_oracle=False,
                 use_agentic_retriever=True,
@@ -674,12 +679,37 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(res, indent=2))
             return 0
+        if args.action in {"multihop-160", "multihop-dev40"}:
+            from context_scout.evals.multihop_external_eval import run_multihop_external_eval
+
+            mh_subset: Literal["full", "dev40"] = (
+                "full" if args.action == "multihop-160" else "dev40"
+            )
+            mh_tag = args.run_tag or (
+                "v130_blind_mh160" if args.action == "multihop-160" else "mh_dev40"
+            )
+            res = run_multihop_external_eval(
+                bench_admin_url=bench_admin_url,
+                bench_app_url=bench_app_url,
+                cache_dir=args.cache_dir / "multihop_rag",
+                tag=mh_tag,
+                subset=mh_subset,
+                use_agentic_retriever=True,
+                use_agentic_llm=True,
+                reuse_layer_a_cache=bool(args.layer_a_cache_tag),
+                layer_a_cache_tag=args.layer_a_cache_tag,
+                run_layer_b=True,
+                base_model_id=args.base_model_id,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        split_b: Literal["dev", "test"] = "test" if args.action == "test350-layer-b" else "dev"
         subset_b: SubsetLabel = "dev50" if args.action == "dev50-layer-b" else "full"
         res = run_layer_b_live_eval(
             bench_app_url=bench_app_url,
             cache_dir=args.cache_dir,
             scale="512k",
-            split="dev",
+            split=split_b,
             subset=subset_b,
             run_tag=args.run_tag,
             reuse_layer_a_cache=True,

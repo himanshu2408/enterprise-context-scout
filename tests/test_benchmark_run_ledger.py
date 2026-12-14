@@ -292,3 +292,89 @@ def test_auto_record_skips_pytest_tmp_runs_without_explicit_ledger_dir(
     explicit_dir = tmp_path / "explicit_ledger"
     monkeypatch.setenv("SCOUT_BENCHMARK_LEDGER_DIR", str(explicit_dir))
     assert should_auto_record_to_ledger(out_p, explicit_ledger_dir=None) is True
+
+
+def test_official_eval_recorder_links_companion_and_emits_dev50_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Official Dev-150 judge entries inherit LA cache + synth model and project Dev-50."""
+    ledger_dir = tmp_path / "ledger"
+    monkeypatch.setenv("SCOUT_BENCHMARK_LEDGER_DIR", str(ledger_dir))
+    append_ledger_entries(
+        "erb_512k_layer_b",
+        [
+            BenchmarkLedgerEntry(
+                entry_id=make_entry_id(
+                    benchmark_id="erb_512k_layer_b",
+                    split_id="dev150",
+                    stage="layer_b_stage0",
+                    rubric="stage0_fact",
+                    run_tag="tier2_bm25_dev150_qwen38",
+                    entry_kind="direct_run",
+                ),
+                recorded_at_utc="2026-12-14T21:27:00+00:00",
+                git_sha="9428080b",
+                git_branch="feat/test",
+                git_dirty=False,
+                run_tag="tier2_bm25_dev150_qwen38",
+                entry_kind="direct_run",
+                source_artifact="reports/stage0.json",
+                benchmark_id="erb_512k_layer_b",
+                split_id="dev150",
+                stage="layer_b_stage0",
+                rubric="stage0_fact",
+                synthesis_model="mlx-community/Qwen3.8-27B-4bit",
+                layer_a_cache_tag="tier2_cal_dev150_v2",
+            )
+        ],
+        ledger_dir=ledger_dir,
+    )
+    rep_dir = tmp_path / "reports"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "split_manifest_erb_dev50.json").write_text(
+        json.dumps({"selected_ids": ["q1"]}), encoding="utf-8"
+    )
+    out_p = rep_dir / "official_eval_512k_dev_tier2_bm25_dev150_onyx2stage_gemma4.json"
+    ans_p = rep_dir / "answers_512k_dev_tier2_bm25_dev150_qwen38.jsonl"
+    record_erb_official_eval_run(
+        result={
+            "overall": {
+                "count": 150,
+                "overall_score": 0.74305,
+                "correctness": 0.786667,
+                "completeness": 0.788337,
+                "doc_recall": 0.738042,
+                "invalid_extra_docs_avg": 0.503546,
+            },
+            "per_question": [
+                {
+                    "question_id": "q1",
+                    "overall": 0.78,
+                    "correctness": 1,
+                    "completeness": 0.85,
+                    "doc_recall": 0.8,
+                    "invalid_extra_docs": 0.0,
+                },
+                {
+                    "question_id": "q2",
+                    "overall": 0.5,
+                    "correctness": 0,
+                    "completeness": 0.5,
+                    "doc_recall": 0.0,
+                    "invalid_extra_docs": 1.0,
+                },
+            ],
+        },
+        output_path=out_p,
+        answers_path=ans_p,
+        rubric="onyx_2stage",
+        judge_model="mlx-community/gemma-4-26b-a4b-it-4bit",
+    )
+    entries = load_ledger_entries(ledger_dir / "erb_512k_layer_b.jsonl")
+    by_split = {e.split_id: e for e in entries if e.stage == "layer_b_official"}
+    assert set(by_split) == {"dev150", "dev50"}
+    assert by_split["dev150"].synthesis_model == "mlx-community/Qwen3.8-27B-4bit"
+    assert by_split["dev150"].layer_a_cache_tag == "tier2_cal_dev150_v2"
+    assert by_split["dev50"].entry_kind == "matched_subset_projection"
+    assert by_split["dev50"].overall_score == pytest.approx(0.78)
+    assert by_split["dev50"].layer_a_cache_tag == "tier2_cal_dev150_v2"
