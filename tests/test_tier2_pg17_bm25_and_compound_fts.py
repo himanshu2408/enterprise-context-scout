@@ -506,3 +506,81 @@ def test_hop1_second_slot_preserves_top_dense_chunk_and_bm25_cap_exceeds_300() -
     assert "WHERE ranked.doc_rn <= 2" in built[2]
     assert "LIMIT 90" in built[2]
     assert "SELECT chunk_id, 1 AS b_prio FROM _fts_mq_ids" in "\n".join(built[0])
+
+
+def test_dense_primary_rrf_hop1_breadth_reserve_and_bm25_env_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves dense-primary RRF, ~180+ doc breadth under cap=200, and SCOUT_ENABLE_PG_BM25."""
+    from context_scout.agents.workflow_pkg.agentic_followup_helpers import (
+        compute_pool_rrf,
+        select_hop1_breadth_and_second_slots,
+    )
+    from context_scout.db.repos.pg_lexical_bm25 import is_pg_bm25_enabled
+
+    assert is_pg_bm25_enabled() is True
+    monkeypatch.setenv("SCOUT_ENABLE_PG_BM25", "0")
+    assert is_pg_bm25_enabled() is False
+    monkeypatch.delenv("SCOUT_ENABLE_PG_BM25", raising=False)
+    assert is_pg_bm25_enabled() is True
+
+    tid = uuid4()
+
+    def _mk(doc_id: str, idx: int) -> DocChunkRecord:
+        return DocChunkRecord(
+            chunk_id=UUID(int=idx),
+            tenant_id=tid,
+            domain_id="d_rrf",
+            doc_id=doc_id,
+            doc_title=f"Title {doc_id}",
+            source_uri=f"confluence://{doc_id}",
+            market_scope=None,
+            published_date=date(2025, 1, 1),
+            authority_weight=1.0,
+            section_heading="Body",
+            contextual_header=f"[confluence | {doc_id}]",
+            verbatim_content=f"Body {doc_id}",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=[1.0],
+            source_type="confluence",
+            chunk_ordinal=0,
+        )
+
+    # 150 dense-only docs + 90 lexical-only docs (0 overlap) + 1 dual hit at top
+    dense_docs = [_mk(f"dense-{i:03d}", 100 + i) for i in range(150)]
+    lex_docs = [_mk(f"lex-{i:03d}", 500 + i) for i in range(90)]
+    chunks = [*dense_docs, *lex_docs]
+    cos_by_id = {c.chunk_id: 0.90 - i * 0.002 for i, c in enumerate(dense_docs)}
+    fts_by_id = {c.chunk_id: i + 1 for i, c in enumerate(lex_docs)}
+    scores = compute_pool_rrf(chunks, cos_by_id, fts_by_id)
+    assert all(0.0 <= v <= 1.0 for v in scores.values())
+    # Dense rank #120 (zero lex) must outrank weak lex-only tail #85 (zero cos)
+    assert scores[dense_docs[119].chunk_id] > scores[lex_docs[84].chunk_id]
+
+    # Add second chunk on top 25 dense docs; Pass 2 must cap pre-breadth 2nd slots at <= 12
+    multi_chunks = [
+        dataclasses.replace(dense_docs[i], chunk_id=UUID(int=900 + i), chunk_ordinal=1)
+        for i in range(25)
+    ]
+    for i, mc in enumerate(multi_chunks):
+        cos_by_id[mc.chunk_id] = 0.89 - i * 0.002
+    all_chunks = [*chunks, *multi_chunks]
+    scores_all = compute_pool_rrf(all_chunks, cos_by_id, fts_by_id)
+    sorted_all = sorted(all_chunks, key=lambda c: scores_all[c.chunk_id], reverse=True)
+    scored: dict[UUID, DocChunkRecord] = {}
+    per_doc: dict[str, int] = {}
+    select_hop1_breadth_and_second_slots(
+        hop1_all=all_chunks,
+        hop1_sorted_all=sorted_all,
+        hop1_rrf_pool=sorted_all[:220],
+        scored_chunks=scored,
+        per_doc_hop1=per_doc,
+        cos_by_id=cos_by_id,
+        fts_rank_by_id=fts_by_id,
+        rerank_cap=200,
+    )
+    assert len(scored) == 200
+    assert len(per_doc) >= 185
+    assert sum(1 for c in scored.values() if fts_by_id.get(c.chunk_id, -1) > 0) >= 35
+    assert dense_docs[144].chunk_id in scored

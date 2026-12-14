@@ -28,6 +28,7 @@ from context_scout.db.repos.pg_lexical_bm25 import (
 )
 from context_scout.db.repos.pg_lexical_bm25 import (
     build_compound_tsquery_expr,
+    is_pg_bm25_enabled,
     search_lexical_exact_bm25,
 )
 from context_scout.db.schema import DocChunkRecord
@@ -412,7 +413,7 @@ class _PgDocAgenticSearchToolsMixin:
                     "SELECT 1 FROM doc_corpus_stats WHERE domain_id = %s LIMIT 1;",
                     (domain_id,),
                 ).fetchone()
-                if hasattr(conn, "info")
+                if is_pg_bm25_enabled() and hasattr(conn, "info")
                 else None
             )
             title_cap = min(gin_cap, 400)
@@ -504,7 +505,7 @@ class _PgDocAgenticSearchToolsMixin:
                     row_to_chunk_fn=_row_to_full_doc_chunk,
                     chunk_select_cols=_DOC_CHUNK_SELECT_COLS,
                 )
-                if hasattr(conn, "info")
+                if is_pg_bm25_enabled() and hasattr(conn, "info")
                 else None
             )
             if bm25_meta_hits is not None:
@@ -517,7 +518,6 @@ class _PgDocAgenticSearchToolsMixin:
                         if len(dedup_docs) >= limit_k:
                             break
                 return dedup_docs
-        elif fts_seed:
             quorum_tsq = _build_quorum_anchor_tsquery([fts_seed])
             ts_fn = "to_tsquery" if quorum_tsq else "plainto_tsquery"
             ts_arg = quorum_tsq or fts_seed

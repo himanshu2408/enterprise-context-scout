@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Final
@@ -26,6 +27,12 @@ from context_scout.db.schema import DocChunkRecord
 BM25_K1: Final[float] = 1.2
 BM25_B: Final[float] = 0.75
 BM25_TITLE_BOOST: Final[float] = 2.5
+
+
+def is_pg_bm25_enabled() -> bool:
+    """Returns whether PG17 companion BM25/title-FTS routing is active (default True)."""
+    raw = (os.environ.get("SCOUT_ENABLE_PG_BM25") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
 
 
 @dataclass(frozen=True)
@@ -974,6 +981,7 @@ __all__ = [
     "expand_compound_tokens",
     "expand_text_for_tsvector",
     "fetch_visible_corpus_term_stats",
+    "is_pg_bm25_enabled",
     "purge_lexical_for_doc_filter",
     "search_lexical_exact_bm25",
     "split_compound_word",

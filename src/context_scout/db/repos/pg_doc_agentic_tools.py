@@ -19,6 +19,7 @@ from context_scout.db.repos.pg_lexical_bm25 import (
     build_bm25_lexical_ctes_and_params,
     expand_compound_tokens,
     fetch_visible_corpus_term_stats,
+    is_pg_bm25_enabled,
     search_lexical_exact_bm25,
 )
 from context_scout.db.schema import DocChunkRecord
@@ -557,22 +558,26 @@ class _PgDocAgenticToolsMixin:
             published_before=eff_before,
         )
 
-        bm25_hits = search_lexical_exact_bm25(
-            conn,
-            domain_id,
-            exact_terms=exact_terms,
-            phrase_queries=phrase_queries,
-            clean_title=clean_title,
-            scopes=scopes,
-            stale_sql=stale_sql,
-            scope_sql=scope_sql,
-            scope_params=scope_params,
-            meta_sql=meta_sql,
-            meta_params=meta_params,
-            gin_cap=gin_cap,
-            limit_k=limit_k,
-            row_to_chunk_fn=_row_to_full_doc_chunk,
-            chunk_select_cols=_DOC_CHUNK_SELECT_COLS,
+        bm25_hits = (
+            search_lexical_exact_bm25(
+                conn,
+                domain_id,
+                exact_terms=exact_terms,
+                phrase_queries=phrase_queries,
+                clean_title=clean_title,
+                scopes=scopes,
+                stale_sql=stale_sql,
+                scope_sql=scope_sql,
+                scope_params=scope_params,
+                meta_sql=meta_sql,
+                meta_params=meta_params,
+                gin_cap=gin_cap,
+                limit_k=limit_k,
+                row_to_chunk_fn=_row_to_full_doc_chunk,
+                chunk_select_cols=_DOC_CHUNK_SELECT_COLS,
+            )
+            if is_pg_bm25_enabled()
+            else None
         )
         if bm25_hits is not None:
             return bm25_hits
@@ -854,13 +859,17 @@ class _PgDocAgenticToolsMixin:
             )"""
             v_params = [domain_id, *v_scope_params, vec_lit]
 
+        bm25_enabled = is_pg_bm25_enabled()
         bm25_raw_tokens: list[str] = []
-        for raw_txt in (eff_title, *probes):
-            if raw_txt:
-                bm25_raw_tokens.extend(expand_compound_tokens(raw_txt, preserve_multiplicity=False))
+        if bm25_enabled:
+            for raw_txt in (eff_title, *probes):
+                if raw_txt:
+                    bm25_raw_tokens.extend(
+                        expand_compound_tokens(raw_txt, preserve_multiplicity=False)
+                    )
         corpus_stats = (
             fetch_visible_corpus_term_stats(conn, domain_id, bm25_raw_tokens)
-            if bm25_raw_tokens
+            if bm25_enabled and bm25_raw_tokens
             else None
         )
         if corpus_stats is not None:

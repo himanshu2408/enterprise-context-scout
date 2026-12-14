@@ -614,6 +614,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache-dir", type=Path, default=Path(".cache/context_scout/benchmarks"))
     parser.add_argument("--run-tag", default=None)
     parser.add_argument("--layer-a-cache-tag", default=None)
+    parser.add_argument("--base-model-id", default=None)
     parser.add_argument("--pr", default="Tier-2")
     parser.add_argument("--why", default=None)
     parser.add_argument("--verdict", default=None)
@@ -625,6 +626,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["SCOUT_BENCH_WHY"] = str(args.why).strip()
     if args.verdict:
         os.environ["SCOUT_BENCH_VERDICT"] = str(args.verdict).strip()
+    if args.base_model_id:
+        os.environ["SCOUT_BENCH_BASE_MODEL_ID"] = str(args.base_model_id).strip()
 
     repo_root = Path(__file__).resolve().parents[1]
     if str(repo_root) not in sys.path:

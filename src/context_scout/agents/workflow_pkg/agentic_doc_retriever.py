@@ -35,15 +35,14 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     extract_effective_doc_date as extract_effective_doc_date,
 )
 from context_scout.agents.workflow_pkg.agentic_followup_helpers import (
-    build_best_dense_chunk_by_doc,
     build_concise_title_boost,
     build_hop1_stage_rankings,
     collect_hop_action_bucket,
     compute_pool_stage1_scores,
     deduplicate_hop1_pool_per_doc,
     execute_hop1_pool_tasks,
-    fill_hop1_second_slot_pass,
     resolve_stage1_max_chunks_per_doc,
+    select_hop1_breadth_and_second_slots,
 )
 from context_scout.agents.workflow_pkg.agentic_tool_dispatch import (
     FOLLOWUP_RERANK_POOL_CAP,
@@ -732,46 +731,17 @@ class AgenticDocRetriever:
                 per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
                 per_src_reserved[src_k] = per_src_reserved.get(src_k, 0) + 1
 
-        # Pass 2: Preserve up to 2 chunks/doc for top-10 anchors + >=3-hit docs in full pool
-        top_rrf_docs: list[str] = []
-        top_multi_hit_docs: list[str] = []
-        for c in hop1_rrf_pool:
-            if c.doc_id not in top_rrf_docs and len(top_rrf_docs) < 10:
-                top_rrf_docs.append(c.doc_id)
-            if (
-                pool_doc_counts.get(c.doc_id, 0) >= 3
-                and c.doc_id not in top_multi_hit_docs
-                and len(top_multi_hit_docs) < 25
-            ):
-                top_multi_hit_docs.append(c.doc_id)
-        top_anchor_set = set(top_rrf_docs) | set(top_multi_hit_docs)
-        best_dense_by_doc = build_best_dense_chunk_by_doc(hop1_all, cos_by_id)
-        fill_hop1_second_slot_pass(
+        # Passes 2-4: Capped anchor slot-2s (<=15) + BM25/dense breadth under PG BM25, or legacy
+        select_hop1_breadth_and_second_slots(
+            hop1_all=hop1_all,
+            hop1_sorted_all=hop1_sorted_all,
             hop1_rrf_pool=hop1_rrf_pool,
             scored_chunks=scored_chunks,
             per_doc_hop1=per_doc_hop1,
-            best_dense_by_doc=best_dense_by_doc,
+            cos_by_id=cos_by_id,
+            fts_rank_by_id=fts_rank_by_id,
             rerank_cap=rerank_cap,
-            allowed_doc_ids=top_anchor_set,
-        )
-
-        # Pass 3: Maximize unique-doc breadth across deduplicated Hop-1 pool (1 chunk/doc first)
-        for c in hop1_sorted_all:
-            if len(scored_chunks) >= rerank_cap:
-                break
-            if c.chunk_id in scored_chunks:
-                continue
-            if per_doc_hop1.get(c.doc_id, 0) < 1:
-                scored_chunks[c.chunk_id] = c
-                per_doc_hop1[c.doc_id] = 1
-
-        # Pass 4: Fill remaining budget up to 2 chunks/doc across top-220 deduplicated pool
-        fill_hop1_second_slot_pass(
-            hop1_rrf_pool=hop1_rrf_pool,
-            scored_chunks=scored_chunks,
-            per_doc_hop1=per_doc_hop1,
-            best_dense_by_doc=best_dense_by_doc,
-            rerank_cap=rerank_cap,
+            pool_doc_counts=pool_doc_counts,
         )
 
         ce_probs, hop1_rr_fail = self._score_candidates(

@@ -17,8 +17,8 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     QueryProbePlan,
     extract_grammatical_content_tokens,
 )
+from context_scout.db.repos.pg_lexical_bm25 import is_pg_bm25_enabled
 from context_scout.db.schema import DocChunkRecord
-from context_scout.schemas.contracts import compute_normalized_rrf
 
 logger = logging.getLogger(__name__)
 
@@ -458,8 +458,10 @@ def compute_pool_rrf(
     fts_rank_by_id: Mapping[UUID, int],
     *,
     rrf_k: int = 60,
+    vec_weight: float = 1.0,
+    lex_weight: float | None = None,
 ) -> dict[UUID, float]:
-    """Computes normalized 2-modality RRF (k=60) over HNSW cosine and FTS ts_rank_cd ranks."""
+    """Computes normalized RRF (k=60): 1.0/0.55 with PG BM25 active, 1.0/1.0 in legacy mode."""
     if not chunks:
         return {}
     penalty_rank = len(chunks) + 100
@@ -480,9 +482,21 @@ def compute_pool_rrf(
     f_rank: dict[UUID, int] = {c.chunk_id: penalty_rank for c in chunks}
     for idx, c in enumerate(fts_sorted, start=1):
         f_rank[c.chunk_id] = idx
+    eff_lex = (0.55 if is_pg_bm25_enabled() else 1.0) if lex_weight is None else lex_weight
+    v_w = max(0.0, float(vec_weight))
+    l_w = max(0.0, float(eff_lex))
+    denom = max(1e-9, (v_w + l_w) * (1.0 / (rrf_k + 1.0)))
     return {
-        c.chunk_id: compute_normalized_rrf(
-            [v_rank[c.chunk_id], f_rank[c.chunk_id]], num_modalities=2, k=rrf_k
+        c.chunk_id: round(
+            min(
+                max(
+                    (v_w / (rrf_k + v_rank[c.chunk_id]) + l_w / (rrf_k + f_rank[c.chunk_id]))
+                    / denom,
+                    0.0,
+                ),
+                1.0,
+            ),
+            6,
         )
         for c in chunks
     }
@@ -604,10 +618,14 @@ def fill_hop1_second_slot_pass(
     best_dense_by_doc: Mapping[str, DocChunkRecord],
     rerank_cap: int,
     allowed_doc_ids: Collection[str] | None = None,
-) -> None:
+    max_slots_added: int | None = None,
+) -> int:
     """Fills up to 2 chunks/doc in Hop-1 while preserving each doc's top-cosine chunk."""
+    added = 0
     for c in hop1_rrf_pool:
         if len(scored_chunks) >= rerank_cap:
+            break
+        if max_slots_added is not None and added >= max_slots_added:
             break
         if c.chunk_id in scored_chunks:
             continue
@@ -623,6 +641,172 @@ def fill_hop1_second_slot_pass(
             )
             scored_chunks[chosen.chunk_id] = chosen
             per_doc_hop1[chosen.doc_id] = cur_doc_cnt + 1
+            added += 1
+    return added
+
+
+def _select_hop1_legacy_passes(
+    *,
+    hop1_sorted_all: Sequence[DocChunkRecord],
+    hop1_rrf_pool: Sequence[DocChunkRecord],
+    scored_chunks: dict[UUID, DocChunkRecord],
+    per_doc_hop1: dict[str, int],
+    pool_doc_counts: Mapping[str, int],
+    rerank_cap: int,
+) -> None:
+    """Preserves legacy Tier-1A Pass 2-4 Hop-1 selection when SCOUT_ENABLE_PG_BM25 is off."""
+    top_rrf_docs: list[str] = []
+    top_multi_hit_docs: list[str] = []
+    for c in hop1_rrf_pool:
+        if c.doc_id not in top_rrf_docs and len(top_rrf_docs) < 10:
+            top_rrf_docs.append(c.doc_id)
+        if (
+            pool_doc_counts.get(c.doc_id, 0) >= 3
+            and c.doc_id not in top_multi_hit_docs
+            and len(top_multi_hit_docs) < 25
+        ):
+            top_multi_hit_docs.append(c.doc_id)
+    top_anchor_set = set(top_rrf_docs) | set(top_multi_hit_docs)
+    for c in hop1_rrf_pool:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        if c.chunk_id in scored_chunks:
+            continue
+        max_allowed = 2 if c.doc_id in top_anchor_set else 0
+        if per_doc_hop1.get(c.doc_id, 0) < max_allowed:
+            scored_chunks[c.chunk_id] = c
+            per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
+    for c in hop1_sorted_all:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        if c.chunk_id in scored_chunks:
+            continue
+        if per_doc_hop1.get(c.doc_id, 0) < 1:
+            scored_chunks[c.chunk_id] = c
+            per_doc_hop1[c.doc_id] = 1
+    for c in hop1_rrf_pool:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        if c.chunk_id in scored_chunks:
+            continue
+        if per_doc_hop1.get(c.doc_id, 0) < 2:
+            scored_chunks[c.chunk_id] = c
+            per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
+
+
+def select_hop1_breadth_and_second_slots(
+    *,
+    hop1_all: Sequence[DocChunkRecord],
+    hop1_sorted_all: Sequence[DocChunkRecord],
+    hop1_rrf_pool: Sequence[DocChunkRecord],
+    scored_chunks: dict[UUID, DocChunkRecord],
+    per_doc_hop1: dict[str, int],
+    cos_by_id: Mapping[UUID, float],
+    fts_rank_by_id: Mapping[UUID, int],
+    rerank_cap: int,
+    pool_doc_counts: Mapping[str, int] | None = None,
+    max_pre_breadth_second_slots: int = 15,
+    bm25_doc_reserve: int = 35,
+    dense_doc_reserve: int = 150,
+) -> None:
+    """Balances Pass 2 (<=15 anchor slot-2s), Pass 3 (BM25 + dense doc breadth), and Pass 4."""
+    if not is_pg_bm25_enabled():
+        _select_hop1_legacy_passes(
+            hop1_sorted_all=hop1_sorted_all,
+            hop1_rrf_pool=hop1_rrf_pool,
+            scored_chunks=scored_chunks,
+            per_doc_hop1=per_doc_hop1,
+            pool_doc_counts=pool_doc_counts or {},
+            rerank_cap=rerank_cap,
+        )
+        return
+    top_rrf_docs: list[str] = []
+    for c in hop1_rrf_pool:
+        if c.doc_id not in top_rrf_docs:
+            top_rrf_docs.append(c.doc_id)
+            if len(top_rrf_docs) >= 15:
+                break
+    best_dense_by_doc = build_best_dense_chunk_by_doc(hop1_all, cos_by_id)
+    top_rrf_set = set(top_rrf_docs)
+    by_doc_rrf: dict[str, list[DocChunkRecord]] = defaultdict(list)
+    for c in hop1_rrf_pool:
+        if c.doc_id in top_rrf_set:
+            by_doc_rrf[c.doc_id].append(c)
+    second_added = 0
+    for did in top_rrf_docs:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        cands_did = by_doc_rrf.get(did, ())
+        if per_doc_hop1.get(did, 0) < 1 and cands_did:
+            first_c = next((x for x in cands_did if x.chunk_id not in scored_chunks), None)
+            if first_c is not None:
+                scored_chunks[first_c.chunk_id] = first_c
+                per_doc_hop1[did] = per_doc_hop1.get(did, 0) + 1
+        if len(scored_chunks) >= rerank_cap or second_added >= max_pre_breadth_second_slots:
+            continue
+        if per_doc_hop1.get(did, 0) == 1:
+            dense_c = best_dense_by_doc.get(did)
+            chosen = (
+                dense_c
+                if (dense_c is not None and dense_c.chunk_id not in scored_chunks)
+                else next((x for x in cands_did if x.chunk_id not in scored_chunks), None)
+            )
+            if chosen is not None:
+                scored_chunks[chosen.chunk_id] = chosen
+                per_doc_hop1[did] = 2
+                second_added += 1
+
+    # Pass 3a: Reserve top-BM25 unique docs so lexical-only matches never starve under cap=200.
+    fts_sorted = sorted(
+        (c for c in hop1_sorted_all if fts_rank_by_id.get(c.chunk_id, -1) > 0),
+        key=lambda c: (fts_rank_by_id[c.chunk_id], -cos_by_id.get(c.chunk_id, 0.0)),
+    )
+    bm25_top_seen: set[str] = set()
+    for c in fts_sorted:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        bm25_top_seen.add(c.doc_id)
+        if len(bm25_top_seen) > bm25_doc_reserve:
+            break
+        if c.chunk_id in scored_chunks or per_doc_hop1.get(c.doc_id, 0) >= 1:
+            continue
+        scored_chunks[c.chunk_id] = c
+        per_doc_hop1[c.doc_id] = 1
+
+    # Pass 3b: Reserve top-cosine unique docs so semantic ranks #90..#165 enter Stage-2A.
+    dense_sorted = sorted(
+        (c for c in hop1_sorted_all if cos_by_id.get(c.chunk_id, 0.0) > 0.0),
+        key=lambda c: (cos_by_id.get(c.chunk_id, 0.0), str(c.chunk_id)),
+        reverse=True,
+    )
+    dense_top_seen: set[str] = set()
+    for c in dense_sorted:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        dense_top_seen.add(c.doc_id)
+        if len(dense_top_seen) > dense_doc_reserve:
+            break
+        if c.chunk_id in scored_chunks or per_doc_hop1.get(c.doc_id, 0) >= 1:
+            continue
+        scored_chunks[c.chunk_id] = c
+        per_doc_hop1[c.doc_id] = 1
+
+    # Pass 3c: Fill any remaining unique-doc breadth in dense-primary weighted RRF order.
+    for c in hop1_sorted_all:
+        if len(scored_chunks) >= rerank_cap:
+            break
+        if c.chunk_id not in scored_chunks and per_doc_hop1.get(c.doc_id, 0) < 1:
+            scored_chunks[c.chunk_id] = c
+            per_doc_hop1[c.doc_id] = 1
+
+    # Pass 4: Fill remaining capacity up to 2 chunks/doc across top-220 RRF pool.
+    fill_hop1_second_slot_pass(
+        hop1_rrf_pool=hop1_rrf_pool,
+        scored_chunks=scored_chunks,
+        per_doc_hop1=per_doc_hop1,
+        best_dense_by_doc=best_dense_by_doc,
+        rerank_cap=rerank_cap,
+    )
 
 
 def resolve_stage1_max_chunks_per_doc(explicit: int | None = None) -> int:
@@ -651,5 +835,6 @@ __all__ = [
     "pick_second_hop1_chunk_with_dense_diversity",
     "resolve_stage1_fusion_mode",
     "resolve_stage1_max_chunks_per_doc",
+    "select_hop1_breadth_and_second_slots",
     "select_hop_chunks_for_rerank",
 ]

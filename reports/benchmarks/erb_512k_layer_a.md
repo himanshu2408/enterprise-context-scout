@@ -2,7 +2,7 @@
 
 Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own table so subsets (`dev50`, `dev150`, `test350_blind`) are never mixed.
 
-## Split: `dev50` (`53` runs)
+## Split: `dev50` (`59` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -59,8 +59,14 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-14 13:40Z | `tier2_dev150` | `matched_subset_projection` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 78.30% | 82.91% | 83.44% | 61.54% | 65.00% | — | — | — / — | `ABLATION` | PG17 FORCE RLS Corpus-IDF BM25 + direct Title-FTS + O(n) compound tokens + slot-2 dense diversity |
 | 2026-12-14 13:54Z | `tier2_dev50_v3` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.04% | 69.23% | 65.00% | 5871.5 | 15209.6 | 0 / 0 | `ABLATION` | PG17 FORCE RLS BM25 (<=2/doc, quorum +18, cap=135) + direct Title-FTS + slot-2 dense diversity + hop1 cap=280 |
 | 2026-12-14 14:16Z | `tier2_dev150_v2` | `matched_subset_projection` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.04% | 69.23% | 65.00% | — | — | — / — | `ABLATION` | PG17 FORCE RLS BM25 (<=2/doc, quorum +18, cap=135) + direct Title-FTS + slot-2 dense diversity + hop1 cap=280 |
+| 2026-12-14 15:02Z | `tier2_cal_dev50` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 78.30% | 82.91% | 83.62% | 61.54% | 65.00% | 4572.0 | 16242.2 | 0 / 0 | `ABLATION` | Dense-primary RRF (1.0/0.55) + Hop-1 breadth reserve (BM25>=35, dense>=155, slot2<=10) under cap=200 |
+| 2026-12-14 15:10Z | `tier2_cal_dev50_v2` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.74% | 69.23% | 65.00% | 4509.4 | 12349.4 | 0 / 0 | `ABLATION` | Dense-primary RRF (1.0/0.55) + Hop-1 Pass2<=15/BM25>=35/dense>=150 under cap=200 |
+| 2026-12-14 15:30Z | `tier2_cal_dev150` | `matched_subset_projection` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.74% | 69.23% | 65.00% | — | — | — / — | `ABLATION` | Dense-primary RRF (1.0/0.55) + Hop-1 Pass2<=15/BM25>=35/dense>=150 under cap=200 |
+| 2026-12-14 15:38Z | `tier2_cal_dev50_v3` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.74% | 69.23% | 65.00% | 4452.6 | 12404.7 | 0 / 0 | `ABLATION` | Paired Pass 2 slot1+dense_slot2 for top-15 RRF anchors + BM25>=35 + dense>=150 under cap=200 |
+| 2026-12-14 15:57Z | `tier2_cal_dev150_v2` | `matched_subset_projection` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 80.43% | 85.04% | 85.74% | 69.23% | 65.00% | — | — | — / — | `PROMOTED` | Paired Pass 2 slot1+dense_slot2 for top-15 RRF anchors + BM25>=35 + dense>=150 under cap=200 (+0.38pp R@10, +4.86pp Comp R@10, +0.43pp R@14 synthesis-pruned cutoff) |
+| 2026-12-14 16:07Z | `tier2_default_off_dev50` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 77.02% | 83.97% | 87.70% | 69.23% | 65.00% | 4294.5 | 12209.2 | 0 / 0 | `ABLATION` | Verify Dev-50 Layer A parity with SCOUT_ENABLE_PG_BM25 default 0 (26/26 FORCE RLS schema preserved) |
 
-## Split: `dev150` (`38` runs)
+## Split: `dev150` (`40` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -102,6 +108,8 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-14 00:21Z | `tier1b_dev150_bge_1024` | `direct_run` | `648e84e7*` · Tier-1B · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 73.59% | 78.88% | 82.36% | 65.79% | 61.25% | 5983.1 | 14735.4 | 0 / 0 | `ABLATION` | Dev-150 bge-v2-m3@1024 + ef=200 + dedup-2 + cap=200 + k=60 RRF |
 | 2026-12-14 13:40Z | `tier2_dev150` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 73.75% | 78.69% | 81.97% | 63.16% | 63.33% | 4806.0 | 13800.5 | 0 / 0 | `ABLATION` | PG17 FORCE RLS Corpus-IDF BM25 + direct Title-FTS + O(n) compound tokens + slot-2 dense diversity |
 | 2026-12-14 14:16Z | `tier2_dev150_v2` | `direct_run` | `f13ceaaa*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 75.09% | 79.40% | 82.89% | 63.16% | 63.33% | 5928.4 | 14709.4 | 0 / 0 | `ABLATION` | PG17 FORCE RLS BM25 (<=2/doc, quorum +18, cap=135) + direct Title-FTS + slot-2 dense diversity + hop1 cap=280 |
+| 2026-12-14 15:30Z | `tier2_cal_dev150` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 74.65% | 79.40% | 83.44% | 63.16% | 66.11% | 4911.8 | 13723.0 | 0 / 0 | `ABLATION` | Dense-primary RRF (1.0/0.55) + Hop-1 Pass2<=15/BM25>=35/dense>=150 under cap=200 |
+| 2026-12-14 15:57Z | `tier2_cal_dev150_v2` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 74.65% | 80.11% | 83.44% | 65.79% | 66.11% | 4891.8 | 13417.2 | 0 / 0 | `PROMOTED` | Paired Pass 2 slot1+dense_slot2 for top-15 RRF anchors + BM25>=35 + dense>=150 under cap=200 (+0.38pp R@10, +4.86pp Comp R@10, +0.43pp R@14 synthesis-pruned cutoff) |
 
 ## Split: `test350_blind` (`6` runs)
 

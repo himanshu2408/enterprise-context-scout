@@ -2,7 +2,7 @@
 
 Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own table so subsets (`dev50`, `dev150`, `test350_blind`) are never mixed.
 
-## Split: `dev50` (`57` runs)
+## Split: `dev50` (`58` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
 |---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -63,8 +63,9 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-13 15:45Z | `tier1a_dev50` | `direct_run` | `f4055f8e` · Tier-1A · `v1.1.1+` | `tier1a_dev50` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 76.04% | 82.00% | 79.86% | — | — | 25,174 | 15.57 | 74.67 | 0 | `PROMOTED` | Tier-1A Dynamic Context Pruning (26k/38k/46k): +1.85pp onyx_2stage & 2.53x faster TTFT |
 | 2026-12-13 21:23Z | `tier1a_dev50_onyx2stage_gemma4` | `direct_run` | `f4055f8e` · Tier-1A · `v1.1.1+` | `tier1a_dev50` | `onyx_2stage` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 77.51% | 80.00% | 85.21% | 72.91% | 0.511 | — | — | — | — | `PROMOTED` | Tier-1A Dynamic Context Pruning (26k/38k/46k): +1.85pp onyx_2stage & 2.53x faster TTFT |
 | 2026-12-13 21:23Z | `tier1a_dev50_compact_gemma4` | `direct_run` | `f4055f8e` · Tier-1A · `v1.1.1+` | `tier1a_dev50` | `compact` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 77.10% | 78.00% | 80.77% | 72.91% | 0.511 | — | — | — | — | `PROMOTED` | Tier-1A Dynamic Context Pruning (26k/38k/46k): +1.85pp onyx_2stage & 2.53x faster TTFT |
+| 2026-12-14 21:27Z | `tier2_bm25_dev150_qwen38` | `matched_subset_projection` | `9428080b*` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 70.28% | 76.00% | 73.69% | — | — | — | — | — | 0 | `—` | Matched Dev-50 (50q) sliced from Dev-150 tier2_bm25_dev150_qwen38 |
 
-## Split: `dev50_timing15` (`5` runs)
+## Split: `dev50_timing15` (`6` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
 |---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -73,8 +74,9 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-13 00:17Z | `pipeshub_v1_qwen35_a3b` | `matched_subset_projection` | `65574188` | `pipeshub_v1` | `stage0_fact` | `mlx-community/Qwen3.5-35B-A3B-4bit / stage0` | 86.44% | 93.33% | 87.78% | — | — | 41,137 | 4.33 | 16.94 | — | `—` | Matched 15q timing_anchor_15 slice |
 | 2026-12-13 00:37Z | `pipeshub_v1_gpt_oss_20b` | `matched_subset_projection` | `65574188` | `pipeshub_v1` | `stage0_fact` | `mlx-community/gpt-oss-20b-MXFP4-Q8 / stage0` | 73.44% | 80.00% | 74.78% | — | — | 59,171 | 6.26 | 14.08 | — | `—` | Matched 15q timing_anchor_15 slice |
 | 2026-12-13 15:45Z | `tier1a_dev50` | `matched_subset_projection` | `f4055f8e` | `tier1a_dev50` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 90.44% | 93.33% | 91.78% | — | — | 26,022 | 14.32 | 69.66 | — | `—` | Matched 15q timing_anchor_15 slice |
+| 2026-12-14 21:27Z | `tier2_bm25_dev150_qwen38` | `matched_subset_projection` | `9428080b*` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 84.44% | 86.67% | 85.78% | — | — | 19,815 | 12.10 | 69.26 | — | `—` | Matched 15q timing_anchor_15 slice |
 
-## Split: `dev150` (`23` runs)
+## Split: `dev150` (`26` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
 |---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -101,6 +103,9 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-10 22:16Z | `prc_dev150_qwen38_v2` | `direct_run` | `1c7d3ba2` · PR #130 (PR-C) · `v1.1.1+` | `prb_dev150_winner` | `stage0_fact` | `Qwen3.8-27B-4bit / stage0` | 74.68% | 80.67% | 78.69% | — | — | — | — | — | 0 | `PROMOTED` | PR-C multi-doc promotion, hit-ordinal hydration & metadata timestamps |
 | 2026-12-10 22:22Z | `prc_dev150_v2_onyx2stage_gemma4` | `direct_run` | `1c7d3ba2` · PR #130 (PR-C) · `v1.1.1+` | `prb_dev150_winner` | `onyx_2stage` | `Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 73.86% | 78.67% | 78.74% | 72.24% | 0.532 | — | — | — | — | `PROMOTED` | PR-C multi-doc promotion, hit-ordinal hydration & metadata timestamps |
 | 2026-12-10 22:24Z | `prc_dev150_v2_compact_gemma4` | `direct_run` | `1c7d3ba2` · PR #130 (PR-C) · `v1.1.1+` | `prb_dev150_winner` | `compact` | `Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 73.66% | 75.33% | 77.36% | 72.24% | 0.532 | — | — | — | — | `PROMOTED` | PR-C multi-doc promotion, hit-ordinal hydration & metadata timestamps |
+| 2026-12-14 21:27Z | `tier2_bm25_dev150_qwen38` | `direct_run` | `9428080b*` · Tier-1A+1B+2 · `v1.1.1+` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 70.39% | 76.00% | 75.50% | — | — | 26,500 | 16.15 | 88.10 | 0 | `PROMOTED` | End-to-end 512k Dev-150 Layer B reusing promoted tier2_cal_dev150_v2 Layer A cache (+0.38pp R@10, +4.86pp Comp R@10, +0.43pp R@14) |
+| 2026-12-14 21:33Z | `eval_512k_dev_tier2_bm25_dev150_onyx2stage_gemma4` | `direct_run` | `9428080b*` · Tier-1A+1B+2 · `v1.1.1+` | — | `onyx_2stage` | `— / mlx-community/gemma-4-26b-a4b-it-4bit` | 74.30% | 78.67% | 78.83% | 73.80% | 0.504 | — | — | — | — | `PROMOTED` | End-to-end 512k Dev-150 official onyx_2stage Gemma-4-26B judge (tier2_bm25_dev150_qwen38) |
+| 2026-12-14 21:35Z | `eval_512k_dev_tier2_bm25_dev150_compact_gemma4` | `direct_run` | `9428080b*` · Tier-1A+1B+2 · `v1.1.1+` | — | `compact` | `— / mlx-community/gemma-4-26b-a4b-it-4bit` | 74.69% | 77.33% | 80.01% | 73.80% | 0.504 | — | — | — | — | `PROMOTED` | End-to-end 512k Dev-150 official compact Gemma-4-26B judge (tier2_bm25_dev150_qwen38) |
 
 ## Split: `test350_blind` (`13` runs)
 
