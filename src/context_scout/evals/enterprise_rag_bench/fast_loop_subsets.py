@@ -1030,13 +1030,12 @@ def build_bench_reranker() -> Any:
         TwoStageCascadeRerankerProvider,
         is_apple_silicon_mlx_available,
     )
-    from context_scout.retrieval.reranker import (
-        DEFAULT_RERANKER_MODEL,
-        SentenceTransformersRerankerProvider,
-    )
+    from context_scout.retrieval.rerank_utils import resolve_stage1_reranker_config
+    from context_scout.retrieval.reranker import SentenceTransformersRerankerProvider
 
     mode = (os.environ.get("SCOUT_BENCH_RERANKER_MODE") or "auto").strip().lower()
-    stage1 = SentenceTransformersRerankerProvider(model_id=DEFAULT_RERANKER_MODEL, max_length=512)
+    s1_model, s1_max_len = resolve_stage1_reranker_config()
+    stage1 = SentenceTransformersRerankerProvider(model_id=s1_model, max_length=s1_max_len)
     s2_env = (os.environ.get("SCOUT_RERANKER_STAGE2_MODEL_ID") or "").strip()
     target_s2 = s2_env or DEFAULT_LOCKED_WINNER_STAGE2_MODEL
     if (

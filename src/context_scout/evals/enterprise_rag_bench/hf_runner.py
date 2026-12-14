@@ -39,6 +39,7 @@ from context_scout.evals.enterprise_rag_bench.chat_aware_chunker import (
 )
 from context_scout.evals.enterprise_rag_bench.evaluator import (
     BenchQueryCase,
+    enrich_layer_a_report_payload,
     evaluate_layer_a_with_breakdown,
 )
 from context_scout.evals.enterprise_rag_bench.exact_knn_oracle import (
@@ -703,6 +704,8 @@ def run_oracle_and_layer_a(
     agentic_latencies_ms: list[float] = []
     failure_tracker = AgenticFailureTracker()
     layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
+    stage_rankings_by_qid: dict[str, dict[str, list[str]]] = {}
+    doc_scores_by_qid: dict[str, dict[str, float]] = {}
     agentic_fn = None
     active_llm_fn = llm_complete_fn
     if use_agentic_retriever:
@@ -749,6 +752,10 @@ def run_oracle_and_layer_a(
                     chunks=list(res.chunks),
                     multi_doc_mode=bool(res.multi_doc_mode),
                 )
+            stage_rankings_by_qid[case.query_id] = {
+                k: list(v) for k, v in (getattr(res, "stage_doc_rankings", None) or {}).items()
+            }
+            doc_scores_by_qid[case.query_id] = dict(getattr(res, "doc_scores", None) or {})
             top_sc = max(res.doc_scores.values()) if res.doc_scores else 0.0
             return res.ranked_doc_ids, top_sc, leaks
 
@@ -764,6 +771,11 @@ def run_oracle_and_layer_a(
             reranker=reranker,
             subquery_embed_fn=_subquery_embed_fn,
             agentic_retrieve_fn=agentic_fn,
+            stage_rankings_by_query_id=stage_rankings_by_qid,
+            doc_scores_by_query_id=doc_scores_by_qid,
+        )
+        telemetry_extra = enrich_layer_a_report_payload(
+            {}, overall_rep=overall_rep, cat_reports=cat_reports, reranker=reranker
         )
     finally:
         if sub_dirty:
@@ -839,6 +851,16 @@ def run_oracle_and_layer_a(
         },
         "by_category": by_cat,
     }
+    enrich_layer_a_report_payload(
+        report, overall_rep=overall_rep, cat_reports=cat_reports, reranker=reranker
+    )
+    for k in (
+        "reranker_model_id",
+        "process_mlx_evictions",
+        "helper_mlx_evictions",
+        "peak_metal_gb",
+    ):
+        report[k] = telemetry_extra[k]
     report_path = reports_dir / f"layer_a_{scale}_{split}{subset_suffix}{suffix}.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     if run_tag or os.environ.get("SCOUT_BENCHMARK_LEDGER_DIR"):

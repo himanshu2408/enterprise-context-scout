@@ -115,6 +115,10 @@ byo_open_weights:
     - family: "BAAI/bge-reranker-v2-m3"
       patterns: ["BAAI/bge-reranker-v2-m3"]
       runtime: ["tei", "sentence-transformers"]
+    - family: "Alibaba-NLP/gte-reranker-modernbert-base"
+      patterns: ["Alibaba-NLP/gte-reranker-modernbert*"]
+      license: "Apache-2.0"
+      runtime: ["tei", "sentence-transformers"]
     - family: "Qwen3-Reranker"
       patterns: ["Qwen/Qwen3-Reranker-*", "mlx-community/Qwen3-Reranker-*"]
       runtime: ["mlx-lm", "vllm", "tei", "sentence-transformers"]

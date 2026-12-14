@@ -98,7 +98,7 @@ class RLSConnectionManager:
         lock_timeout_ms: int | None = None,
         idle_tx_timeout_ms: int | None = None,
         connect_timeout_s: int | None = None,
-        hnsw_ef_search: int = 160,
+        hnsw_ef_search: int = 200,
         hnsw_max_scan_tuples: int = 80_000,
     ) -> None:
         self._app_db_url = app_db_url

@@ -1038,7 +1038,7 @@ class PostgresScoutGraphAdapter:
         repo = PostgresRLSRepository()
         with scoped_db_session(self.connection_manager, principal) as conn:
             self._apply_query_statement_timeout(conn)
-            conn.execute("SET LOCAL hnsw.ef_search = '160';")
+            conn.execute("SET LOCAL hnsw.ef_search = '200';")
             conn.execute("SET LOCAL hnsw.max_scan_tuples = '40000';")
             return repo.fetch_agentic_candidate_pool(
                 conn=conn,

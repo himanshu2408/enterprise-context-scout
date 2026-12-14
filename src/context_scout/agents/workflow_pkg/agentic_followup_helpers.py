@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import re
+from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from context_scout.agents.workflow_pkg.agentic_doc_tools import (
@@ -15,6 +18,7 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     extract_grammatical_content_tokens,
 )
 from context_scout.db.schema import DocChunkRecord
+from context_scout.schemas.contracts import compute_normalized_rrf
 
 logger = logging.getLogger(__name__)
 
@@ -328,10 +332,231 @@ def collect_hop_action_bucket(
     return bucket
 
 
+def resolve_stage1_fusion_mode(mode: str | None = None) -> Literal["rrf", "dbsf"]:
+    """Resolves Hop-1 Stage-1 fusion mode ('rrf' or 'dbsf') from arg or SCOUT_STAGE1_FUSION_MODE."""
+    raw = (mode if mode is not None else os.environ.get("SCOUT_STAGE1_FUSION_MODE", "")).strip()
+    return "dbsf" if raw.lower() == "dbsf" else "rrf"
+
+
+def deduplicate_hop1_pool_per_doc(
+    chunks: Sequence[DocChunkRecord],
+    cos_by_id: Mapping[UUID, float],
+    fts_rank_by_id: Mapping[UUID, int],
+    *,
+    max_chunks_per_doc: int = 2,
+) -> list[DocChunkRecord]:
+    """Caps Hop-1 fusion pool at <=max_chunks_per_doc, preserving top-cos & top-FTS anchors."""
+    cap = max(1, int(max_chunks_per_doc))
+    if not chunks:
+        return []
+    by_doc: dict[str, list[DocChunkRecord]] = defaultdict(list)
+    for ch in chunks:
+        by_doc[ch.doc_id].append(ch)
+    kept_ids: set[UUID] = set()
+    for doc_chunks in by_doc.values():
+        if len(doc_chunks) <= cap:
+            for ch in doc_chunks:
+                kept_ids.add(ch.chunk_id)
+            continue
+        chosen: list[DocChunkRecord] = []
+        chosen_ids: set[UUID] = set()
+        cos_hits = [c for c in doc_chunks if cos_by_id.get(c.chunk_id, 0.0) > 0.0]
+        if cos_hits:
+            best_cos = max(
+                cos_hits,
+                key=lambda c: (
+                    cos_by_id.get(c.chunk_id, 0.0),
+                    1 if fts_rank_by_id.get(c.chunk_id, -1) > 0 else 0,
+                    -fts_rank_by_id.get(c.chunk_id, 999999),
+                    1 if c.chunk_ordinal == 0 else 0,
+                    -int(c.chunk_ordinal),
+                ),
+            )
+            chosen.append(best_cos)
+            chosen_ids.add(best_cos.chunk_id)
+        fts_hits = [c for c in doc_chunks if fts_rank_by_id.get(c.chunk_id, -1) > 0]
+        if len(chosen) < cap and fts_hits:
+            best_fts = min(
+                fts_hits,
+                key=lambda c: (
+                    fts_rank_by_id[c.chunk_id],
+                    -cos_by_id.get(c.chunk_id, 0.0),
+                    0 if c.chunk_ordinal == 0 else 1,
+                    int(c.chunk_ordinal),
+                ),
+            )
+            if best_fts.chunk_id not in chosen_ids:
+                chosen.append(best_fts)
+                chosen_ids.add(best_fts.chunk_id)
+        if len(chosen) < cap:
+            rest = sorted(
+                (c for c in doc_chunks if c.chunk_id not in chosen_ids),
+                key=lambda c: (
+                    1 if fts_rank_by_id.get(c.chunk_id, -1) > 0 else 0,
+                    cos_by_id.get(c.chunk_id, 0.0),
+                    -fts_rank_by_id.get(c.chunk_id, 999999)
+                    if fts_rank_by_id.get(c.chunk_id, -1) > 0
+                    else 0,
+                    1 if c.chunk_ordinal == 0 else 0,
+                    -int(c.chunk_ordinal),
+                ),
+                reverse=True,
+            )
+            chosen.extend(rest[: cap - len(chosen)])
+        for ch in chosen[:cap]:
+            kept_ids.add(ch.chunk_id)
+    return [ch for ch in chunks if ch.chunk_id in kept_ids]
+
+
+def compute_pool_dbsf(
+    chunks: Sequence[DocChunkRecord],
+    cos_by_id: Mapping[UUID, float],
+    fts_rank_by_id: Mapping[UUID, int],
+) -> dict[UUID, float]:
+    """2-channel zero-anchored 3-sigma DBSF over dense cosine and FTS rank strength."""
+    if not chunks:
+        return {}
+
+    def _zero_anchored_3sigma(raw_map: Mapping[UUID, float]) -> dict[UUID, float]:
+        vals = [v for v in raw_map.values() if v > 0.0]
+        if not vals:
+            return {}
+        n = float(len(vals))
+        mu = sum(vals) / n
+        var = sum((v - mu) ** 2 for v in vals) / n
+        std = math.sqrt(var)
+        lo = max(0.0, mu - 3.0 * std)
+        hi = mu + 3.0 * std
+        span = hi - lo
+        if span <= 1e-9:
+            return {cid: 1.0 for cid, v in raw_map.items() if v > 0.0}
+        return {cid: max(0.0, min(1.0, (v - lo) / span)) for cid, v in raw_map.items() if v > 0.0}
+
+    raw_vec = {
+        c.chunk_id: float(cos_by_id.get(c.chunk_id, 0.0))
+        for c in chunks
+        if cos_by_id.get(c.chunk_id, 0.0) > 0.0
+    }
+    raw_lex = {
+        c.chunk_id: 1.0 / (10.0 + float(fts_rank_by_id[c.chunk_id]))
+        for c in chunks
+        if fts_rank_by_id.get(c.chunk_id, -1) > 0
+    }
+    norm_vec = _zero_anchored_3sigma(raw_vec)
+    norm_lex = _zero_anchored_3sigma(raw_lex)
+    return {
+        c.chunk_id: round(
+            0.5 * norm_vec.get(c.chunk_id, 0.0) + 0.5 * norm_lex.get(c.chunk_id, 0.0), 6
+        )
+        for c in chunks
+    }
+
+
+def compute_pool_rrf(
+    chunks: Sequence[DocChunkRecord],
+    cos_by_id: Mapping[UUID, float],
+    fts_rank_by_id: Mapping[UUID, int],
+    *,
+    rrf_k: int = 60,
+) -> dict[UUID, float]:
+    """Computes normalized 2-modality RRF (k=60) over HNSW cosine and FTS ts_rank_cd ranks."""
+    if not chunks:
+        return {}
+    penalty_rank = len(chunks) + 100
+    vec_sorted = sorted(
+        chunks,
+        key=lambda c: (cos_by_id.get(c.chunk_id, 0.0), str(c.chunk_id)),
+        reverse=True,
+    )
+    v_rank = {
+        c.chunk_id: (idx if cos_by_id.get(c.chunk_id, 0.0) > 0.0 else penalty_rank)
+        for idx, c in enumerate(vec_sorted, start=1)
+    }
+    fts_hits = [c for c in chunks if fts_rank_by_id.get(c.chunk_id, -1) > 0]
+    fts_sorted = sorted(
+        fts_hits,
+        key=lambda c: (fts_rank_by_id[c.chunk_id], -cos_by_id.get(c.chunk_id, 0.0)),
+    )
+    f_rank: dict[UUID, int] = {c.chunk_id: penalty_rank for c in chunks}
+    for idx, c in enumerate(fts_sorted, start=1):
+        f_rank[c.chunk_id] = idx
+    return {
+        c.chunk_id: compute_normalized_rrf(
+            [v_rank[c.chunk_id], f_rank[c.chunk_id]], num_modalities=2, k=rrf_k
+        )
+        for c in chunks
+    }
+
+
+def compute_pool_stage1_scores(
+    chunks: Sequence[DocChunkRecord],
+    cos_by_id: Mapping[UUID, float],
+    fts_rank_by_id: Mapping[UUID, int],
+    *,
+    fusion_mode: str | None = None,
+) -> dict[UUID, float]:
+    """Dispatches Stage-1 fusion between k=60 RRF and 2-channel 3-sigma DBSF."""
+    if resolve_stage1_fusion_mode(fusion_mode) == "dbsf":
+        return compute_pool_dbsf(chunks, cos_by_id, fts_rank_by_id)
+    return compute_pool_rrf(chunks, cos_by_id, fts_rank_by_id)
+
+
+def build_hop1_stage_rankings(
+    chunks: Sequence[DocChunkRecord],
+    cos_by_id: Mapping[UUID, float],
+    fts_rank_by_id: Mapping[UUID, int],
+    fused_scores: Mapping[UUID, float],
+) -> dict[str, list[str]]:
+    """Extracts uncapped Stage-1 unique doc_id rankings (dense_only, lexical_only, fused_stage1)."""
+
+    def _unique_docs(ordered: Sequence[DocChunkRecord]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for ch in ordered:
+            if ch.doc_id not in seen:
+                seen.add(ch.doc_id)
+                out.append(ch.doc_id)
+        return out
+
+    dense_sorted = sorted(
+        (c for c in chunks if cos_by_id.get(c.chunk_id, 0.0) > 0.0),
+        key=lambda c: (cos_by_id.get(c.chunk_id, 0.0), str(c.chunk_id)),
+        reverse=True,
+    )
+    lex_sorted = sorted(
+        (c for c in chunks if fts_rank_by_id.get(c.chunk_id, -1) > 0),
+        key=lambda c: (
+            fts_rank_by_id[c.chunk_id],
+            -cos_by_id.get(c.chunk_id, 0.0),
+            str(c.chunk_id),
+        ),
+    )
+    fused_sorted = sorted(
+        chunks,
+        key=lambda c: (
+            fused_scores.get(c.chunk_id, 0.0),
+            1 if c.chunk_ordinal == 0 else 0,
+            -int(c.chunk_ordinal),
+        ),
+        reverse=True,
+    )
+    return {
+        "dense_only": _unique_docs(dense_sorted),
+        "lexical_only": _unique_docs(lex_sorted),
+        "fused_stage1": _unique_docs(fused_sorted),
+    }
+
+
 __all__ = [
     "FOLLOWUP_RERANK_POOL_CAP",
+    "build_hop1_stage_rankings",
     "build_low_ce_hop3_fallback_actions",
     "collect_hop_action_bucket",
+    "compute_pool_dbsf",
+    "compute_pool_rrf",
+    "compute_pool_stage1_scores",
+    "deduplicate_hop1_pool_per_doc",
     "execute_hop1_pool_tasks",
+    "resolve_stage1_fusion_mode",
     "select_hop_chunks_for_rerank",
 ]

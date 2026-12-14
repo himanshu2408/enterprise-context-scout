@@ -1,0 +1,187 @@
+"""Stage-1 CrossEncoder model/max_length resolution & ModernBERT MPS kwargs helpers."""
+
+from __future__ import annotations
+
+import fnmatch
+import inspect
+import os
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Final
+
+from context_scout.config import ModelGovernancePolicy
+
+DEFAULT_STAGE1_RERANKER_MODEL: Final[str] = "BAAI/bge-reranker-v2-m3"
+DEFAULT_STAGE1_MAX_LENGTH: Final[int] = 1024
+DEFAULT_QWEN3_RERANKER_INSTRUCTION: Final[str] = (
+    "Given a technical engineering or enterprise documentation search query, "
+    "retrieve the most relevant and authoritative code or document passages."
+)
+
+
+@dataclass(frozen=True)
+class RerankerModelSpec:
+    """Metadata describing an approved cross-encoder reranker model."""
+
+    pattern: str
+    family: str
+    max_length: int
+    supports_instruction: bool
+    default_instruction: str | None = None
+
+
+RERANKER_MODEL_CATALOG: Final[tuple[RerankerModelSpec, ...]] = (
+    RerankerModelSpec(
+        pattern="Qwen/Qwen3-Reranker-*",
+        family="Qwen3-Reranker",
+        max_length=8192,
+        supports_instruction=True,
+        default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
+    ),
+    RerankerModelSpec(
+        pattern="mlx-community/Qwen3-Reranker-*",
+        family="Qwen3-Reranker",
+        max_length=8192,
+        supports_instruction=True,
+        default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
+    ),
+    RerankerModelSpec(
+        pattern="BAAI/bge-reranker-v2-m3*",
+        family="BAAI/bge-reranker-v2-m3",
+        max_length=8192,
+        supports_instruction=False,
+        default_instruction=None,
+    ),
+    RerankerModelSpec(
+        pattern="Alibaba-NLP/gte-reranker-modernbert*",
+        family="Alibaba-NLP/gte-reranker-modernbert-base",
+        max_length=8192,
+        supports_instruction=False,
+        default_instruction=None,
+    ),
+)
+
+
+def resolve_reranker_model_spec(model_id: str) -> RerankerModelSpec:
+    """Validates model_id via ModelGovernancePolicy and resolves reranker metadata."""
+    cleaned = ModelGovernancePolicy.default().validate_local_model_id(model_id)
+    cleaned_lower = cleaned.lower()
+    for spec in RERANKER_MODEL_CATALOG:
+        if fnmatch.fnmatchcase(cleaned_lower, spec.pattern.lower()):
+            return spec
+    return RerankerModelSpec(
+        pattern=cleaned,
+        family="custom",
+        max_length=4096,
+        supports_instruction=False,
+        default_instruction=None,
+    )
+
+
+def resolve_stage2_reranker_model_id(
+    settings: Any | None = None, *, default_stage2: str | None = None
+) -> str | None:
+    """Resolves Stage-2 cascade model ID from SCOUT_RERANKER_STAGE2_MODEL_ID or ScoutSettings."""
+    env_val = os.environ.get("SCOUT_RERANKER_STAGE2_MODEL_ID", "").strip()
+    if env_val:
+        return env_val
+    cfg_val = str(getattr(settings, "reranker_stage2_model_id", "") or "").strip()
+    return cfg_val or default_stage2
+
+
+def encode_no_special(tok: Any, text: str) -> list[int]:
+    """Tokenizes text without special tokens when supported."""
+    try:
+        return [int(t) for t in tok.encode(text, add_special_tokens=False)]
+    except TypeError:
+        return [int(t) for t in tok.encode(text)]
+
+
+def resolve_token_id(tok: Any, token_text: str) -> int:
+    """Resolves a single token ID for causal yes/no logit extraction."""
+    ids = encode_no_special(tok, token_text)
+    if len(ids) == 1 and ids[0] >= 0:
+        return ids[0]
+    tid = tok.convert_tokens_to_ids(token_text) if hasattr(tok, "convert_tokens_to_ids") else -1
+    if isinstance(tid, int) and tid >= 0:
+        return tid
+    raise ValueError(f"Tokenizer did not resolve single token ID for {token_text!r}: {ids!r}")
+
+
+def score_tuples_via(provider: Any, pairs: Sequence[tuple[str, str]]) -> list[float]:
+    """Scores (query, doc) pairs using batched score_pair_tuples when available."""
+    if callable(fn := getattr(provider, "score_pair_tuples", None)):
+        return [float(x) for x in fn(pairs)]
+    return [float(provider.score_pairs(q, [d])[0]) for q, d in pairs]
+
+
+def is_modernbert_model(model_id: str) -> bool:
+    """Returns True when model_id refers to a ModernBERT-based cross-encoder."""
+    return "modernbert" in (model_id or "").strip().lower()
+
+
+def build_cross_encoder_model_kwargs(model_id: str, device: str) -> dict[str, Any] | None:
+    """Builds CrossEncoder model_kwargs without unsupported reference_compile kwargs."""
+    dev = (device or "").strip().lower()
+    if dev not in {"mps", "cuda"}:
+        return None
+    import torch
+
+    kwargs: dict[str, Any] = {"dtype": torch.float16}
+    if dev == "mps" and is_modernbert_model(model_id):
+        kwargs["attn_implementation"] = "sdpa"
+    return kwargs
+
+
+def build_cross_encoder_config_kwargs(model_id: str) -> dict[str, Any] | None:
+    """Returns {'reference_compile': False} for ModernBERT only if ModernBertConfig accepts it."""
+    if not is_modernbert_model(model_id):
+        return None
+    try:
+        from transformers import ModernBertConfig
+    except ImportError:
+        return None
+    if "reference_compile" in inspect.signature(ModernBertConfig.__init__).parameters:
+        return {"reference_compile": False}
+    return None
+
+
+def resolve_stage1_reranker_config(
+    settings: Any | None = None,
+    *,
+    model_id: str | None = None,
+    max_length: int | None = None,
+) -> tuple[str, int]:
+    """Resolves Stage-1 reranker (model_id, max_length=1024) from args, env, or ScoutSettings."""
+    if settings is None:
+        from context_scout.config import ScoutSettings
+
+        cfg = ScoutSettings()
+    else:
+        cfg = settings
+
+    env_model = (
+        os.environ.get("SCOUT_RERANKER_STAGE1_MODEL_ID", "").strip()
+        or os.environ.get("SCOUT_RERANKER_MODEL_ID", "").strip()
+    )
+    resolved_model = (
+        (model_id or "").strip()
+        or env_model
+        or str(getattr(cfg, "reranker_model_id", "") or "").strip()
+        or DEFAULT_STAGE1_RERANKER_MODEL
+    )
+
+    if max_length is not None:
+        resolved_len = int(max_length)
+    else:
+        env_len_raw = (
+            os.environ.get("SCOUT_RERANKER_STAGE1_MAX_LENGTH", "").strip()
+            or os.environ.get("SCOUT_RERANKER_MAX_LENGTH", "").strip()
+        )
+        if env_len_raw.isdigit():
+            resolved_len = int(env_len_raw)
+        else:
+            cfg_len = getattr(cfg, "reranker_stage1_max_length", DEFAULT_STAGE1_MAX_LENGTH)
+            resolved_len = int(cfg_len) if cfg_len is not None else DEFAULT_STAGE1_MAX_LENGTH
+
+    return resolved_model, max(64, resolved_len)

@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 from context_scout.agents.intent_router import decompose_query_facets
 from context_scout.db.repositories import PostgresRLSRepository
 from context_scout.db.session import RLSConnectionManager
 from context_scout.retrieval.reranker import RerankCandidate, RerankerProviderSPI
 from context_scout.schemas.contracts import PrincipalContext
+
+STAGE_RECALL_KS: tuple[int, ...] = (5, 10, 20, 50, 100, 150, 200)
+STAGE_NAMES: tuple[str, ...] = (
+    "dense_only",
+    "lexical_only",
+    "fused_stage1",
+    "stage2a",
+    "stage2b",
+)
 
 
 @dataclass(frozen=True)
@@ -42,6 +53,12 @@ class LayerARetrievalReport:
     abstention_recall: float
     cross_tenant_or_acl_leaks: int
     gold_bearing_queries: int = 0
+    doc_recall_at_50: float | None = None
+    doc_recall_at_100: float | None = None
+    doc_recall_at_150: float | None = None
+    doc_recall_at_200: float | None = None
+    stage_recalls: dict[str, dict[str, float | None]] = field(default_factory=dict)
+    score_quantiles: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 def compute_cohens_kappa(labels_a: Sequence[int], labels_b: Sequence[int]) -> float:
@@ -87,10 +104,62 @@ class _CaseEvalOutcome:
     r5: float = 0.0
     r10: float = 0.0
     r20: float = 0.0
+    r50: float = 0.0
+    r100: float = 0.0
+    r150: float = 0.0
+    r200: float = 0.0
     comp10: float = 0.0
     mrr: float = 0.0
     ndcg10: float = 0.0
     extra_docs: int = 0
+    stage_recalls: dict[str, dict[str, float]] = field(default_factory=dict)
+    sorted_doc_scores: tuple[float, ...] = ()
+
+
+def _compute_recall_at_ks(ranked_docs: Sequence[str], gold: set[str]) -> dict[str, float]:
+    denom = float(len(gold))
+    return {f"r{k}": len(set(ranked_docs[:k]).intersection(gold)) / denom for k in STAGE_RECALL_KS}
+
+
+def _quantile_summary(values: Sequence[float]) -> dict[str, float]:
+    if not values:
+        return {}
+    ordered = sorted(float(v) for v in values)
+    n = len(ordered)
+
+    def _q(pct: float) -> float:
+        idx = round(pct * (n - 1))
+        return round(ordered[max(0, min(n - 1, idx))], 6)
+
+    return {
+        "count": float(n),
+        "min": round(ordered[0], 6),
+        "p10": _q(0.10),
+        "p25": _q(0.25),
+        "p50": _q(0.50),
+        "p75": _q(0.75),
+        "p90": _q(0.90),
+        "max": round(ordered[-1], 6),
+        "mean": round(sum(ordered) / n, 6),
+    }
+
+
+def _compute_score_quantiles(score_lists: Sequence[Sequence[float]]) -> dict[str, dict[str, float]]:
+    top1_vals = [float(sc[0]) for sc in score_lists if sc]
+    gap16_vals = [float(sc[0]) - float(sc[5]) for sc in score_lists if len(sc) >= 6]
+    out: dict[str, dict[str, float]] = {}
+    if top1_vals:
+        out["scores_top1"] = _quantile_summary(top1_vals)
+    if gap16_vals:
+        gap_stats = _quantile_summary(gap16_vals)
+        sharp_hits = sum(
+            1
+            for sc in score_lists
+            if len(sc) >= 6 and float(sc[0]) >= 0.80 and (float(sc[0]) - float(sc[5])) >= 0.18
+        )
+        gap_stats["sharp_gate_pass_rate"] = round(sharp_hits / len(gap16_vals), 6)
+        out["scores_top1_minus_6"] = gap_stats
+    return out
 
 
 def _aggregate_outcomes(outcomes: Sequence[_CaseEvalOutcome]) -> LayerARetrievalReport:
@@ -98,6 +167,10 @@ def _aggregate_outcomes(outcomes: Sequence[_CaseEvalOutcome]) -> LayerARetrieval
     pos_r5 = [o.r5 for o in gold_outcomes]
     pos_r10 = [o.r10 for o in gold_outcomes]
     pos_r20 = [o.r20 for o in gold_outcomes]
+    pos_r50 = [o.r50 for o in gold_outcomes]
+    pos_r100 = [o.r100 for o in gold_outcomes]
+    pos_r150 = [o.r150 for o in gold_outcomes]
+    pos_r200 = [o.r200 for o in gold_outcomes]
     pos_comp10 = [o.comp10 for o in gold_outcomes]
     pos_mrr = [o.mrr for o in gold_outcomes]
     pos_ndcg10 = [o.ndcg10 for o in gold_outcomes]
@@ -110,6 +183,21 @@ def _aggregate_outcomes(outcomes: Sequence[_CaseEvalOutcome]) -> LayerARetrieval
 
     def _avg(vals: Sequence[float]) -> float | None:
         return round(sum(vals) / len(vals), 6) if vals else None
+
+    stage_recalls: dict[str, dict[str, float | None]] = {}
+    if gold_outcomes:
+        seen_stages = [
+            s for s in STAGE_NAMES if any(s in o.stage_recalls for o in gold_outcomes)
+        ] + sorted({s for o in gold_outcomes for s in o.stage_recalls if s not in STAGE_NAMES})
+        for st_name in seen_stages:
+            st_rows = [
+                o.stage_recalls[st_name] for o in gold_outcomes if st_name in o.stage_recalls
+            ]
+            if st_rows:
+                stage_recalls[st_name] = {
+                    f"r{k}": _avg([r[f"r{k}"] for r in st_rows]) for k in STAGE_RECALL_KS
+                }
+    score_quantiles = _compute_score_quantiles([o.sorted_doc_scores for o in gold_outcomes])
 
     abs_prec = round(abstain_tp / max(1, abstain_tp + abstain_fp), 6)
     abs_rec = round(abstain_tp / max(1, abstain_tp + abstain_fn), 6)
@@ -126,6 +214,12 @@ def _aggregate_outcomes(outcomes: Sequence[_CaseEvalOutcome]) -> LayerARetrieval
         abstention_recall=abs_rec,
         cross_tenant_or_acl_leaks=acl_leaks,
         gold_bearing_queries=len(gold_outcomes),
+        doc_recall_at_50=_avg(pos_r50),
+        doc_recall_at_100=_avg(pos_r100),
+        doc_recall_at_150=_avg(pos_r150),
+        doc_recall_at_200=_avg(pos_r200),
+        stage_recalls=stage_recalls,
+        score_quantiles=score_quantiles,
     )
 
 
@@ -141,6 +235,8 @@ def evaluate_layer_a_with_breakdown(
     subquery_embed_fn: Callable[[str], Sequence[float]] | None = None,
     candidate_pool_k: int = 50,
     agentic_retrieve_fn: Callable[[BenchQueryCase], tuple[list[str], float, int]] | None = None,
+    stage_rankings_by_query_id: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
+    doc_scores_by_query_id: Mapping[str, Mapping[str, float]] | None = None,
 ) -> tuple[LayerARetrievalReport, dict[str, LayerARetrievalReport]]:
     """Runs Layer A PG17 retrieval once per query and returns (overall, by_category)."""
     if not cases:
@@ -148,11 +244,24 @@ def evaluate_layer_a_with_breakdown(
 
     outcomes: list[_CaseEvalOutcome] = []
     fetch_k = candidate_pool_k if reranker is not None else 20
+    t_eval_start = time.perf_counter()
 
-    for case in cases:
+    for case_idx, case in enumerate(cases, start=1):
+        case_stages: dict[str, list[str]] = {}
+        case_sorted_scores: tuple[float, ...] = ()
         if agentic_retrieve_fn is not None:
             ordered_docs, top_cal, acl_leaks = agentic_retrieve_fn(case)
             predicted_abstain = (not ordered_docs) or (top_cal < abstention_score_floor)
+            raw_stages = (stage_rankings_by_query_id or {}).get(case.query_id)
+            if raw_stages:
+                case_stages = {k: list(v) for k, v in raw_stages.items()}
+            if "stage2b" not in case_stages:
+                case_stages["stage2b"] = list(ordered_docs)
+            raw_scores = (doc_scores_by_query_id or {}).get(case.query_id)
+            if raw_scores:
+                case_sorted_scores = tuple(
+                    sorted((float(v) for v in raw_scores.values()), reverse=True)
+                )
         else:
             sub_queries: list[tuple[str, Sequence[float]]] = []
         if agentic_retrieve_fn is None:
@@ -268,6 +377,7 @@ def evaluate_layer_a_with_breakdown(
                 ordered_docs = [did for did, _, _ in doc_scores]
                 top_cal = doc_scores[0][1] if doc_scores else 0.0
                 predicted_abstain = (not doc_scores) or (top_cal < abstention_score_floor)
+                case_sorted_scores = tuple(float(sc[1]) for sc in doc_scores)
             else:
                 ordered_docs = []
                 seen_docs: set[str] = set()
@@ -284,6 +394,62 @@ def evaluate_layer_a_with_breakdown(
                     else 0.0
                 )
                 predicted_abstain = (not hits) or (top_score < abstention_score_floor)
+
+            # Record non-agentic stage diagnostics (dense, lexical, fused Stage-1, Stage-2B).
+            dense_docs: list[str] = []
+            seen_d: set[str] = set()
+            for h in sorted(
+                hits,
+                key=lambda x: float(getattr(x, "cosine_similarity", 0.0) or 0.0),
+                reverse=True,
+            ):
+                ch = chunks_by_id.get(h.item_id)
+                if (
+                    ch is not None
+                    and float(getattr(h, "cosine_similarity", 0.0) or 0.0) > 0.0
+                    and ch.doc_id not in seen_d
+                ):
+                    seen_d.add(ch.doc_id)
+                    dense_docs.append(ch.doc_id)
+            lex_docs: list[str] = []
+            seen_l: set[str] = set()
+            for h in sorted(
+                (
+                    x
+                    for x in hits
+                    if int(getattr(x, "bm25_rank", 999999) or 999999) > 0
+                    and (
+                        float(getattr(x, "bm25_score", 0.0) or 0.0) > 0.0
+                        or int(getattr(x, "bm25_rank", 999999) or 999999) < 200
+                    )
+                ),
+                key=lambda x: int(getattr(x, "bm25_rank", 999999) or 999999),
+            ):
+                ch = chunks_by_id.get(h.item_id)
+                if ch is not None and ch.doc_id not in seen_l:
+                    seen_l.add(ch.doc_id)
+                    lex_docs.append(ch.doc_id)
+            fused_docs: list[str] = []
+            seen_f: set[str] = set()
+            for h in hits:
+                ch = chunks_by_id.get(h.item_id)
+                if ch is not None and ch.doc_id not in seen_f:
+                    seen_f.add(ch.doc_id)
+                    fused_docs.append(ch.doc_id)
+            case_stages = {
+                "dense_only": dense_docs,
+                "lexical_only": lex_docs,
+                "fused_stage1": fused_docs,
+                "stage2b": list(ordered_docs),
+            }
+
+        if len(cases) >= 20 and (case_idx % 10 == 0 or case_idx == len(cases)):
+            elapsed_s = time.perf_counter() - t_eval_start
+            print(
+                f"[LAYER-A] {case_idx}/{len(cases)} elapsed={elapsed_s:.1f}s "
+                f"({elapsed_s / case_idx:.1f}s/q)",
+                flush=True,
+            )
 
         if case.expected_abstain:
             if case.forbidden_doc_ids:
@@ -321,9 +487,18 @@ def evaluate_layer_a_with_breakdown(
             )
             continue
 
+        final_ranked = case_stages.get("stage2b") or ordered_docs
         r5 = len(set(ordered_docs[:5]).intersection(gold)) / len(gold)
         r10 = len(set(ordered_docs[:10]).intersection(gold)) / len(gold)
         r20 = len(set(ordered_docs[:20]).intersection(gold)) / len(gold)
+        r50 = len(set(final_ranked[:50]).intersection(gold)) / len(gold)
+        r100 = len(set(final_ranked[:100]).intersection(gold)) / len(gold)
+        r150 = len(set(final_ranked[:150]).intersection(gold)) / len(gold)
+        r200 = len(set(final_ranked[:200]).intersection(gold)) / len(gold)
+        stage_rec_row = {
+            st_name: _compute_recall_at_ks(st_docs, gold)
+            for st_name, st_docs in case_stages.items()
+        }
         comp10 = 1.0 if gold.issubset(set(ordered_docs[:10])) else 0.0
         rr = 0.0
         for rank, did in enumerate(ordered_docs[:20], start=1):
@@ -344,10 +519,16 @@ def evaluate_layer_a_with_breakdown(
                 r5=r5,
                 r10=r10,
                 r20=r20,
+                r50=r50,
+                r100=r100,
+                r150=r150,
+                r200=r200,
                 comp10=comp10,
                 mrr=rr,
                 ndcg10=ndcg10,
                 extra_docs=extra_docs,
+                stage_recalls=stage_rec_row,
+                sorted_doc_scores=case_sorted_scores,
             )
         )
 
@@ -370,6 +551,8 @@ def evaluate_layer_a_retrieval(
     subquery_embed_fn: Callable[[str], Sequence[float]] | None = None,
     candidate_pool_k: int = 50,
     agentic_retrieve_fn: Callable[[BenchQueryCase], tuple[list[str], float, int]] | None = None,
+    stage_rankings_by_query_id: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
+    doc_scores_by_query_id: Mapping[str, Mapping[str, float]] | None = None,
 ) -> LayerARetrievalReport:
     """Runs Layer A deterministic PG17 hybrid RRF retrieval metrics under FORCE RLS."""
     overall_rep, _ = evaluate_layer_a_with_breakdown(
@@ -383,5 +566,52 @@ def evaluate_layer_a_retrieval(
         subquery_embed_fn=subquery_embed_fn,
         candidate_pool_k=candidate_pool_k,
         agentic_retrieve_fn=agentic_retrieve_fn,
+        stage_rankings_by_query_id=stage_rankings_by_query_id,
+        doc_scores_by_query_id=doc_scores_by_query_id,
     )
     return overall_rep
+
+
+def enrich_layer_a_report_payload(
+    report: dict[str, Any],
+    *,
+    overall_rep: LayerARetrievalReport,
+    cat_reports: Mapping[str, LayerARetrievalReport],
+    reranker: Any | None = None,
+) -> dict[str, Any]:
+    """Attaches stage-by-stage R@5..R@200, score quantiles, and MLX cache/Metal telemetry."""
+    from context_scout.agents.mlx_process_cache import (
+        get_helper_mlx_cache,
+        get_mlx_memory_snapshot,
+        get_process_mlx_cache,
+    )
+
+    ov = report.get("overall")
+    if isinstance(ov, dict):
+        ov["doc_recall_at_50"] = overall_rep.doc_recall_at_50
+        ov["doc_recall_at_100"] = overall_rep.doc_recall_at_100
+        ov["doc_recall_at_150"] = overall_rep.doc_recall_at_150
+        ov["doc_recall_at_200"] = overall_rep.doc_recall_at_200
+        ov["stage_recalls"] = dict(overall_rep.stage_recalls)
+        ov["score_quantiles"] = dict(overall_rep.score_quantiles)
+
+    by_cat = report.get("by_category")
+    if isinstance(by_cat, dict):
+        for cat, cat_rep in cat_reports.items():
+            row = by_cat.get(cat)
+            if isinstance(row, dict):
+                row["doc_recall_at_50"] = cat_rep.doc_recall_at_50
+                row["doc_recall_at_100"] = cat_rep.doc_recall_at_100
+                row["doc_recall_at_150"] = cat_rep.doc_recall_at_150
+                row["doc_recall_at_200"] = cat_rep.doc_recall_at_200
+                row["stage_recalls"] = dict(cat_rep.stage_recalls)
+                row["score_quantiles"] = dict(cat_rep.score_quantiles)
+
+    proc_stats = get_process_mlx_cache().stats()
+    helper_stats = get_helper_mlx_cache().stats()
+    mem = get_mlx_memory_snapshot()
+    report["reranker_model_id"] = str(getattr(reranker, "model_id", "") or "")
+    report["process_mlx_evictions"] = int(proc_stats.get("evictions", 0) or 0)
+    report["helper_mlx_evictions"] = int(helper_stats.get("evictions", 0) or 0)
+    report["peak_metal_gb"] = round(float(mem.get("active_plus_cache_peak_mib", 0.0)) / 1024.0, 3)
+    return report

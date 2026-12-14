@@ -35,7 +35,10 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     extract_effective_doc_date as extract_effective_doc_date,
 )
 from context_scout.agents.workflow_pkg.agentic_followup_helpers import (
+    build_hop1_stage_rankings,
     collect_hop_action_bucket,
+    compute_pool_stage1_scores,
+    deduplicate_hop1_pool_per_doc,
     execute_hop1_pool_tasks,
 )
 from context_scout.agents.workflow_pkg.agentic_tool_dispatch import (
@@ -57,7 +60,7 @@ from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
     should_promote_post_retrieval_multi_doc,
 )
 from context_scout.db.schema import DocChunkRecord
-from context_scout.schemas.contracts import PrincipalContext, compute_normalized_rrf
+from context_scout.schemas.contracts import PrincipalContext
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +134,7 @@ class AgenticRetrievalResult:
     injection_blocks: int = 0
     llm_escalated: bool = False
     confidence_gate_reason: str = ""
+    stage_doc_rankings: dict[str, list[str]] = field(default_factory=dict)
 
 
 def build_query_probes(query: str) -> QueryProbePlan:
@@ -262,36 +266,8 @@ class AgenticDocRetriever:
         cos_by_id: dict[UUID, float],
         fts_rank_by_id: dict[UUID, int],
     ) -> dict[UUID, float]:
-        """Computes normalized 2-modality RRF (k=60) over HNSW cosine and FTS ts_rank_cd ranks."""
-        if not chunks:
-            return {}
-        penalty_rank = len(chunks) + 100
-        vec_sorted = sorted(
-            chunks,
-            key=lambda c: (cos_by_id.get(c.chunk_id, 0.0), str(c.chunk_id)),
-            reverse=True,
-        )
-        v_rank = {
-            c.chunk_id: (idx if cos_by_id.get(c.chunk_id, 0.0) > 0.0 else penalty_rank)
-            for idx, c in enumerate(vec_sorted, start=1)
-        }
-        fts_hits = [c for c in chunks if fts_rank_by_id.get(c.chunk_id, -1) > 0]
-        fts_sorted = sorted(
-            fts_hits,
-            key=lambda c: (fts_rank_by_id[c.chunk_id], -cos_by_id.get(c.chunk_id, 0.0)),
-        )
-        f_rank: dict[UUID, int] = {c.chunk_id: penalty_rank for c in chunks}
-        for idx, c in enumerate(fts_sorted, start=1):
-            f_rank[c.chunk_id] = idx
-
-        return {
-            c.chunk_id: compute_normalized_rrf(
-                [v_rank[c.chunk_id], f_rank[c.chunk_id]],
-                num_modalities=2,
-                k=_RRF_K,
-            )
-            for c in chunks
-        }
+        """Computes Stage-1 pool fusion (k=60 RRF or 3-sigma DBSF via SCOUT_STAGE1_FUSION_MODE)."""
+        return compute_pool_stage1_scores(chunks, cos_by_id, fts_rank_by_id)
 
     def _merge_pool_rows(
         self,
@@ -688,12 +664,32 @@ class AgenticDocRetriever:
                     fts_rank_by_id[c.chunk_id] = idx
 
         hop1_all = list(chunk_pool.values())
-        hop1_rrf = self._compute_pool_rrf(hop1_all, cos_by_id, fts_rank_by_id)
+        full_stage1 = self._compute_pool_rrf(hop1_all, cos_by_id, fts_rank_by_id)
+        stage_doc_rankings = build_hop1_stage_rankings(
+            hop1_all, cos_by_id, fts_rank_by_id, full_stage1
+        )
+        pool_doc_counts: dict[str, int] = defaultdict(int)
+        for c in hop1_all:
+            pool_doc_counts[c.doc_id] += 1
+        hop1_sorted_full = sorted(
+            hop1_all,
+            key=lambda x: (
+                full_stage1.get(x.chunk_id, 0.0),
+                1 if x.chunk_ordinal == 0 else 0,
+                -int(x.chunk_ordinal),
+            ),
+            reverse=True,
+        )
+
+        hop1_dedup = deduplicate_hop1_pool_per_doc(
+            hop1_all, cos_by_id, fts_rank_by_id, max_chunks_per_doc=2
+        )
+        hop1_rrf = self._compute_pool_rrf(hop1_dedup, cos_by_id, fts_rank_by_id)
 
         scored_chunks: dict[UUID, DocChunkRecord] = {}
         per_doc_hop1: dict[str, int] = {}
         hop1_sorted_all = sorted(
-            hop1_all,
+            hop1_dedup,
             key=lambda x: (
                 hop1_rrf.get(x.chunk_id, 0.0),
                 1 if x.chunk_ordinal == 0 else 0,
@@ -705,11 +701,11 @@ class AgenticDocRetriever:
         rerank_cap = self.rerank_pool_cap
         per_src_reserved: dict[str, int] = {}
 
-        # Pass 0: Pin exact-ID / quoted-phrase matches (up to 3 chunks/doc)
+        # Pass 0: Pin exact-ID / quoted-phrase matches from full Hop-1 pool (up to 3 chunks/doc)
         pin_needles = _extract_exact_pin_needles(plan.full_query, plan.phrase_queries)
         if pin_needles:
             pinned_count = 0
-            for c in hop1_sorted_all:
+            for c in hop1_sorted_full:
                 if pinned_count >= _EXACT_PIN_MAX_SLOTS or len(scored_chunks) >= rerank_cap:
                     break
                 if per_doc_hop1.get(c.doc_id, 0) >= 3:
@@ -737,11 +733,8 @@ class AgenticDocRetriever:
                 per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
                 per_src_reserved[src_k] = per_src_reserved.get(src_k, 0) + 1
 
-        # Pass 2: Preserve up to 3 chunks/doc for top-10 RRF anchors + 2nd chunk for >=3-hit docs
+        # Pass 2: Preserve up to 2 chunks/doc for top-10 anchors + >=3-hit docs in full pool
         top_rrf_docs: list[str] = []
-        pool_doc_counts: dict[str, int] = defaultdict(int)
-        for c in hop1_sorted_all:
-            pool_doc_counts[c.doc_id] += 1
         top_multi_hit_docs: list[str] = []
         for c in hop1_rrf_pool:
             if c.doc_id not in top_rrf_docs and len(top_rrf_docs) < 10:
@@ -752,21 +745,18 @@ class AgenticDocRetriever:
                 and len(top_multi_hit_docs) < 25
             ):
                 top_multi_hit_docs.append(c.doc_id)
-        top_rrf_doc_set = set(top_rrf_docs)
-        top_multi_hit_set = set(top_multi_hit_docs)
+        top_anchor_set = set(top_rrf_docs) | set(top_multi_hit_docs)
         for c in hop1_rrf_pool:
             if len(scored_chunks) >= rerank_cap:
                 break
             if c.chunk_id in scored_chunks:
                 continue
-            max_allowed = (
-                3 if c.doc_id in top_rrf_doc_set else (2 if c.doc_id in top_multi_hit_set else 0)
-            )
+            max_allowed = 2 if c.doc_id in top_anchor_set else 0
             if per_doc_hop1.get(c.doc_id, 0) < max_allowed:
                 scored_chunks[c.chunk_id] = c
                 per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
 
-        # Pass 3: Maximize unique-doc breadth across entire Hop-1 pool (1 best chunk/doc first)
+        # Pass 3: Maximize unique-doc breadth across deduplicated Hop-1 pool (1 chunk/doc first)
         for c in hop1_sorted_all:
             if len(scored_chunks) >= rerank_cap:
                 break
@@ -776,19 +766,33 @@ class AgenticDocRetriever:
                 scored_chunks[c.chunk_id] = c
                 per_doc_hop1[c.doc_id] = 1
 
-        # Pass 4: Fill remaining budget up to 2..3 chunks/doc across top-200 RRF pool
-        for max_per_doc in (2, 3):
-            for c in hop1_rrf_pool:
-                if len(scored_chunks) >= rerank_cap:
-                    break
-                if c.chunk_id in scored_chunks:
-                    continue
-                if per_doc_hop1.get(c.doc_id, 0) < max_per_doc:
-                    scored_chunks[c.chunk_id] = c
-                    per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
+        # Pass 4: Fill remaining budget up to 2 chunks/doc across top-220 deduplicated pool
+        for c in hop1_rrf_pool:
+            if len(scored_chunks) >= rerank_cap:
+                break
+            if c.chunk_id in scored_chunks:
+                continue
+            if per_doc_hop1.get(c.doc_id, 0) < 2:
+                scored_chunks[c.chunk_id] = c
+                per_doc_hop1[c.doc_id] = per_doc_hop1.get(c.doc_id, 0) + 1
 
         ce_probs, hop1_rr_fail = self._score_candidates(
             plan.full_query, list(scored_chunks.values()), hop1_rrf
+        )
+        s1_fn = getattr(self.reranker, "get_last_stage1_scores", None)
+        s1_raw = s1_fn() if callable(s1_fn) else None
+        s2a_scores: dict[str, float] = {}
+        for cid, ch in scored_chunks.items():
+            ce_v = (
+                float(s1_raw[str(cid)])
+                if isinstance(s1_raw, Mapping) and str(cid) in s1_raw
+                else ce_probs.get(cid, 0.0)
+            )
+            sc = round(max(0.0, min(1.0, 0.85 * ce_v + 0.15 * hop1_rrf.get(cid, 0.0))), 6)
+            if ch.doc_id not in s2a_scores or sc > s2a_scores[ch.doc_id]:
+                s2a_scores[ch.doc_id] = sc
+        stage_doc_rankings["stage2a"] = sorted(
+            s2a_scores, key=lambda d: s2a_scores[d], reverse=True
         )
         if hop1_rr_fail:
             reranker_failures += 1
@@ -1116,9 +1120,9 @@ class AgenticDocRetriever:
                 doc_top_chunk[ch.doc_id] = ch
 
         cap_docs = max(1, int(top_docs))
-        ranked_docs = sorted(doc_scores_all, key=lambda d: doc_scores_all[d], reverse=True)[
-            :cap_docs
-        ]
+        uncapped_ranked_docs = sorted(doc_scores_all, key=lambda d: doc_scores_all[d], reverse=True)
+        stage_doc_rankings["stage2b"] = uncapped_ranked_docs
+        ranked_docs = uncapped_ranked_docs[:cap_docs]
         if not multi_doc_mode and should_promote_post_retrieval_multi_doc(
             {d: doc_scores_all.get(d, 0.0) for d in ranked_docs},
             [ch for ch in chunk_pool.values() if ch.doc_id in set(ranked_docs)],
@@ -1177,4 +1181,5 @@ class AgenticDocRetriever:
             injection_blocks=injection_blocks,
             llm_escalated=llm_escalated,
             confidence_gate_reason=confidence_gate_reason,
+            stage_doc_rankings=stage_doc_rankings,
         )

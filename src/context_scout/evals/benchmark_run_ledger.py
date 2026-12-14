@@ -341,8 +341,11 @@ def _fmt_prov(r: BenchmarkLedgerEntry) -> str:
 
 
 def _fmt_layer_a_cfg(r: BenchmarkLedgerEntry) -> str:
-    rr = (r.reranker_config or r.embedder_model or "—").replace(
-        "BAAI/bge-reranker-v2-m3", "bge-v2-m3"
+    rr = (
+        (r.reranker_config or r.embedder_model or "—")
+        .replace("BAAI/bge-reranker-v2-m3", "bge-v2-m3")
+        .replace("Alibaba-NLP/gte-reranker-modernbert-base", "gte-modernbert")
+        .replace("mlx-community/", "")
     )
     if r.agentic_retriever is False:
         mode = "single-shot"
@@ -772,7 +775,10 @@ def record_erb_layer_a_run(
         total_queries=ov.get("total_queries"),
         gold_bearing_queries=ov.get("gold_bearing_queries"),
         embedder_model="google/embeddinggemma-2",
-        reranker_config=os.environ.get("SCOUT_RERANKER_STAGE2_MODEL_ID")
+        reranker_config=str(report.get("reranker_model_id") or "").strip()
+        or os.environ.get("SCOUT_RERANKER_STAGE2_MODEL_ID")
+        or os.environ.get("SCOUT_RERANKER_STAGE1_MODEL_ID")
+        or os.environ.get("SCOUT_RERANKER_MODEL_ID")
         or "BAAI/bge-reranker-v2-m3",
         agentic_retriever=bool(report.get("use_agentic_retriever")),
         agentic_helper_model=os.environ.get("SCOUT_BENCH_HELPER_MODEL_ID") or None,
