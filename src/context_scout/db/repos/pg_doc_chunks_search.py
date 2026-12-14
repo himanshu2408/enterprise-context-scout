@@ -12,6 +12,7 @@ from uuid import UUID
 from psycopg import Connection
 
 from context_scout.config import ScoutSettings
+from context_scout.db.repos.pg_lexical_bm25 import sync_lexical_for_chunks
 from context_scout.db.repos.types_and_helpers import (
     CalibratedRankedSearchHit,
     _apply_authority_score,
@@ -125,6 +126,7 @@ class _PgDocChunksSearchMixin:
                 record.is_low_signal,
             ),
         )
+        sync_lexical_for_chunks(conn, [record])
 
     def insert_doc_chunks_batch(
         self, conn: Connection[tuple[object, ...]], records: list[DocChunkRecord]
@@ -256,6 +258,7 @@ class _PgDocChunksSearchMixin:
                     is_low_signal = EXCLUDED.is_low_signal;
                 """
             )
+        sync_lexical_for_chunks(conn, deduped)
         return len(deduped)
 
     def list_visible_doc_chunks(

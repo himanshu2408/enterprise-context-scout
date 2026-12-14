@@ -10,6 +10,10 @@ from uuid import UUID
 from psycopg import Connection
 
 from context_scout.db.repos.pg_doc_chunks_search import _PgDocChunksSearchMixin
+from context_scout.db.repos.pg_lexical_bm25 import (
+    sync_lexical_scopes_for_doc_id,
+    sync_lexical_stale_for_doc_ids,
+)
 from context_scout.db.repos.types_and_helpers import (
     _as_dt,
     _as_opt_dt,
@@ -178,6 +182,7 @@ class _PgDocsAndConnectorsMixin(_PgDocChunksSearchMixin):
                 (reason, domain_id, doc_ids),
             )
             chunks_flagged = max(cur.rowcount or 0, 0)
+        sync_lexical_stale_for_doc_ids(conn, domain_id, doc_ids)
         return (pages_tombstoned, chunks_flagged)
 
     def update_confluence_allowed_scopes(
@@ -206,7 +211,9 @@ class _PgDocsAndConnectorsMixin(_PgDocChunksSearchMixin):
                 """,
                 (allowed_scopes, domain_id, doc_id),
             )
-            return max(cur.rowcount or 0, 0)
+            updated_cnt = max(cur.rowcount or 0, 0)
+        sync_lexical_scopes_for_doc_id(conn, domain_id, doc_id, allowed_scopes)
+        return updated_cnt
 
     def insert_jira_issue(
         self, conn: Connection[tuple[object, ...]], record: JiraIssueRecord

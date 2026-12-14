@@ -278,6 +278,40 @@ def parse_enterprise_doc_envelope(
     )
 
 
+def _collect_anchor_positions(
+    text_low: str,
+    *,
+    anchor_snippets: Sequence[str],
+    terms: Sequence[str],
+) -> list[int]:
+    """Finds sorted character offsets matching retrieved anchor snippets or query terms."""
+    anchor_positions: list[int] = []
+    for snip in anchor_snippets:
+        unwrapped = _decode_json_email_payload(str(snip or "")).strip().lower()
+        for frag in (unwrapped[:64], unwrapped[len(unwrapped) // 2 : len(unwrapped) // 2 + 64]):
+            needle = frag.strip()
+            if len(needle) >= 16:
+                pos = text_low.find(needle)
+                if pos >= 0:
+                    anchor_positions.append(pos)
+                    break
+    term_positions: list[int] = []
+    for term in terms:
+        pos = text_low.find(term)
+        if pos >= 0:
+            term_positions.append(pos)
+    anchor_positions.sort()
+    term_positions.sort()
+    chosen = list(anchor_positions[:3])
+    for tp in term_positions:
+        if len(chosen) >= 4:
+            break
+        if all(abs(tp - ap) > 200 for ap in chosen):
+            chosen.append(tp)
+    chosen.sort()
+    return chosen
+
+
 def _smart_bound_document_text(
     clean_text: str,
     *,
@@ -285,9 +319,26 @@ def _smart_bound_document_text(
     query_terms: Sequence[str] = (),
     anchor_snippets: Sequence[str] = (),
 ) -> str:
-    """Retain full text up to max_chars; else head + hit-anchor/query windows + tail."""
+    """Retain full text up to max_chars; compact anchor window <=1.8k; else head+mid+tail."""
     if len(clean_text) <= max_chars:
         return clean_text
+    terms = [t.lower() for t in query_terms if len(t.strip()) >= 3][:8]
+    if max_chars <= 1_800:
+        positions = _collect_anchor_positions(
+            clean_text.lower(), anchor_snippets=anchor_snippets, terms=terms
+        )
+        body_budget = max(200, max_chars - 12)
+        if positions:
+            start = max(0, positions[0] - body_budget // 3)
+            if start + body_budget > len(clean_text):
+                start = max(0, len(clean_text) - body_budget)
+            end = min(len(clean_text), start + body_budget)
+            excerpt = clean_text[start:end].strip()
+            prefix = "[...] " if start > 0 else ""
+            suffix = " [...]" if end < len(clean_text) else ""
+            return f"{prefix}{excerpt}{suffix}"[:max_chars]
+        return clean_text[: max(1, max_chars - 6)].rstrip() + " [...]"
+
     head_budget = max(400, max_chars // 3)
     tail_budget = max(400, max_chars // 3)
     mid_budget = max(200, max_chars - head_budget - tail_budget)
@@ -295,34 +346,11 @@ def _smart_bound_document_text(
     tail = clean_text[-tail_budget:]
     middle = clean_text[head_budget:-tail_budget]
 
-    terms = [t.lower() for t in query_terms if len(t.strip()) >= 3][:8]
     mid_snippet = ""
     if (anchor_snippets or terms) and middle:
-        lower_mid = middle.lower()
-        anchor_positions: list[int] = []
-        for snip in anchor_snippets:
-            unwrapped = _decode_json_email_payload(str(snip or "")).strip().lower()
-            for frag in (unwrapped[:64], unwrapped[len(unwrapped) // 2 : len(unwrapped) // 2 + 64]):
-                needle = frag.strip()
-                if len(needle) >= 16:
-                    pos = lower_mid.find(needle)
-                    if pos >= 0:
-                        anchor_positions.append(pos)
-                        break
-        term_positions: list[int] = []
-        for term in terms:
-            pos = lower_mid.find(term)
-            if pos >= 0:
-                term_positions.append(pos)
-        anchor_positions.sort()
-        term_positions.sort()
-        chosen_positions = list(anchor_positions[:3])
-        for tp in term_positions:
-            if len(chosen_positions) >= 4:
-                break
-            if all(abs(tp - ap) > 200 for ap in chosen_positions):
-                chosen_positions.append(tp)
-        chosen_positions.sort()
+        chosen_positions = _collect_anchor_positions(
+            middle.lower(), anchor_snippets=anchor_snippets, terms=terms
+        )
         if chosen_positions:
             win_size = min(mid_budget, max(400, mid_budget // min(len(chosen_positions), 3)))
             parts: list[str] = []
@@ -523,7 +551,7 @@ def format_reconstructed_full_docs_for_synthesis(
         doc_budget = max_chars_top_docs if idx < top_doc_count else max_chars_later_docs
         if idx >= top_doc_count and max_total_chars > used:
             docs_left = max(1, len(ordered_doc_ids) - idx)
-            fair_budget = max(1_200, ((max_total_chars - used) // docs_left) - 1_050)
+            fair_budget = max(700, ((max_total_chars - used) // docs_left) - 700)
             doc_budget = min(doc_budget, fair_budget)
         rec = reconstruct_and_parse_enterprise_doc(
             did,

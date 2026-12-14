@@ -81,6 +81,9 @@ ALL_PG_TABLES: tuple[str, ...] = (
     "audit_events",
     "scim_users",
     "scim_groups",
+    "doc_chunk_lexical",
+    "doc_term_stats",
+    "doc_corpus_stats",
 )
 
 DELETE_ORDER_PG_TABLES: tuple[str, ...] = (
@@ -99,6 +102,9 @@ DELETE_ORDER_PG_TABLES: tuple[str, ...] = (
     "repositories",
     "confluence_pages",
     "jira_issues",
+    "doc_chunk_lexical",
+    "doc_term_stats",
+    "doc_corpus_stats",
     "doc_chunks",
     "execution_telemetry",
     "indexing_dead_letter",
@@ -168,6 +174,10 @@ def test_m1_squawk_zero_violations_and_idempotent_upgrade() -> None:
         "0028_m8_leakproof_title_fts",
         "0029_m8_source_type_idx",
         "0030_m8_leakproof_arrayoverlap",
+        "0031_m9_lexical_bm25_tables",
+        "0032_m9_lexical_bm25_conc_idx",
+        "0033_m9_lexical_bm25_fks",
+        "0034_m9_lexical_bm25_force_rls",
     ]
 
     scan_dirs = (
@@ -689,6 +699,38 @@ def test_m1_cross_tenant_isolation_all_pg_tables_and_shared_domain_slug(
                         scopes_a,
                     ),
                 )
+                conn.execute(
+                    """
+                    INSERT INTO doc_chunk_lexical (
+                        chunk_id, tenant_id, domain_id, allowed_scopes,
+                        title_fts, body_fts, title_token_count, body_token_count
+                    )
+                    VALUES (
+                        %s, %s, %s, %s,
+                        to_tsvector('english', %s), to_tsvector('english', %s), 1, 1
+                    )
+                    """,
+                    (chunk_id, tid, shared_domain, scopes_a, label, label),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO doc_term_stats (
+                        tenant_id, domain_id, scope_signature, term, allowed_scopes, doc_freq
+                    )
+                    VALUES (%s, %s, %s, %s, %s, 1)
+                    """,
+                    (tid, shared_domain, f"sig-{label}", label, scopes_a),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO doc_corpus_stats (
+                        tenant_id, domain_id, scope_signature, allowed_scopes,
+                        chunk_count, total_body_tokens, total_title_tokens
+                    )
+                    VALUES (%s, %s, %s, %s, 1, 1, 1)
+                    """,
+                    (tid, shared_domain, f"sig-{label}", scopes_a),
+                )
 
         for viewer_tid, other_tid, viewer_principal in (
             (tenant_a, tenant_b, principal_a),
@@ -1177,7 +1219,7 @@ def test_pr7_three_way_schema_parity_sql_alembic_dataclasses() -> None:
     from context_scout.db.migrations_runner import run_alembic_downgrade
     from context_scout.db.schema import CANONICAL_PG17_TABLES, CANONICAL_TABLE_RECORD_CLASSES
 
-    assert len(CANONICAL_PG17_TABLES) == 23
+    assert len(CANONICAL_PG17_TABLES) == 26
     assert set(CANONICAL_TABLE_RECORD_CLASSES) == CANONICAL_PG17_TABLES
 
     create_re = re.compile(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z_]+)\b", re.IGNORECASE)
@@ -1231,7 +1273,7 @@ def test_pr7_three_way_schema_parity_sql_alembic_dataclasses() -> None:
             """
             ref_rls = ref_conn.execute(rls_q).fetchall()
             tmp_rls = tmp_conn.execute(rls_q).fetchall()
-            assert len(ref_rls) == 23
+            assert len(ref_rls) == 26
             assert tmp_rls == ref_rls
             assert all(row[1] and row[2] for row in tmp_rls)
 

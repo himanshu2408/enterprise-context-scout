@@ -638,6 +638,7 @@ class ScoutSettings(BaseSettings):
     reranker_provider: Literal[
         "auto", "local", "vllm", "tei", "sentence-transformers", "mlx", "mlx-cascade"
     ] = Field(default="auto")
+    reranker_stage1_max_length: int = Field(default=512, ge=128, le=8192)
     reranker_stage2_model_id: str | None = Field(default=None)
     reranker_stage2_top_n: int = Field(default=36, ge=1, le=200)
     reranker_stage2_max_length: int = Field(default=1024, ge=128, le=8192)

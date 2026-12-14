@@ -15,6 +15,7 @@ import fnmatch
 import logging
 import math
 import os
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -74,6 +75,30 @@ _TEXT_VECTOR_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
 _TEXT_VECTOR_CACHE: dict[tuple[str, int, bool, str], list[float]] = {}
 _PROVIDER_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
 _SHARED_LOCAL_PROVIDERS: dict[tuple[str, int, str], LocalSemanticEmbedder] = {}
+_TITLED_GEMMA_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^title:\s*[^\n]*?\s*\|\s*text:\s*",
+    re.IGNORECASE,
+)
+
+
+def format_embeddinggemma_titled_document(doc_title: str | None, text: str) -> str:
+    """Formats a document chunk with EmbeddingGemma's explicit `title: {title} | text: ` prefix."""
+    clean_title = " ".join(str(doc_title or "").split()) or "none"
+    return f"title: {clean_title} | text: {text}"
+
+
+def _is_titled_embeddinggemma_input(text: str) -> bool:
+    return bool(_TITLED_GEMMA_PREFIX_RE.match(text))
+
+
+def clear_local_embedder_caches() -> None:
+    """Clears in-process SentenceTransformer model, provider, and text-vector caches."""
+    with _TORCH_EMBED_LOCK:
+        _EMBEDDER_MODEL_CACHE.clear()
+    with _TEXT_VECTOR_CACHE_LOCK:
+        _TEXT_VECTOR_CACHE.clear()
+    with _PROVIDER_CACHE_LOCK:
+        _SHARED_LOCAL_PROVIDERS.clear()
 
 
 @dataclass(frozen=True)
@@ -86,6 +111,7 @@ class EmbeddingModelSpec:
     max_dimensions: int
     supports_matryoshka: bool
     query_instruction_prefix: str | None = None
+    query_prompt_name: str | None = None
 
 
 EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
@@ -95,6 +121,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=768,
         max_dimensions=768,
         supports_matryoshka=True,
+        query_prompt_name="query",
     ),
     EmbeddingModelSpec(
         pattern="Qwen/Qwen3-Embedding-0.6B*",
@@ -106,6 +133,31 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
             "Instruct: Given a technical search query, retrieve relevant code symbols "
             "and documentation passages\nQuery: "
         ),
+        query_prompt_name="query",
+    ),
+    EmbeddingModelSpec(
+        pattern="Octen/Octen-Embedding-0.6B*",
+        family="Octen-Embedding",
+        native_dimensions=1024,
+        max_dimensions=1024,
+        supports_matryoshka=False,
+        query_instruction_prefix=(
+            "Instruct: Given a web search query, retrieve relevant passages that answer "
+            "the query\nQuery:"
+        ),
+        query_prompt_name="query",
+    ),
+    EmbeddingModelSpec(
+        pattern="microsoft/harrier-oss-v1-0.6b*",
+        family="harrier-oss",
+        native_dimensions=1024,
+        max_dimensions=1024,
+        supports_matryoshka=False,
+        query_instruction_prefix=(
+            "Instruct: Given a web search query, retrieve relevant passages that answer "
+            "the query\nQuery: "
+        ),
+        query_prompt_name="web_search_query",
     ),
     EmbeddingModelSpec(
         pattern="Qwen/Qwen3-Embedding-4B*",
@@ -439,21 +491,53 @@ class LocalSemanticEmbedder:
         """Encodes a search query string into an L2-normalized float vector."""
         return self.embed_text(text, is_query=True)
 
-    def embed_documents(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:
+    def embed_documents(
+        self,
+        texts: list[str],
+        batch_size: int = 32,
+        *,
+        doc_titles: Sequence[str | None] | None = None,
+    ) -> list[list[float]]:
         """Encodes document chunks/symbols into L2-normalized float vectors."""
-        return self.embed_batch(texts, is_query=False, batch_size=batch_size)
+        return self.embed_batch(
+            texts,
+            is_query=False,
+            batch_size=batch_size,
+            doc_titles=doc_titles,
+        )
 
     def embed_batch(
         self,
         texts: list[str],
         is_query: bool = False,
         batch_size: int = 32,
+        *,
+        doc_titles: Sequence[str | None] | None = None,
     ) -> list[list[float]]:
         """Encodes a batch of texts into L2-normalized float vectors."""
         if not texts:
             return []
 
-        cleaned = [t.strip()[:6000] or " " for t in texts]
+        if doc_titles is not None:
+            if len(doc_titles) != len(texts):
+                raise ValueError(
+                    f"doc_titles length ({len(doc_titles)}) must match texts length ({len(texts)})."
+                )
+            if not is_query and self._spec.family == "embeddinggemma-2":
+                cleaned = [
+                    (
+                        t.strip()[:6000] or " "
+                        if _is_titled_embeddinggemma_input(t.strip())
+                        else format_embeddinggemma_titled_document(title, t.strip()[:5800] or " ")[
+                            :6000
+                        ]
+                    )
+                    for t, title in zip(texts, doc_titles, strict=True)
+                ]
+            else:
+                cleaned = [t.strip()[:6000] or " " for t in texts]
+        else:
+            cleaned = [t.strip()[:6000] or " " for t in texts]
         results: list[list[float] | None] = [None] * len(cleaned)
         missing_indices: list[int] = []
         missing_texts: list[str] = []
@@ -476,8 +560,18 @@ class LocalSemanticEmbedder:
 
         encode_inputs = list(missing_texts)
         has_prompts = bool(hasattr(model, "prompts") and model.prompts)
-        if is_query and not has_prompts and self._spec.query_instruction_prefix:
-            encode_inputs = [f"{self._spec.query_instruction_prefix}{t}" for t in missing_texts]
+        has_titled_gemma_inputs = (
+            not is_query
+            and self._spec.family == "embeddinggemma-2"
+            and any(_is_titled_embeddinggemma_input(t) for t in encode_inputs)
+        )
+        if has_titled_gemma_inputs:
+            encode_inputs = [
+                t
+                if _is_titled_embeddinggemma_input(t)
+                else format_embeddinggemma_titled_document(None, t)
+                for t in encode_inputs
+            ]
 
         with gpu_lock_for_device(self.device), self._lock:
             kwargs: dict[str, Any] = {
@@ -485,11 +579,25 @@ class LocalSemanticEmbedder:
                 "normalize_embeddings": True,
                 "show_progress_bar": False,
             }
-            if has_prompts and model.prompts:
-                if is_query and "query" in model.prompts:
-                    kwargs["prompt_name"] = "query"
-                elif not is_query and "document" in model.prompts:
+            if has_titled_gemma_inputs:
+                # Prevent SentenceTransformer from prepending prompts["document"].
+                kwargs["prompt"] = ""
+            elif has_prompts and model.prompts:
+                if is_query:
+                    preferred_q_prompt = self._spec.query_prompt_name or "query"
+                    if preferred_q_prompt in model.prompts:
+                        kwargs["prompt_name"] = preferred_q_prompt
+                    elif "query" in model.prompts:
+                        kwargs["prompt_name"] = "query"
+                    elif self._spec.query_instruction_prefix:
+                        encode_inputs = [
+                            f"{self._spec.query_instruction_prefix}{t}" for t in encode_inputs
+                        ]
+                        kwargs["prompt"] = ""
+                elif "document" in model.prompts:
                     kwargs["prompt_name"] = "document"
+            elif is_query and self._spec.query_instruction_prefix:
+                encode_inputs = [f"{self._spec.query_instruction_prefix}{t}" for t in encode_inputs]
 
             try:
                 raw_embeddings = model.encode(encode_inputs, **kwargs)

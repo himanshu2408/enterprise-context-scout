@@ -107,7 +107,9 @@ class RLSConnectionManager:
         self._min_size = max(1, min_size)
         self._connect_timeout_s = _resolve_connect_timeout_s(connect_timeout_s)
         self._pool_timeout_s = _resolve_pool_timeout_s(self._connect_timeout_s)
-        self._hnsw_ef_search = max(10, hnsw_ef_search)
+        env_ef = (os.environ.get("SCOUT_HNSW_EF_SEARCH") or "").strip()
+        eff_ef = int(env_ef) if (hnsw_ef_search == 160 and env_ef.isdigit()) else hnsw_ef_search
+        self._hnsw_ef_search = max(10, eff_ef)
         self._hnsw_max_scan_tuples = max(1000, hnsw_max_scan_tuples)
         if pool_role == PoolRole.INGESTION:
             self._max_size = max_size if max_size is not None else 8

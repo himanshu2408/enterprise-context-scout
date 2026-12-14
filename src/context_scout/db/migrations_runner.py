@@ -37,6 +37,7 @@ CONCURRENT_INDEX_REVISIONS: Final[frozenset[str]] = frozenset(
         "0024_m5_scim_idx_conn_rls",
         "0026_m8_doc_chunks_conc_idx",
         "0029_m8_source_type_idx",
+        "0032_m9_lexical_bm25_conc_idx",
     }
 )
 CONSTRAINT_SWAP_REVISIONS: Final[frozenset[str]] = frozenset(

@@ -94,10 +94,10 @@ def _registry(domain_id: str, model_id: str = "Qwen/Qwen3.8-27B") -> DomainRegis
 
 
 def test_margin_adaptive_single_max_docs_and_fast_loop_export_parity() -> None:
-    """Ultra-sharp >=20B dense margin returns 8, else 10; compact=5; export never pads 0.35."""
+    """Sharp >=20B dense margin prunes to 5, flat returns 10; compact=5; export never pads."""
     ultra_sharp = {f"d{i:02d}": 0.94 - (0.045 * i if i >= 5 else 0.01 * i) for i in range(12)}
-    # d00=0.94, d05=0.715 -> margin=0.225 >= 0.18 and d00 >= 0.80 -> 8
-    assert resolve_adaptive_single_max_docs(ultra_sharp, model_id="Qwen/Qwen3.8-27B") == 8
+    # d00=0.94, d05=0.715 -> margin=0.225 >= 0.18 and d00 >= 0.80 -> 5
+    assert resolve_adaptive_single_max_docs(ultra_sharp, model_id="Qwen/Qwen3.8-27B") == 5
 
     moderate_sharp = {f"d{i:02d}": 0.90 - 0.03 * i for i in range(12)}
     # d00=0.90, d05=0.75 -> margin=0.15 < 0.18 -> 10 (keeps rank #8 gold like qst_0131)
@@ -134,7 +134,7 @@ def test_margin_adaptive_single_max_docs_and_fast_loop_export_parity() -> None:
     }
     entry = CachedLayerAEntry("q", [c.doc_id for c in chunks], ultra_sharp_tail, chunks, False)
     fed = resolve_prompt_fed_doc_ids(entry, multi_doc_mode=False, model_id="Qwen/Qwen3.8-27B")
-    assert fed == [f"d{i:02d}" for i in range(8)]
+    assert fed == [f"d{i:02d}" for i in range(5)]
     exported = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["d00"],

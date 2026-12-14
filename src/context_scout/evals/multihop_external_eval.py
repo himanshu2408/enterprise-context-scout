@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -685,7 +686,7 @@ def run_multihop_external_eval(
         rubric="compact",
     )
     qlora_count = sum(1 for r in ans_rows if str(r.get("synthesis_mode", "")) == "live_qlora_json")
-    return {
+    summary_out = {
         "subset": subset,
         "base_model_id": eff_base_model,
         "candidate_model_family": candidate_family,
@@ -700,3 +701,13 @@ def run_multihop_external_eval(
         "layer_a_cache_hits": layer_a_cache_hits,
         "qlora_syntheses": qlora_count,
     }
+    if tag or os.environ.get("SCOUT_BENCHMARK_LEDGER_DIR"):
+        try:
+            from context_scout.evals.benchmark_run_ledger import record_multihop_run
+
+            record_multihop_run(summary=summary_out, run_tag=tag, reports_dir=reports_dir)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "MultiHop ledger append skipped (%s): %s", type(exc).__name__, exc
+            )
+    return summary_out

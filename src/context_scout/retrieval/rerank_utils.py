@@ -11,8 +11,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
 
-logger = logging.getLogger(__name__)
+from context_scout.retrieval import stage1_rerank_config as _s1
 
+DEFAULT_STAGE1_MAX_LENGTH = _s1.DEFAULT_STAGE1_MAX_LENGTH
+build_cross_encoder_config_kwargs = _s1.build_cross_encoder_config_kwargs
+build_cross_encoder_model_kwargs = _s1.build_cross_encoder_model_kwargs
+resolve_stage1_reranker_config = _s1.resolve_stage1_reranker_config
+logger = logging.getLogger(__name__)
 DEFAULT_GPU_LOCK_PATH: Final[str] = "/tmp/context_scout_gpu.lock"
 DEFAULT_RERANKER_MAX_LENGTH: Final[int] = 512
 QWEN3_ASSISTANT_THINK_SUFFIX: Final[str] = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -32,10 +37,8 @@ class GPUMutualExclusionLock:
         poll_interval: float = 0.2,
         non_blocking: bool = False,
     ) -> None:
-        self.lock_path = Path(lock_path)
-        self.timeout_seconds = timeout_seconds
-        self.poll_interval = poll_interval
-        self.non_blocking = non_blocking
+        self.lock_path, self.timeout_seconds = Path(lock_path), timeout_seconds
+        self.poll_interval, self.non_blocking = poll_interval, non_blocking
         self._fd: int | None = None
         self._is_locked: bool = False
 
@@ -89,7 +92,7 @@ class GPUMutualExclusionLock:
         self.acquire()
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, *_a: Any) -> None:
         self.release()
 
 
@@ -116,9 +119,8 @@ def resolve_reranker_max_length(
     """Resolves CrossEncoder max_length (default 512, overridable via arg or env)."""
     raw = requested_max_length
     if raw is None:
-        env_val = os.environ.get("SCOUT_RERANKER_MAX_LENGTH", "").strip()
-        if env_val.isdigit():
-            raw = int(env_val)
+        env_v = os.environ.get("SCOUT_RERANKER_MAX_LENGTH", "").strip()
+        raw = int(env_v) if env_v.isdigit() else None
     eff = DEFAULT_RERANKER_MAX_LENGTH if raw is None else int(raw)
     return max(64, min(eff, int(spec_max_length)))
 
@@ -135,5 +137,4 @@ def format_reranker_pair(
         'Query and the Instruct provided. Note that the answer can only be "yes" or "no".'
         f"<|im_end|>\n<|im_start|>user\n<Instruct>: {inst}\n<Query>: {query}"
     )
-    d_part = f"<Document>: {document}<|im_end|>\n{QWEN3_ASSISTANT_THINK_SUFFIX}"
-    return q_part, d_part
+    return q_part, f"<Document>: {document}<|im_end|>\n{QWEN3_ASSISTANT_THINK_SUFFIX}"

@@ -38,6 +38,8 @@ from context_scout.evals.enterprise_rag_bench.chat_aware_chunker import (
 from context_scout.evals.enterprise_rag_bench.evaluator import (
     BenchQueryCase,
     evaluate_layer_a_with_breakdown,
+    finalize_layer_a_report,
+    finalize_layer_b_summary,
 )
 from context_scout.evals.enterprise_rag_bench.exact_knn_oracle import (
     evaluate_hnsw_vs_exact_knn,
@@ -701,6 +703,8 @@ def run_oracle_and_layer_a(
     agentic_latencies_ms: list[float] = []
     failure_tracker = AgenticFailureTracker()
     layer_a_cache_entries: dict[str, CachedLayerAEntry] = {}
+    stage_rankings_by_qid: dict[str, dict[str, list[str]]] = {}
+    doc_scores_by_qid: dict[str, dict[str, float]] = {}
     agentic_fn = None
     active_llm_fn = llm_complete_fn
     if use_agentic_retriever:
@@ -747,6 +751,10 @@ def run_oracle_and_layer_a(
                     chunks=list(res.chunks),
                     multi_doc_mode=bool(res.multi_doc_mode),
                 )
+            stage_rankings_by_qid[case.query_id] = {
+                k: list(v) for k, v in (getattr(res, "stage_doc_rankings", None) or {}).items()
+            }
+            doc_scores_by_qid[case.query_id] = dict(getattr(res, "doc_scores", None) or {})
             top_sc = max(res.doc_scores.values()) if res.doc_scores else 0.0
             return res.ranked_doc_ids, top_sc, leaks
 
@@ -762,6 +770,8 @@ def run_oracle_and_layer_a(
             reranker=reranker,
             subquery_embed_fn=_subquery_embed_fn,
             agentic_retrieve_fn=agentic_fn,
+            stage_rankings_by_query_id=stage_rankings_by_qid,
+            doc_scores_by_query_id=doc_scores_by_qid,
         )
     finally:
         if sub_dirty:
@@ -837,10 +847,16 @@ def run_oracle_and_layer_a(
         },
         "by_category": by_cat,
     }
-    (reports_dir / f"layer_a_{scale}_{split}{subset_suffix}{suffix}.json").write_text(
-        json.dumps(report, indent=2), encoding="utf-8"
+    return finalize_layer_a_report(
+        report=report,
+        overall_rep=overall_rep,
+        cat_reports=cat_reports,
+        reranker=reranker,
+        report_path=reports_dir / f"layer_a_{scale}_{split}{subset_suffix}{suffix}.json",
+        cache_dir=cache_dir,
+        questions=questions,
+        run_tag=run_tag,
     )
-    return report
 
 
 def run_layer_b_live_eval(
@@ -1016,24 +1032,15 @@ def run_layer_b_live_eval(
         "answer_correctness": round(sum(int(r["answer_correct"]) for r in rows_out) / n, 6),
         "answer_completeness": round(sum(float(r["completeness"]) for r in rows_out) / n, 6),
     }
-    if run_tag:
-        from context_scout.evals.enterprise_rag_bench.official_bench_exporter import (
-            export_onyx_answers_jsonl,
-        )
-
-        export_onyx_answers_jsonl(
-            [
-                {
-                    "question_id": r["query_id"],
-                    "answer": r.get("answer") or r.get("answer_excerpt") or "",
-                    "document_ids": r.get("cited_doc_ids") or [],
-                    "abstained": bool(r.get("abstained", False)),
-                }
-                for r in rows_out
-            ],
-            reports_dir / f"answers_{scale}_{split}{subset_suffix}{tag_suffix}.jsonl",
-        )
-    (reports_dir / f"layer_b_{scale}_{split}{subset_suffix}{tag_suffix}.json").write_text(
-        json.dumps(summary, indent=2), encoding="utf-8"
+    return finalize_layer_b_summary(
+        summary=summary,
+        rows_out=rows_out,
+        reports_dir=reports_dir,
+        scale=scale,
+        split=split,
+        subset_suffix=subset_suffix,
+        tag_suffix=tag_suffix,
+        gen_path=gen_path,
+        run_tag=run_tag,
+        cache_dir=cache_dir,
     )
-    return summary

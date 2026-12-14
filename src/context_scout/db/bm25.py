@@ -4,38 +4,26 @@ Provides deterministic lexical ranking without external untyped packages.
 """
 
 import math
-import re
 from collections import Counter
-from typing import Final
 
-_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\w+", re.UNICODE)
+from context_scout.db.repos.lexical_compound_tokens import (
+    expand_compound_tokens,
+    split_compound_word,
+)
 
 
 def _split_identifier_parts(word: str) -> list[str]:
-    """Splits snake_case and camelCase/PascalCase boundaries in linear O(N) time."""
-    buf: list[str] = []
-    n = len(word)
-    for idx, ch in enumerate(word):
-        if idx > 0 and ch.isupper():
-            prev = word[idx - 1]
-            prev_is_lower_or_digit = prev.islower() or prev.isdigit()
-            next_is_lower = idx + 1 < n and word[idx + 1].islower()
-            if prev_is_lower_or_digit or (prev.isupper() and next_is_lower):
-                buf.append("_")
-        buf.append(ch)
-    return [part.lower() for part in "".join(buf).split("_") if part]
+    """Splits snake_case, camelCase/PascalCase, and alpha-digit boundaries in O(N) time."""
+    return split_compound_word(word)
 
 
 def tokenize_bm25(text: str) -> list[str]:
-    """Extracts lowercase word tokens and snake_case/camelCase sub-tokens for BM25."""
-    tokens: list[str] = []
-    for raw_match in _TOKEN_PATTERN.findall(text):
-        lower_full = raw_match.lower()
-        tokens.append(lower_full)
-        parts = _split_identifier_parts(raw_match)
-        if len(parts) > 1:
-            tokens.extend(parts)
-    return tokens
+    """Extracts lowercase word tokens and compound sub-tokens for BM25."""
+    return expand_compound_tokens(
+        text,
+        include_adjacent_alnum_joins=True,
+        preserve_multiplicity=True,
+    )
 
 
 class BM25Okapi:
@@ -84,6 +72,7 @@ class BM25Okapi:
         if not query_tokens:
             return [0.0] * self.doc_count
 
+        avg_dl = max(1.0, self.avg_doc_length)
         scores: list[float] = [0.0] * self.doc_count
         for token in query_tokens:
             token_idf = self.idf.get(token)
@@ -96,7 +85,7 @@ class BM25Okapi:
                     continue
 
                 doc_len = self._doc_lengths[doc_idx]
-                denom = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / self.avg_doc_length))
+                denom = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / avg_dl))
                 scores[doc_idx] += token_idf * ((tf * (self.k1 + 1.0)) / denom)
 
         return [round(s, 6) for s in scores]
@@ -104,7 +93,6 @@ class BM25Okapi:
     def rank_indices(self, query: str) -> list[int]:
         """Returns document indices sorted by descending BM25 score."""
         scores = self.get_scores(query)
-        # Stable sort preserving original order for ties
         return sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
 
 

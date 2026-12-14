@@ -10,7 +10,6 @@ Supports:
 
 from __future__ import annotations
 
-import fnmatch
 import logging
 import math
 import re
@@ -23,21 +22,35 @@ from typing import Any, Final, Literal, Protocol, runtime_checkable
 import httpx
 import yaml
 
-from context_scout.config import ModelGovernancePolicy, ScoutSettings
+from context_scout.config import ScoutSettings
 from context_scout.retrieval.rerank_utils import (
+    build_cross_encoder_config_kwargs,
+    build_cross_encoder_model_kwargs,
     format_reranker_pair,
     gpu_lock_for_device,
     resolve_reranker_max_length,
+    resolve_stage1_reranker_config,
+)
+from context_scout.retrieval.stage1_rerank_config import (
+    DEFAULT_QWEN3_RERANKER_INSTRUCTION as DEFAULT_QWEN3_RERANKER_INSTRUCTION,
+)
+from context_scout.retrieval.stage1_rerank_config import (
+    RERANKER_MODEL_CATALOG as RERANKER_MODEL_CATALOG,
+)
+from context_scout.retrieval.stage1_rerank_config import (
+    RerankerModelSpec as RerankerModelSpec,
+)
+from context_scout.retrieval.stage1_rerank_config import (
+    resolve_reranker_model_spec as resolve_reranker_model_spec,
+)
+from context_scout.retrieval.stage1_rerank_config import (
+    resolve_stage2_reranker_model_id,
 )
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_RERANKER_MODEL: Final[str] = "BAAI/bge-reranker-v2-m3"
 DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID: Final[str] = "deterministic-lexical-reranker-v1"
-DEFAULT_QWEN3_RERANKER_INSTRUCTION: Final[str] = (
-    "Given a technical engineering or enterprise documentation search query, "
-    "retrieve the most relevant and authoritative code or document passages."
-)
 
 _TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]{2,}")
 
@@ -107,72 +120,6 @@ _STOPWORDS: Final[frozenset[str]] = frozenset(
 
 _CROSS_ENCODER_LOCK: Final[threading.Lock] = threading.Lock()
 _CROSS_ENCODER_CACHE: dict[tuple[str, int], Any] = {}
-
-
-@dataclass(frozen=True)
-class RerankerModelSpec:
-    """Metadata describing an approved cross-encoder reranker model."""
-
-    pattern: str
-    family: str
-    max_length: int
-    supports_instruction: bool
-    default_instruction: str | None = None
-
-
-RERANKER_MODEL_CATALOG: Final[tuple[RerankerModelSpec, ...]] = (
-    RerankerModelSpec(
-        pattern="Qwen/Qwen3-Reranker-0.6B*",
-        family="Qwen3-Reranker",
-        max_length=8192,
-        supports_instruction=True,
-        default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
-    ),
-    RerankerModelSpec(
-        pattern="Qwen/Qwen3-Reranker-4B*",
-        family="Qwen3-Reranker",
-        max_length=8192,
-        supports_instruction=True,
-        default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
-    ),
-    RerankerModelSpec(
-        pattern="Qwen/Qwen3-Reranker-*",
-        family="Qwen3-Reranker",
-        max_length=8192,
-        supports_instruction=True,
-        default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
-    ),
-    RerankerModelSpec(
-        pattern="mlx-community/Qwen3-Reranker-*",
-        family="Qwen3-Reranker",
-        max_length=8192,
-        supports_instruction=True,
-        default_instruction=DEFAULT_QWEN3_RERANKER_INSTRUCTION,
-    ),
-    RerankerModelSpec(
-        pattern="BAAI/bge-reranker-v2-m3*",
-        family="BAAI/bge-reranker-v2-m3",
-        max_length=8192,
-        supports_instruction=False,
-        default_instruction=None,
-    ),
-)
-
-
-def resolve_reranker_model_spec(model_id: str) -> RerankerModelSpec:
-    """Validates model_id via ModelGovernancePolicy and resolves reranker metadata."""
-    cleaned = ModelGovernancePolicy.default().validate_local_model_id(model_id)
-    cleaned_lower = cleaned.lower()
-    for spec in RERANKER_MODEL_CATALOG:
-        if fnmatch.fnmatchcase(cleaned_lower, spec.pattern.lower()):
-            return spec
-    return RerankerModelSpec(
-        pattern=cleaned,
-        family="custom",
-        max_length=4096,
-        supports_instruction=False,
-        default_instruction=None,
-    )
 
 
 def _logit_to_prob(raw_logit: float) -> float:
@@ -870,15 +817,18 @@ class SentenceTransformersRerankerProvider:
                 if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
                 else ("cuda" if torch.cuda.is_available() else "cpu")
             )
-            model_kwargs = {"dtype": torch.float16} if device in {"mps", "cuda"} else None
-            model = CrossEncoder(
-                self._model_id,
-                device="cpu",
-                max_length=eff_max_len,
-                trust_remote_code=False,
-                activation_fn=torch.nn.Identity(),
-                model_kwargs=model_kwargs,
-            )
+            model_kwargs = build_cross_encoder_model_kwargs(self._model_id, device)
+            config_kwargs = build_cross_encoder_config_kwargs(self._model_id)
+            ce_kwargs: dict[str, Any] = {
+                "device": "cpu",
+                "max_length": eff_max_len,
+                "trust_remote_code": False,
+                "activation_fn": torch.nn.Identity(),
+                "model_kwargs": model_kwargs,
+            }
+            if config_kwargs is not None:
+                ce_kwargs["config_kwargs"] = config_kwargs
+            model = CrossEncoder(self._model_id, **ce_kwargs)
             if device in {"mps", "cuda"}:
                 with gpu_lock_for_device(device):
                     model.to(device)
@@ -1107,7 +1057,7 @@ def get_reranker_provider(
 ) -> RerankerProviderSPI:
     """Factory resolving configured RerankerProviderSPI under ModelGovernancePolicy."""
     cfg = settings or ScoutSettings()
-    resolved_model = model_id or cfg.reranker_model_id
+    resolved_model, stage1_max_len = resolve_stage1_reranker_config(cfg, model_id=model_id)
     resolved_mode = provider_mode or cfg.reranker_provider
     resolved_endpoint = endpoint_url if endpoint_url is not None else cfg.reranker_endpoint_url
     resolved_api_key = api_key if api_key is not None else cfg.reranker_api_key
@@ -1118,7 +1068,9 @@ def get_reranker_provider(
     if resolved_mode in {"auto", "mlx", "mlx-cascade"} and not has_ep:
         from context_scout.retrieval import mlx_qwen_reranker as mq
 
-        s2 = cfg.reranker_stage2_model_id or mq.DEFAULT_LOCKED_WINNER_STAGE2_MODEL
+        s2 = resolve_stage2_reranker_model_id(
+            cfg, default_stage2=mq.DEFAULT_LOCKED_WINNER_STAGE2_MODEL
+        )
         if resolved_mode == "auto" and live_or_prod and mq.is_apple_silicon_mlx_available():
             if resolve_reranker_model_spec(resolved_model).family == "Qwen3-Reranker":
                 resolved_mode = "mlx"
@@ -1129,7 +1081,9 @@ def get_reranker_provider(
                 model_id=resolved_model, max_length=cfg.reranker_stage2_max_length
             )
         if resolved_mode == "mlx-cascade":
-            s1 = SentenceTransformersRerankerProvider(model_id=resolved_model, max_length=512)
+            s1 = SentenceTransformersRerankerProvider(
+                model_id=resolved_model, max_length=stage1_max_len
+            )
             s2_m = s2 or mq.DEFAULT_MLX_QWEN3_RERANKER_MODEL
             s2_p = mq.MLXQwen3CausalRerankerProvider(
                 model_id=s2_m, max_length=cfg.reranker_stage2_max_length
@@ -1159,7 +1113,9 @@ def get_reranker_provider(
         )
 
     if resolved_mode == "sentence-transformers":
-        return SentenceTransformersRerankerProvider(model_id=resolved_model)
+        return SentenceTransformersRerankerProvider(
+            model_id=resolved_model, max_length=stage1_max_len
+        )
 
     local_id = DEFAULT_LOCAL_DETERMINISTIC_RERANKER_ID if model_id is None else resolved_model
     return LocalDeterministicCrossReranker(model_id=local_id)

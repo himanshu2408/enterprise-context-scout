@@ -12,6 +12,16 @@ from typing import Any
 from psycopg import Connection
 
 from context_scout.config import ScoutSettings
+from context_scout.db.repos.pg_lexical_bm25 import (
+    PG_ENGLISH_STOPWORDS as _PG_ENGLISH_STOPWORDS,
+)
+from context_scout.db.repos.pg_lexical_bm25 import (
+    build_bm25_lexical_ctes_and_params,
+    expand_compound_tokens,
+    fetch_visible_corpus_term_stats,
+    is_pg_bm25_enabled,
+    search_lexical_exact_bm25,
+)
 from context_scout.db.schema import DocChunkRecord
 
 _DOC_CHUNK_SELECT_COLS = (
@@ -35,166 +45,7 @@ _DISJUNCTIVE_SPLIT_RE = re.compile(r"\s+(?:OR|\|)\s+", re.IGNORECASE)
 _TSQUERY_SEG_RE = re.compile(r"[A-Za-z0-9_.\-#/]+")
 _TSQUERY_PART_RE = re.compile(r"[A-Za-z0-9]+")
 _CODELIKE_ID_RE = re.compile(r"(?:[0-9]|_|[a-z][A-Z]|[A-Z]{2,}|#)")
-
-# Superset of PostgreSQL 17 tsearch_data/english.stop so to_tsquery operands never collapse empty.
-_PG_ENGLISH_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "a",
-        "about",
-        "above",
-        "after",
-        "again",
-        "against",
-        "all",
-        "also",
-        "am",
-        "an",
-        "and",
-        "any",
-        "are",
-        "as",
-        "at",
-        "be",
-        "because",
-        "been",
-        "before",
-        "being",
-        "below",
-        "between",
-        "both",
-        "but",
-        "by",
-        "can",
-        "could",
-        "couldn",
-        "did",
-        "didn",
-        "do",
-        "does",
-        "doesn",
-        "doing",
-        "don",
-        "down",
-        "during",
-        "each",
-        "few",
-        "for",
-        "from",
-        "further",
-        "had",
-        "hadn",
-        "has",
-        "hasn",
-        "have",
-        "haven",
-        "having",
-        "he",
-        "her",
-        "here",
-        "hers",
-        "herself",
-        "him",
-        "himself",
-        "his",
-        "how",
-        "i",
-        "if",
-        "in",
-        "into",
-        "is",
-        "isn",
-        "it",
-        "its",
-        "itself",
-        "just",
-        "ll",
-        "m",
-        "may",
-        "me",
-        "might",
-        "mightn",
-        "more",
-        "most",
-        "must",
-        "mustn",
-        "my",
-        "myself",
-        "needn",
-        "no",
-        "nor",
-        "not",
-        "now",
-        "of",
-        "off",
-        "on",
-        "once",
-        "only",
-        "or",
-        "other",
-        "our",
-        "ours",
-        "ourselves",
-        "out",
-        "over",
-        "own",
-        "re",
-        "s",
-        "same",
-        "shall",
-        "shan",
-        "she",
-        "should",
-        "shouldn",
-        "so",
-        "some",
-        "such",
-        "t",
-        "than",
-        "that",
-        "the",
-        "their",
-        "theirs",
-        "them",
-        "themselves",
-        "then",
-        "there",
-        "these",
-        "they",
-        "this",
-        "those",
-        "through",
-        "to",
-        "too",
-        "under",
-        "until",
-        "up",
-        "ve",
-        "very",
-        "was",
-        "wasn",
-        "we",
-        "were",
-        "weren",
-        "what",
-        "when",
-        "where",
-        "which",
-        "while",
-        "who",
-        "whom",
-        "why",
-        "will",
-        "with",
-        "won",
-        "would",
-        "wouldn",
-        "you",
-        "your",
-        "yours",
-        "yourself",
-        "yourselves",
-    }
-)
+# Re-exported from pg_lexical_bm25.PG_ENGLISH_STOPWORDS above.
 
 
 def _extract_tsquery_tokens(raw_text: str) -> list[tuple[str, tuple[int, int, int]]]:
@@ -707,6 +558,30 @@ class _PgDocAgenticToolsMixin:
             published_before=eff_before,
         )
 
+        bm25_hits = (
+            search_lexical_exact_bm25(
+                conn,
+                domain_id,
+                exact_terms=exact_terms,
+                phrase_queries=phrase_queries,
+                clean_title=clean_title,
+                scopes=scopes,
+                stale_sql=stale_sql,
+                scope_sql=scope_sql,
+                scope_params=scope_params,
+                meta_sql=meta_sql,
+                meta_params=meta_params,
+                gin_cap=gin_cap,
+                limit_k=limit_k,
+                row_to_chunk_fn=_row_to_full_doc_chunk,
+                chunk_select_cols=_DOC_CHUNK_SELECT_COLS,
+            )
+            if is_pg_bm25_enabled()
+            else None
+        )
+        if bm25_hits is not None:
+            return bm25_hits
+
         title_filter_sql = ""
         title_filter_params: list[Any] = []
         title_anchor_tsq = _build_title_anchor_tsquery(clean_title) if clean_title else None
@@ -946,6 +821,130 @@ class _PgDocAgenticToolsMixin:
             published_before=published_before,
         )
 
+        if v_meta_sql:
+            hnsw_oversample = min(max(v_lim * 3, 360), 500)
+            v_cte_sql = f"""
+            v_hnsw AS MATERIALIZED (
+                SELECT chunk_id, source_type, published_date
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  {v_stale_sql}
+                  AND NOT is_low_signal
+                  AND authority_weight > 0.0
+                  {v_scope_sql}
+                  AND vector_dims(embedding_halfvec) = {q_dim}
+                ORDER BY embedding_halfvec::halfvec({q_dim}) <=> %s::halfvec({q_dim}) ASC
+                LIMIT {hnsw_oversample}
+            ),
+            v AS (
+                SELECT chunk_id
+                FROM v_hnsw
+                WHERE TRUE {v_meta_sql}
+                LIMIT {v_lim}
+            )"""
+            v_params: list[Any] = [domain_id, *v_scope_params, vec_lit, *v_meta_params]
+        else:
+            v_cte_sql = f"""
+            v AS (
+                SELECT chunk_id
+                FROM doc_chunks
+                WHERE domain_id = %s
+                  {v_stale_sql}
+                  AND NOT is_low_signal
+                  AND authority_weight > 0.0
+                  {v_scope_sql}
+                  AND vector_dims(embedding_halfvec) = {q_dim}
+                ORDER BY embedding_halfvec::halfvec({q_dim}) <=> %s::halfvec({q_dim}) ASC
+                LIMIT {v_lim}
+            )"""
+            v_params = [domain_id, *v_scope_params, vec_lit]
+
+        bm25_enabled = is_pg_bm25_enabled()
+        bm25_raw_tokens: list[str] = []
+        if bm25_enabled:
+            for raw_txt in (eff_title, *probes):
+                if raw_txt:
+                    bm25_raw_tokens.extend(
+                        expand_compound_tokens(raw_txt, preserve_multiplicity=False)
+                    )
+        corpus_stats = (
+            fetch_visible_corpus_term_stats(conn, domain_id, bm25_raw_tokens)
+            if bm25_enabled and bm25_raw_tokens
+            else None
+        )
+        if corpus_stats is not None:
+            dcl_scope_sql, dcl_scope_params = _format_scope_gin_where(scopes, alias="dcl")
+            dcl_stale_sql = _build_stale_where(alias="dcl", include_stale=include_stale)
+            dcl_meta_sql, dcl_meta_params = _build_metadata_where(
+                alias="dcl",
+                source_types=eff_source_types,
+                published_after=published_after,
+                published_before=published_before,
+            )
+            bm25_built = build_bm25_lexical_ctes_and_params(
+                domain_id=domain_id,
+                probes=probes,
+                eff_title=eff_title,
+                stats=corpus_stats,
+                gin_cap=gin_cap,
+                f_lim=f_lim,
+                stale_sql=dcl_stale_sql,
+                scope_sql=dcl_scope_sql,
+                scope_params=dcl_scope_params,
+                meta_sql=dcl_meta_sql,
+                meta_params=dcl_meta_params,
+                include_quorum_fts=include_quorum_fts,
+                extract_phrase_fn=_extract_quoted_phrase,
+            )
+            if bm25_built is not None:
+                bm25_ctes, bm25_cand_params, f_cte_sql, bm25_f_params = bm25_built
+                bm25_sql = f"""
+                    WITH {", ".join(bm25_ctes)},
+                    {v_cte_sql},
+                    {f_cte_sql},
+                    u AS (
+                        SELECT chunk_id FROM v
+                        UNION
+                        SELECT chunk_id FROM f
+                    )
+                    SELECT {_DOC_CHUNK_SELECT_COLS},
+                           CASE
+                               WHEN (
+                                   dc.embedding_halfvec::halfvec({q_dim}) <=> %s::halfvec({q_dim})
+                               ) = 'NaN'::float8
+                               THEN 0.0
+                               ELSE GREATEST(
+                                   0.0,
+                                   1.0 - (
+                                       dc.embedding_halfvec::halfvec({q_dim})
+                                       <=> %s::halfvec({q_dim})
+                                   )
+                               )
+                           END AS cos,
+                           COALESCE(f.f_rank, -1) AS f_rank
+                    FROM u
+                    JOIN doc_chunks dc ON dc.chunk_id = u.chunk_id
+                    LEFT JOIN f ON f.chunk_id = u.chunk_id
+                    WHERE dc.domain_id = %s;
+                """
+                bm25_all_params: tuple[Any, ...] = (
+                    *bm25_cand_params,
+                    *v_params,
+                    *bm25_f_params,
+                    vec_lit,
+                    vec_lit,
+                    domain_id,
+                )
+                rows = conn.execute(bm25_sql, bm25_all_params).fetchall()
+                return [
+                    (
+                        _row_to_full_doc_chunk(r[:22]),
+                        float(str(r[22] or 0.0)),
+                        int(str(r[23] if r[23] is not None else -1)),
+                    )
+                    for r in rows
+                ]
+
         mat_ctes: list[str] = []
         mat_params: list[Any] = []
         fts_unions: list[str] = []
@@ -1110,43 +1109,6 @@ class _PgDocAgenticToolsMixin:
             if fts_unions
             else "SELECT NULL::uuid AS chunk_id, 0.0::float8 AS f_score, 99 AS b_prio WHERE FALSE"
         )
-        if v_meta_sql:
-            hnsw_oversample = min(max(v_lim * 3, 360), 500)
-            v_cte_sql = f"""
-            v_hnsw AS MATERIALIZED (
-                SELECT chunk_id, source_type, published_date
-                FROM doc_chunks
-                WHERE domain_id = %s
-                  {v_stale_sql}
-                  AND NOT is_low_signal
-                  AND authority_weight > 0.0
-                  {v_scope_sql}
-                  AND vector_dims(embedding_halfvec) = {q_dim}
-                ORDER BY embedding_halfvec::halfvec({q_dim}) <=> %s::halfvec({q_dim}) ASC
-                LIMIT {hnsw_oversample}
-            ),
-            v AS (
-                SELECT chunk_id
-                FROM v_hnsw
-                WHERE TRUE {v_meta_sql}
-                LIMIT {v_lim}
-            )"""
-            v_params: list[Any] = [domain_id, *v_scope_params, vec_lit, *v_meta_params]
-        else:
-            v_cte_sql = f"""
-            v AS (
-                SELECT chunk_id
-                FROM doc_chunks
-                WHERE domain_id = %s
-                  {v_stale_sql}
-                  AND NOT is_low_signal
-                  AND authority_weight > 0.0
-                  {v_scope_sql}
-                  AND vector_dims(embedding_halfvec) = {q_dim}
-                ORDER BY embedding_halfvec::halfvec({q_dim}) <=> %s::halfvec({q_dim}) ASC
-                LIMIT {v_lim}
-            )"""
-            v_params = [domain_id, *v_scope_params, vec_lit]
         sql = f"""
             WITH {mat_prefix}{v_cte_sql},
             f AS (

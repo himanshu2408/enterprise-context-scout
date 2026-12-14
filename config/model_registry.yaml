@@ -107,6 +107,16 @@ byo_open_weights:
     - family: "Qwen3-Embedding"
       patterns: ["Qwen/Qwen3-Embedding-*"]
       runtime: ["vllm", "tei", "sentence-transformers"]
+    - family: "Octen-Embedding"
+      patterns: ["Octen/Octen-Embedding-*"]
+      dimensions: 1024
+      license: "Apache-2.0"
+      runtime: ["vllm", "tei", "sentence-transformers"]
+    - family: "harrier-oss"
+      patterns: ["microsoft/harrier-oss-*"]
+      dimensions: 1024
+      license: "MIT"
+      runtime: ["vllm", "tei", "sentence-transformers"]
     - family: "BAAI/bge-m3"
       patterns: ["BAAI/bge-m3"]
       dimensions: 1024
@@ -114,6 +124,10 @@ byo_open_weights:
   rerankers:
     - family: "BAAI/bge-reranker-v2-m3"
       patterns: ["BAAI/bge-reranker-v2-m3"]
+      runtime: ["tei", "sentence-transformers"]
+    - family: "Alibaba-NLP/gte-reranker-modernbert-base"
+      patterns: ["Alibaba-NLP/gte-reranker-modernbert*"]
+      license: "Apache-2.0"
       runtime: ["tei", "sentence-transformers"]
     - family: "Qwen3-Reranker"
       patterns: ["Qwen/Qwen3-Reranker-*", "mlx-community/Qwen3-Reranker-*"]

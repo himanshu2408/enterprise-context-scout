@@ -6,6 +6,7 @@ import importlib.util
 import json
 import math
 import platform
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final, cast
@@ -14,6 +15,13 @@ from context_scout.agents.mlx_process_cache import get_helper_mlx_cache
 from context_scout.config import ModelGovernancePolicy
 from context_scout.retrieval import rerank_utils as ru
 from context_scout.retrieval import reranker as rr
+from context_scout.retrieval import stage1_rerank_config as _s1
+
+_encode_no_special, _resolve_token_id, _score_tuples_via = (
+    _s1.encode_no_special,
+    _s1.resolve_token_id,
+    _s1.score_tuples_via,
+)
 
 DEFAULT_MLX_QWEN3_RERANKER_MODEL: Final[str] = "mlx-community/Qwen3-Reranker-0.6B-4bit"
 DEFAULT_STAGE2_TOP_N: Final[int] = 36
@@ -27,29 +35,6 @@ def is_apple_silicon_mlx_available() -> bool:
     """Returns True on Apple Silicon macOS when mlx and mlx_lm are importable."""
     ok_plat = platform.system() == "Darwin" and platform.machine() == "arm64"
     return ok_plat and all(importlib.util.find_spec(m) is not None for m in ("mlx", "mlx_lm"))
-
-
-def _encode_no_special(tok: Any, text: str) -> list[int]:
-    try:
-        return [int(t) for t in tok.encode(text, add_special_tokens=False)]
-    except TypeError:
-        return [int(t) for t in tok.encode(text)]
-
-
-def _resolve_token_id(tok: Any, token_text: str) -> int:
-    ids = _encode_no_special(tok, token_text)
-    if len(ids) == 1 and ids[0] >= 0:
-        return ids[0]
-    tid = tok.convert_tokens_to_ids(token_text) if hasattr(tok, "convert_tokens_to_ids") else -1
-    if isinstance(tid, int) and tid >= 0:
-        return tid
-    raise ValueError(f"Tokenizer did not resolve single token ID for {token_text!r}: {ids!r}")
-
-
-def _score_tuples_via(p: rr.RerankerProviderSPI, pairs: Sequence[tuple[str, str]]) -> list[float]:
-    if callable(fn := getattr(p, "score_pair_tuples", None)):
-        return [float(x) for x in fn(pairs)]
-    return [float(p.score_pairs(q, [d])[0]) for q, d in pairs]
 
 
 class _BaseRerankMixin:
@@ -73,6 +58,13 @@ class _BaseRerankMixin:
         sc = self.score_pairs(
             glossary.expand_query(query).expanded_query if glossary else query, docs
         )
+        if (loc := getattr(self, "_stage1_local", None)) is not None:
+            s1 = getattr(loc, "last_s1", None) or ()
+            loc.last_stage1_scores = (
+                {c.candidate_id: float(v) for c, v in zip(candidates, s1, strict=True)}
+                if len(s1) == len(candidates)
+                else {}
+            )
         return rr._finalize_rerank_results(query, candidates, sc, top_k=top_k, glossary=glossary)
 
 
@@ -182,7 +174,7 @@ class MLXQwen3CausalRerankerProvider(_BaseRerankMixin):
 
 
 class TwoStageCascadeRerankerProvider(_BaseRerankMixin):
-    """2-stage reranker: Stage-1 CrossEncoder (512 tok) -> Stage-2 MLX Qwen3 (top-36, 1024 tok)."""
+    """2-stage reranker: Stage-1 CrossEncoder (1024 tok) -> Stage-2 MLX Qwen3 (top-36, 1024 tok)."""
 
     def __init__(
         self,
@@ -195,6 +187,12 @@ class TwoStageCascadeRerankerProvider(_BaseRerankMixin):
         self.stage1, self.stage2 = stage1, stage2
         self.stage2_top_n = max(1, int(stage2_top_n))
         self.stage2_weight = max(0.0, min(1.0, float(stage2_weight)))
+        self._stage1_local = threading.local()
+
+    def get_last_stage1_scores(self) -> dict[str, float] | None:
+        """Returns thread-local {candidate_id: stage1_score} from the most recent rerank() call."""
+        raw = getattr(self._stage1_local, "last_stage1_scores", None)
+        return dict(raw) if isinstance(raw, dict) else None
 
     @property
     def model_id(self) -> str:
@@ -222,15 +220,18 @@ class TwoStageCascadeRerankerProvider(_BaseRerankMixin):
     def score_pair_tuples(self, pairs: Sequence[tuple[str, str]]) -> list[float]:
         items = [(str(q), str(d)) for q, d in pairs]
         if not items:
+            self._stage1_local.last_s1 = []
             return []
         s1 = _score_tuples_via(self.stage1, items)
+        self._stage1_local.last_s1 = list(s1)
         groups: dict[str, list[int]] = {}
         for idx, (q, _) in enumerate(items):
             groups.setdefault(q, []).append(idx)
         top_n = self.stage2_top_n
         sel = [i for g in groups.values() for i in sorted(g, key=lambda x: (-s1[x], x))[:top_n]]
-        s2_vals = _score_tuples_via(self.stage2, [items[i] for i in sel])
-        s2_by_idx = dict(zip(sel, s2_vals, strict=True))
+        s2_by_idx = dict(
+            zip(sel, _score_tuples_via(self.stage2, [items[i] for i in sel]), strict=True)
+        )
         out = [0.0] * len(items)
         for g in groups.values():
             for idx, sc in self._merge_group(g, s1, s2_by_idx).items():

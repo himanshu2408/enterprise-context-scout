@@ -12,12 +12,10 @@ if TYPE_CHECKING:
 
 JSON_SUFFIX_REPAIR_MAX_TOKENS: int = 384
 JSON_FULL_FALLBACK_REPAIR_MAX_TOKENS: int = 1536
-MULTI_DOC_SINGLE_SHOT_MAX_CHARS: int = 66_000
+MULTI_DOC_SINGLE_SHOT_MAX_CHARS: int = 46_000
 OVERFLOW_MAPREDUCE_DOC_THRESHOLD: int = 14
 _COMPACT_RE = re.compile(r"(?:^|[-_/])(?:a[1-9]b|e[1-9]b|[1-9]b|1[0-9]b)(?:$|[-_/])", re.I)
-_THOUGHT_RE = re.compile(
-    r"(?:<\|channel>thought[\s\S]*?<channel\|>|<thought>[\s\S]*?</thought>)", re.I
-)
+_THOUGHT_RE = re.compile(r"<\|channel>thought[\s\S]*?<channel\|>|<thought>[\s\S]*?</thought>", re.I)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*", re.I)
 _GROUNDING_TAIL = (
     "\n- Include `sufficiency_verdict` ('sufficient' | 'partial' | 'insufficient') and "
@@ -48,6 +46,12 @@ def is_compact_active_model(model_id: str) -> bool:
     return bool(_COMPACT_RE.search(str(model_id or "")))
 
 
+def is_sharp_single_doc_posterior(doc_scores: Mapping[str, float] | None) -> bool:
+    """Returns True when top-1 score >= 0.80 with >= 0.18 drop to rank #6."""
+    scores = sorted((float(v) for v in doc_scores.values()), reverse=True) if doc_scores else []
+    return len(scores) >= 6 and scores[0] >= 0.80 and (scores[0] - scores[5]) >= 0.18
+
+
 def resolve_adaptive_single_max_docs(
     doc_scores: Mapping[str, float] | None,
     *,
@@ -55,15 +59,14 @@ def resolve_adaptive_single_max_docs(
     multi_doc_mode: bool = False,
     default_unscored: int = 10,
 ) -> int:
-    """Returns 8 on ultra-sharp >=20B dense margin, 10 otherwise; 5 compact; 14 multi-doc."""
+    """Returns 5 on sharp >=20B single-doc posterior, 10 flat/unscored; 5 compact; 14 multi-doc."""
     if multi_doc_mode:
         return OVERFLOW_MAPREDUCE_DOC_THRESHOLD
     if is_compact_active_model(model_id):
         return 5
     if not doc_scores:
         return max(1, int(default_unscored))
-    scores = sorted((float(v) for v in doc_scores.values()), reverse=True)
-    return 8 if len(scores) >= 6 and (scores[0] - scores[5]) >= 0.18 and scores[0] >= 0.80 else 10
+    return 5 if is_sharp_single_doc_posterior(doc_scores) else 10
 
 
 def should_promote_post_retrieval_multi_doc(

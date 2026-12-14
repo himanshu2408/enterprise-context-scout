@@ -899,7 +899,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-judge-usd", type=float, default=DEFAULT_MAX_JUDGE_USD)
     parser.add_argument("--candidate-family", default="gemma")
     parser.add_argument("--cache-file", type=Path, default=None)
+    parser.add_argument("--pr", default=None)
+    parser.add_argument("--why", default=None)
+    parser.add_argument("--verdict", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.pr:
+        os.environ["SCOUT_BENCH_PR"] = str(args.pr).strip()
+    if args.why:
+        os.environ["SCOUT_BENCH_WHY"] = str(args.why).strip()
+    if args.verdict:
+        os.environ["SCOUT_BENCH_VERDICT"] = str(args.verdict).strip()
 
     qmap = load_official_questions_from_parquet(args.questions_parquet)
     res = evaluate_answers_official_rubric(
@@ -915,6 +924,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_judge_usd=args.max_judge_usd,
     )
     print(json.dumps(res["overall"], indent=2))
+    try:
+        from context_scout.evals.benchmark_run_ledger import record_erb_official_eval_run
+
+        record_erb_official_eval_run(
+            result=res,
+            output_path=args.output_file,
+            answers_path=args.answers_file,
+            rubric=args.rubric,
+            judge_model=args.judge_model,
+        )
+    except Exception as exc:
+        logger.warning("Official eval ledger append skipped (%s): %s", type(exc).__name__, exc)
     return 0
 
 
