@@ -10,7 +10,7 @@ import urllib.request
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +35,15 @@ from context_scout.agents.mlx_process_cache import (
 )
 from context_scout.agents.workflow_pkg.code_pointer_fallback import CodePointerFallbackMixin
 from context_scout.agents.workflow_pkg.doc_brief_synthesizer import DocBriefSynthesizerMixin
+from context_scout.agents.workflow_pkg.mlx_batch_inference import (
+    _BATCH_HOOK_CTX,
+    BatchSynthesisItem,
+    _SynthesisPromptCaptured,
+    compute_prompt_sha256,
+    format_mlx_chat_prompt,
+    resolve_in_process_mlx_target,
+    run_mlx_batch_completions,
+)
 from context_scout.agents.workflow_pkg.mlx_streaming_cache import stream_mlx_with_cache
 from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
     record_mlx_synthesis_telemetry,
@@ -44,9 +53,7 @@ from context_scout.agents.workflow_pkg.models_and_parsing import (
     _CLIENT_GPU_DEGRADED,
     _CLIENT_LAST_CHUNKS_FED,
     _PROCESS_MLX_CACHE,
-    _STREAM_CONTEXT,
     DEFAULT_LOCAL_GEMMA_MODEL,
-    FAST_MLX_MODEL_ID,
     MAX_SAFE_KV_SIZE,
     ModelUnavailableError,
     _decode_gemma4_json,
@@ -54,7 +61,6 @@ from context_scout.agents.workflow_pkg.models_and_parsing import (
     _resolve_default_domain,
     _strip_gemma4_thought_blocks,
     clear_process_mlx_cache,
-    resolve_mlx_model_for_speed_tier,
 )
 from context_scout.config import ModelGovernancePolicy
 from context_scout.schemas.contracts import (
@@ -612,6 +618,27 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             diagnostic=diag,
         )
 
+    def complete_in_process_mlx_batch(
+        self,
+        prompts: Sequence[str],
+        *,
+        domain_id: str | None = None,
+        principal: PrincipalContext | None = None,
+        max_tokens: int = 4096,
+        prefill_batch_size: int = 2,
+        completion_batch_size: int = 6,
+    ) -> list[BatchSynthesisItem]:
+        """Runs single-process MLX batch completions for independent synthesis prompts."""
+        return run_mlx_batch_completions(
+            self,
+            prompts,
+            domain_id=domain_id,
+            principal=principal,
+            max_tokens=max_tokens,
+            prefill_batch_size=prefill_batch_size,
+            completion_batch_size=completion_batch_size,
+        )
+
     def _call_in_process_mlx(
         self,
         prompt: str,
@@ -623,39 +650,35 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         model_id_override: str | None = None,
     ) -> str:
         """Executes in-process Metal inference via mlx_lm with GPUMutualExclusionLock."""
+        hook_state = _BATCH_HOOK_CTX.get()
+        if hook_state is not None and not use_helper_model and max_tokens >= 4096:
+            prompt_sha = compute_prompt_sha256(prompt)
+            if hook_state.mode == "capture":
+                raise _SynthesisPromptCaptured(
+                    prompt=prompt,
+                    prompt_sha256=prompt_sha,
+                    domain_id=domain_id,
+                    max_tokens=max_tokens,
+                )
+            if hook_state.mode == "replay" and not hook_state.consumed:
+                if prompt_sha != hook_state.expected_prompt_sha256:
+                    raise RuntimeError("Batch replay prompt hash drift detected")
+                hook_state.consumed = True
+                if hook_state.precomputed_telemetry:
+                    record_mlx_synthesis_telemetry(**hook_state.precomputed_telemetry)
+                return hook_state.precomputed_text
+
         import mlx_lm
 
         from context_scout.tuning.train_mlx_lora import GPUMutualExclusionLock
 
-        adapter_path: str | None = None
-        uses_lora = False
-        if model_id_override and model_id_override.strip():
-            mlx_model_id = model_id_override.strip()
-        elif use_helper_model:
-            mlx_model_id = FAST_MLX_MODEL_ID
-        else:
-            _base_model, adapter_path, uses_lora, _route = self._resolve_domain_adapter(
-                domain_id, principal=principal, runtime_backend="mlx_lm"
-            )
-            _cand = (_base_model or self.model_id or "").strip()
-            stream_ctx = _STREAM_CONTEXT.get()
-            if stream_ctx is not None:
-                mlx_model_id = resolve_mlx_model_for_speed_tier(
-                    _cand, stream_ctx.speed_tier, adapter_path=adapter_path
-                )
-            elif _cand.startswith("mlx-community/"):
-                mlx_model_id = _cand
-            elif _cand in ("Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"):
-                mlx_model_id = "mlx-community/Qwen3.8-27B-4bit"
-            elif _cand == "google/gemma-4-E4B-it":
-                mlx_model_id = "mlx-community/gemma-4-e4b-it-4bit"
-            elif str(self.model_id or "").startswith("mlx-community/"):
-                mlx_model_id = str(self.model_id)
-            else:
-                mlx_model_id = resolve_mlx_model_for_speed_tier(
-                    _cand, "accurate", adapter_path=adapter_path
-                )
-        cache_key = f"{mlx_model_id}:{domain_id or 'base'}:{adapter_path or 'base_only'}"
+        mlx_model_id, adapter_path, uses_lora, cache_key = resolve_in_process_mlx_target(
+            self,
+            domain_id=domain_id,
+            principal=principal,
+            use_helper_model=use_helper_model,
+            model_id_override=model_id_override,
+        )
 
         lock_timeout_s = max(float(self.timeout_seconds), 60.0)
         with GPUMutualExclusionLock(timeout_seconds=lock_timeout_s, poll_interval=0.01):
@@ -666,41 +689,13 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
                 loader_fn=mlx_lm.load,
                 use_helper_slot=is_compact_helper_mlx_model(mlx_model_id),
             )
-
-            user_text = prompt
-            if uses_lora and adapter_path:
-                for bench_prefix in (
-                    "You are a local code scout. Return only a JSON array of "
-                    "CodeSlicePointer objects.\nUser task: ",
-                    "You are a domain research specialist. Return only a verified "
-                    "research brief JSON.\nTask: ",
-                ):
-                    if user_text.startswith(bench_prefix):
-                        user_text = user_text[len(bench_prefix) :]
-                        break
-
-            template_kwargs: dict[str, Any] = {
-                "tokenize": False,
-                "add_generation_prompt": True,
-                "enable_thinking": False,
-            }
-            if "gpt-oss" in mlx_model_id.lower():
-                template_kwargs["reasoning_effort"] = "low"
-            try:
-                formatted = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": user_text}],
-                    **template_kwargs,
-                )
-            except TypeError as exc:
-                logger.debug(
-                    "Tokenizer chat template fallback without optional kwargs (%s)",
-                    type(exc).__name__,
-                )
-                formatted = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": user_text}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
+            formatted = format_mlx_chat_prompt(
+                tokenizer,
+                prompt,
+                mlx_model_id,
+                uses_lora=uses_lora,
+                adapter_path=adapter_path,
+            )
 
             sampler = None
             try:
@@ -760,6 +755,8 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
                 decode_tps=0.0,
                 synthesis_total_ms=gen_ms,
                 peak_metal_mb=0.0,
+                prompt=formatted,
+                max_tokens=max_tokens,
             )
             return _strip_gemma4_thought_blocks(raw)
 

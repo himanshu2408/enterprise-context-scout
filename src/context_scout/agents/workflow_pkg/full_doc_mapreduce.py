@@ -515,6 +515,94 @@ def hydrate_docs_and_promote_multidoc(
     return merged, promoted_mode, dict(anchor_snippets_by_doc)
 
 
+def _render_doc_entry(
+    *,
+    rec: ReconstructedDocument,
+    idx: int,
+    active_nonce: str,
+    alias_start: int,
+    use_compact: bool,
+) -> tuple[str, list[tuple[str, DocChunkRecord]]]:
+    """Frame one reconstructed document in compact-alias or legacy format."""
+    rep_chunk = rec.chunks[0]
+    eff_str = (
+        rec.envelope.published_at_display
+        or rec.envelope.date_iso
+        or (rep_chunk.published_date.isoformat() if rep_chunk.published_date else "unknown")
+    )
+    author_str = rec.envelope.author or "unknown"
+    source_disp = rec.envelope.outlet or rec.source_type
+    raw_scope = getattr(rep_chunk, "market_scope", None)
+    scope_str = str(getattr(raw_scope, "value", raw_scope) or "GLOBAL")
+    rendered_body = rec.bounded_text
+    pending_aliases: list[tuple[str, DocChunkRecord]] = []
+    rep_alias = ""
+
+    if len(rec.chunks) > 1:
+        boundaries: list[tuple[int, DocChunkRecord]] = []
+        search_from = 0
+        for ch in rec.chunks:
+            snippet = _decode_json_email_payload(ch.verbatim_content or "").strip()[:40]
+            if not snippet:
+                continue
+            found_at = rendered_body.find(snippet, search_from)
+            if found_at >= 0:
+                boundaries.append((found_at, ch))
+                search_from = found_at
+        next_num = alias_start + 1
+        if use_compact and not any(ch is rep_chunk for _, ch in boundaries):
+            rep_alias = f"C{next_num}"
+            pending_aliases.append((rep_alias, rep_chunk))
+            next_num += 1
+        chunk_lines_out: list[str] = []
+        search_from = 0
+        for found_at, ch in boundaries:
+            if use_compact:
+                alias = f"C{next_num}"
+                next_num += 1
+                pending_aliases.append((alias, ch))
+                if ch is rep_chunk:
+                    rep_alias = alias
+                marker = f"[{alias}]"
+            else:
+                marker = f"[chunk_id={ch.chunk_id}]"
+            if found_at > search_from:
+                chunk_lines_out.append(rendered_body[search_from:found_at].rstrip())
+            chunk_lines_out.append(marker)
+            search_from = found_at
+        if chunk_lines_out:
+            if search_from < len(rendered_body):
+                chunk_lines_out.append(rendered_body[search_from:])
+            rendered_body = "\n".join(p for p in chunk_lines_out if p)
+    elif use_compact:
+        rep_alias = f"C{alias_start + 1}"
+        pending_aliases.append((rep_alias, rep_chunk))
+
+    cid_seg = f" cid={rep_alias} |" if use_compact else ""
+    extra_meta = "" if use_compact else f"doc_id: {rec.doc_id}\ndoc_title: {rec.title}\n"
+    untrusted_doc_text = (
+        f"[Rank #{idx + 1} |{cid_seg} doc_id={rec.doc_id} | source_type={source_disp} | "
+        f"effective_date={eff_str} | author={author_str} | title={rec.title}]\n"
+        f"{extra_meta}"
+        f"source_uri: {rec.source_uri}\n"
+        f"section_heading: {rep_chunk.section_heading}\n"
+        f"market_scope: {scope_str}\n"
+        f"verbatim_content:\n{rendered_body}"
+    )
+    chunk_lbl = (
+        f"{rep_alias} | chunk_id={rep_chunk.chunk_id}"
+        if use_compact
+        else f"chunk_id={rep_chunk.chunk_id}"
+    )
+    framed = frame_untrusted_content(
+        untrusted_doc_text,
+        source_id=str(rep_chunk.chunk_id),
+        domain_id=str(getattr(rep_chunk, "domain_id", "default") or "default"),
+        nonce=active_nonce,
+    )
+    return f"Retrieved Corpus Chunk ({chunk_lbl}):\n{framed}", pending_aliases
+
+
 def format_reconstructed_full_docs_for_synthesis(
     chunks: Sequence[DocChunkRecord],
     *,
@@ -527,6 +615,7 @@ def format_reconstructed_full_docs_for_synthesis(
     top_doc_count: int = 4,
     nonce: str | None = None,
     anchor_snippets_by_doc: Mapping[str, Sequence[str]] | None = None,
+    out_chunk_alias_map: dict[str, DocChunkRecord] | None = None,
 ) -> list[str]:
     """Format reconstructed full documents in cross-encoder rank order with nonce framing."""
     if not chunks:
@@ -545,72 +634,81 @@ def format_reconstructed_full_docs_for_synthesis(
     )[: max(1, int(max_docs))]
 
     query_terms = [w for w in re.findall(r"[A-Za-z0-9_-]{3,}", user_prompt)]
+    use_compact = out_chunk_alias_map is not None
+    est_frame = 520 if use_compact else 760
+    reserve_per_doc = 950 if use_compact else 1_400
+    tag_weight = 8 if use_compact else 52
+    alias_seq = len(out_chunk_alias_map) if out_chunk_alias_map is not None else 0
+
     formatted: list[str] = []
     used = 0
     for idx, did in enumerate(ordered_doc_ids):
+        doc_chunks = grouped[did]
+        doc_anchors = (anchor_snippets_by_doc or {}).get(did, ())
+        docs_left = max(1, len(ordered_doc_ids) - idx)
+        docs_after = max(0, docs_left - 1)
+        inline_tag_overhead = 0 if len(doc_chunks) <= 1 else len(doc_chunks) * tag_weight
+
         doc_budget = max_chars_top_docs if idx < top_doc_count else max_chars_later_docs
-        if idx >= top_doc_count and max_total_chars > used:
-            docs_left = max(1, len(ordered_doc_ids) - idx)
-            fair_budget = max(700, ((max_total_chars - used) // docs_left) - 700)
-            doc_budget = min(doc_budget, fair_budget)
+        if idx < top_doc_count and docs_after > 0:
+            avail = (
+                max_total_chars
+                - used
+                - docs_after * reserve_per_doc
+                - est_frame
+                - inline_tag_overhead
+                - 124
+            )
+            if avail < doc_budget:
+                doc_budget = max(240, avail)
+        elif idx >= top_doc_count and max_total_chars > used:
+            fair_body = max(
+                240, ((max_total_chars - used) // docs_left) - est_frame - inline_tag_overhead
+            )
+            doc_budget = min(doc_budget, fair_body)
+
         rec = reconstruct_and_parse_enterprise_doc(
             did,
-            grouped[did],
+            doc_chunks,
             max_chars=doc_budget,
             query_terms=query_terms,
-            anchor_snippets=(anchor_snippets_by_doc or {}).get(did, ()),
+            anchor_snippets=doc_anchors,
             score=float(scores.get(did, 0.0)),
         )
         if rec is None or not rec.bounded_text.strip():
             continue
-        rep_chunk = rec.chunks[0]
-        eff_str = (
-            rec.envelope.published_at_display
-            or rec.envelope.date_iso
-            or (rep_chunk.published_date.isoformat() if rep_chunk.published_date else "unknown")
-        )
-        author_str = rec.envelope.author or "unknown"
-        source_disp = rec.envelope.outlet or rec.source_type
-        raw_scope = getattr(rep_chunk, "market_scope", None)
-        scope_str = str(getattr(raw_scope, "value", raw_scope) or "GLOBAL")
-        rendered_body = rec.bounded_text
-        if len(rec.chunks) > 1:
-            # Annotate compact chunk boundaries so multi-chunk quotes retain exact chunk_ids
-            chunk_lines_out: list[str] = []
-            search_from = 0
-            for ch in rec.chunks:
-                snippet = _decode_json_email_payload(ch.verbatim_content or "").strip()[:40]
-                if not snippet:
-                    continue
-                found_at = rendered_body.find(snippet, search_from)
-                if found_at >= 0:
-                    if found_at > search_from:
-                        chunk_lines_out.append(rendered_body[search_from:found_at].rstrip())
-                    chunk_lines_out.append(f"[chunk_id={ch.chunk_id}]")
-                    search_from = found_at
-            if chunk_lines_out:
-                if search_from < len(rendered_body):
-                    chunk_lines_out.append(rendered_body[search_from:])
-                rendered_body = "\n".join(p for p in chunk_lines_out if p)
-        untrusted_doc_text = (
-            f"[Rank #{idx + 1} | doc_id={rec.doc_id} | source_type={source_disp} | "
-            f"effective_date={eff_str} | author={author_str} | title={rec.title}]\n"
-            f"doc_id: {rec.doc_id}\n"
-            f"doc_title: {rec.title}\n"
-            f"source_uri: {rec.source_uri}\n"
-            f"section_heading: {rep_chunk.section_heading}\n"
-            f"market_scope: {scope_str}\n"
-            f"verbatim_content:\n{rendered_body}"
-        )
-        framed = frame_untrusted_content(
-            untrusted_doc_text,
-            source_id=str(rep_chunk.chunk_id),
-            domain_id=str(getattr(rep_chunk, "domain_id", "default") or "default"),
-            nonce=active_nonce,
-        )
-        entry = f"Retrieved Corpus Chunk (chunk_id={rep_chunk.chunk_id}):\n{framed}"
+
+        render_kw: dict[str, Any] = {
+            "rec": rec,
+            "idx": idx,
+            "active_nonce": active_nonce,
+            "alias_start": alias_seq,
+            "use_compact": use_compact,
+        }
+        entry, pending_aliases = _render_doc_entry(**render_kw)
+        entry_limit = max_total_chars - docs_after * 450
+        for target_limit in (entry_limit, max_total_chars):
+            if used + len(entry) <= target_limit:
+                break
+            excess = (used + len(entry)) - target_limit
+            raw_new = min(doc_budget, len(rec.bounded_text)) - excess
+            rebound_budget = max(160, raw_new - (124 if raw_new > 1_800 else 0))
+            rebounded = _smart_bound_document_text(
+                rec.full_text,
+                max_chars=rebound_budget,
+                query_terms=query_terms,
+                anchor_snippets=doc_anchors,
+            )
+            if rebounded.strip():
+                rec.bounded_text = rebounded
+                doc_budget = rebound_budget
+                entry, pending_aliases = _render_doc_entry(**render_kw)
         if used + len(entry) > max_total_chars and formatted:
             break
+        if out_chunk_alias_map is not None:
+            for alias, ch in pending_aliases:
+                out_chunk_alias_map[alias] = ch
+            alias_seq += len(pending_aliases)
         formatted.append(entry)
         used += len(entry)
     return formatted
@@ -819,12 +917,19 @@ def repair_citation_fuzzy_ids(
     return None, []
 
 
+def normalize_chunk_alias(raw_cid: object) -> str:
+    """Normalize compact chunk alias tokens like '[C3]', 'c3', or '3' into 'C3'."""
+    cleaned = str(raw_cid or "").strip("[] ").upper()
+    return f"C{cleaned}" if cleaned.isdigit() else cleaned
+
+
 def _anchor_quotes_to_chunks(
     *,
     kb: DomainKnowledgeBrief,
     all_chunks: Sequence[DocChunkRecord],
     slicer: DeterministicSlicer,
     extract_verified_citations_fn: Callable[..., list[DocCitationSpan]],
+    chunk_alias_map: Mapping[str, DocChunkRecord] | None = None,
 ) -> list[DocCitationSpan]:
     """Verify LLM citations deterministically or re-anchor to exact raw DocChunkRecords."""
     if kb.sufficiency_verdict == "insufficient":
@@ -839,6 +944,26 @@ def _anchor_quotes_to_chunks(
     seen_cids: set[str] = set()
     for cit in kb.verified_citations:
         cid = str(cit.chunk_id or "").strip()
+        quote_text = str(cit.verbatim_quote or "").strip()
+        alias_key = normalize_chunk_alias(cid) if chunk_alias_map else ""
+        if chunk_alias_map and alias_key in chunk_alias_map:
+            aliased_ch = chunk_alias_map[alias_key]
+            aliased_cid = str(aliased_ch.chunk_id)
+            if aliased_cid not in seen_cids:
+                aliased_span = DocCitationSpan(
+                    chunk_id=aliased_cid,
+                    doc_id=aliased_ch.doc_id,
+                    doc_title=aliased_ch.doc_title,
+                    source_uri=aliased_ch.source_uri,
+                    section_heading=aliased_ch.section_heading or "Main",
+                    verbatim_quote=quote_text,
+                )
+                if slicer.verify_doc_citation(
+                    citation=aliased_span, chunk_content=aliased_ch.verbatim_content
+                ).is_valid:
+                    verified.append(aliased_span)
+                    seen_cids.add(aliased_cid)
+                    continue
         if (
             cid in chunks_by_id
             and cid not in seen_cids
@@ -849,7 +974,6 @@ def _anchor_quotes_to_chunks(
             verified.append(cit)
             seen_cids.add(cid)
             continue
-        quote_text = str(cit.verbatim_quote or "").strip()
         quote_low = quote_text.lower()
         fuzzy_chunk, cand_pool = repair_citation_fuzzy_ids(cit, chunks_by_id, chunks_by_doc, slicer)
         if fuzzy_chunk is not None and str(fuzzy_chunk.chunk_id) not in seen_cids:
@@ -879,9 +1003,11 @@ def _anchor_quotes_to_chunks(
                 ):
                     matched_chunk = ch
                     break
-        if matched_chunk is None and cid in chunks_by_id:
-            cited_rec = chunks_by_id[cid]
-            if quote_low and _quote_overlaps_chunk(quote_low, cited_rec):
+        if matched_chunk is None:
+            cited_rec = chunks_by_id.get(cid) or (
+                chunk_alias_map.get(alias_key) if chunk_alias_map and alias_key else None
+            )
+            if cited_rec is not None and quote_low and _quote_overlaps_chunk(quote_low, cited_rec):
                 matched_chunk = cited_rec
         if matched_chunk is not None and str(matched_chunk.chunk_id) not in seen_cids:
             anchored_span = DocCitationSpan(

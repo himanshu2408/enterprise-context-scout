@@ -31,7 +31,7 @@ class TenantIsolatedKVPrefixStore:
         self._lru_cls = LRUPromptCache
         self._lock = threading.Lock()
         self._max_bytes = max(1, int(max_bytes))
-        self._global_cap = min(256 * 1024**2, self._max_bytes)
+        self._global_cap = min(768 * 1024**2, self._max_bytes)
         self._global_cache = LRUPromptCache(max_size=4, max_bytes=self._global_cap)
         self._tenant_caches: OrderedDict[TenantKVCacheKey, Any] = OrderedDict()
 
@@ -110,7 +110,11 @@ class TenantIsolatedKVPrefixStore:
                     return cache, list(full_tokens[-1:]), "tenant_exact_hit"
                 if cache is not None and rem and len(rem) < len(full_tokens):
                     return cache, list(rem), "tenant_prefix_hit"
-            if static_tokens and 1 < len(static_tokens) < len(full_tokens):
+            if (
+                static_tokens
+                and 1 < len(static_tokens) < len(full_tokens)
+                and full_tokens[: len(static_tokens)] == static_tokens
+            ):
                 gc, gr = self._global_cache.fetch_nearest_cache(mk, static_tokens)
                 if gc is not None and not gr:
                     return gc, list(full_tokens[len(static_tokens) :]), "global_prefix_hit"

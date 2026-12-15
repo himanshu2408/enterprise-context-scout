@@ -54,12 +54,8 @@ from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
     build_agentic_doc_retriever,
     build_bench_workflow,
     build_live_mlx_complete_fn,
-    extract_layer_b_pack_result,
     load_layer_a_retrieval_cache,
     resolve_erb_layer_a_cache_path,
-    resolve_multi_doc_mode,
-    resolve_prompt_fed_doc_ids,
-    resolve_retriever_doc_scores,
     run_bench_workflow_query,
     save_layer_a_retrieval_cache,
     score_fact_grounding,
@@ -872,13 +868,14 @@ def run_layer_b_live_eval(
     reuse_layer_a_cache: bool = False,
     layer_a_cache_tag: str | None = None,
 ) -> dict[str, Any]:
-    """Runs sequential Layer B live MLX synthesis & answer-fact completeness scoring."""
-    from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
-        reset_mlx_synthesis_telemetry,
-    )
-    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
-        build_bench_reranker,
-        build_layer_b_telemetry_fields,
+    """Runs Layer B live MLX synthesis (micro-batched when live) & completeness scoring."""
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import build_bench_reranker
+    from context_scout.evals.enterprise_rag_bench.layer_b_microbatch import (
+        MicrobatchQuerySpec,
+        build_erb_layer_b_row,
+        compute_layer_b_config_fingerprint,
+        load_and_validate_layer_b_checkpoint,
+        run_bench_workflow_microbatch,
     )
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
 
@@ -930,73 +927,38 @@ def run_layer_b_live_eval(
             reports_dir, scale, split, subset, run_tag, layer_a_cache_tag
         )
         cached_layer_a = load_layer_a_retrieval_cache(cache_p, principal=eval_p)
-    rows_out = (
-        [json.loads(ln) for ln in gen_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if gen_path.is_file()
-        else []
+    config_fp = compute_layer_b_config_fingerprint(
+        model_id=str(getattr(workflow.local_client, "model_id", "") or ""),
+        lora_path=resolved_lora_path,
+        scale=scale,
+        layer_a_cache_tag=layer_a_cache_tag,
+    )
+    rows_out = load_and_validate_layer_b_checkpoint(
+        gen_path, expected_fingerprint=config_fp, lora_enabled=lora_enabled
     )
     done_ids = {str(r["query_id"]) for r in rows_out}
-
-    layer_a_cache_hits = 0
+    pending_specs = [
+        MicrobatchQuerySpec(
+            query_id=q.query_id,
+            prompt=q.query,
+            cached_entry=cached_layer_a.get(q.query_id),
+            payload=q,
+        )
+        for q in split_qs
+        if q.query_id not in done_ids
+    ]
+    layer_a_cache_hits = sum(1 for spec in pending_specs if spec.cached_entry is not None)
     try:
         with gen_path.open("a", encoding="utf-8") as fh:
-            for q in split_qs:
-                if q.query_id in done_ids:
-                    continue
-                cached_entry = cached_layer_a.get(q.query_id)
-                if cached_entry is not None:
-                    layer_a_cache_hits += 1
-                reset_mlx_synthesis_telemetry()
-                res = run_bench_workflow_query(
-                    workflow,
-                    user_prompt=q.query,
-                    principal=eval_p,
-                    domain_id=domain_id,
-                    cached_entry=cached_entry,
+
+            def _on_layer_b_result(spec: MicrobatchQuerySpec, res: Any) -> None:
+                row_rec = build_erb_layer_b_row(
+                    question=spec.payload,
+                    res=res,
+                    cached_entry=spec.cached_entry,
+                    local_client=workflow.local_client,
+                    config_fingerprint=config_fp,
                 )
-                telem_fields = build_layer_b_telemetry_fields(
-                    cached_entry=cached_entry,
-                    fallback_model_id=getattr(workflow.local_client, "model_id", None),
-                )
-                doc_scores = resolve_retriever_doc_scores(
-                    res, cached_entry=cached_entry, local_client=workflow.local_client
-                )
-                md_mode = resolve_multi_doc_mode(
-                    res, cached_entry=cached_entry, user_prompt=q.query
-                )
-                fed_docs = resolve_prompt_fed_doc_ids(
-                    cached_entry,
-                    multi_doc_mode=md_mode,
-                    model_id=getattr(workflow.local_client, "model_id", None),
-                )
-                abstained, ans_text, cited_doc_ids, synthesis_mode = extract_layer_b_pack_result(
-                    res,
-                    retriever_doc_scores=doc_scores,
-                    prompt_fed_doc_ids=fed_docs,
-                    multi_doc_mode=md_mode,
-                    include_caveats=False,
-                )
-                if q.expected_abstain:
-                    correct = 1 if abstained else 0
-                    completeness = 1.0 if abstained else 0.0
-                else:
-                    facts = q.answer_facts or (q.gold_answer,)
-                    matched = sum(1 for f in facts if _score_fact_grounding(f, ans_text))
-                    completeness = round(matched / max(1, len(facts)), 4)
-                    correct = 1 if (not abstained and completeness >= 0.5) else 0
-                row_rec = {
-                    "query_id": q.query_id,
-                    "category": q.category,
-                    "abstained": abstained,
-                    "expected_abstain": q.expected_abstain,
-                    "answer_correct": correct,
-                    "completeness": completeness,
-                    "synthesis_mode": synthesis_mode,
-                    "cited_doc_ids": cited_doc_ids,
-                    "answer": ans_text,
-                    "answer_excerpt": ans_text[:2000],
-                    **telem_fields,
-                }
                 fh.write(json.dumps(row_rec) + "\n")
                 fh.flush()
                 rows_out.append(row_rec)
@@ -1008,6 +970,15 @@ def run_layer_b_live_eval(
                         f"correct_avg={corr_avg:.3f} comp_avg={comp_avg:.3f}",
                         flush=True,
                     )
+
+            run_bench_workflow_microbatch(
+                workflow,
+                queries=pending_specs,
+                principal=eval_p,
+                domain_id=domain_id,
+                on_result=_on_layer_b_result,
+                run_query_fn=run_bench_workflow_query,
+            )
     finally:
         mgr.close()
         release_accelerator_memory()

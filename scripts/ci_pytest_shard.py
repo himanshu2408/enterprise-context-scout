@@ -133,6 +133,8 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_tier1b_stage1_and_reranker.py": 8,
     "tests/test_tier2_pg17_bm25_and_compound_fts.py": 8,
     "tests/test_tier3_25k_embed_bakeoff.py": 8,
+    "tests/test_compact_wire_and_frame_budget.py": 6,
+    "tests/test_layer_b_microbatch_and_kv_prefix.py": 6,
 }
 
 # Co-located module groups that share large in-RAM embedding caches (_SYMBOL_EMBEDDING_CACHE

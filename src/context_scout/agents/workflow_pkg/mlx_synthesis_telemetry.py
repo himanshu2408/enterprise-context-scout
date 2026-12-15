@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Any
 
@@ -22,12 +23,45 @@ _MLX_SYNTHESIS_TELEMETRY: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 
 
+def _zero_telemetry_dict() -> dict[str, Any]:
+    return {
+        "model_id": "",
+        "prompt_chars": 0,
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "ttft_ms": 0.0,
+        "prefill_tps": 0.0,
+        "decode_tps": 0.0,
+        "synthesis_total_ms": 0.0,
+        "peak_metal_mb": 0.0,
+        "llm_calls": 0,
+        "used_overflow_mapreduce": False,
+        "truncated_max_tokens": False,
+        "batch_size": 1,
+        "batch_wall_ms": 0.0,
+    }
+
+
 def reset_mlx_synthesis_telemetry() -> None:
     """Clears accumulated per-query MLX synthesis telemetry in the current context."""
     global _MLX_TELEMETRY_LATEST
-    _MLX_SYNTHESIS_TELEMETRY.set(None)
+    _MLX_SYNTHESIS_TELEMETRY.set(_zero_telemetry_dict())
     with _MLX_TELEMETRY_LOCK:
         _MLX_TELEMETRY_LATEST = None
+
+
+def set_mlx_synthesis_telemetry(rec: Mapping[str, Any]) -> None:
+    """Restores a previously captured MLX synthesis telemetry snapshot into context."""
+    global _MLX_TELEMETRY_LATEST
+    snap = {**_zero_telemetry_dict(), **dict(rec)}
+    with _MLX_TELEMETRY_LOCK:
+        ctx_val = _MLX_SYNTHESIS_TELEMETRY.get()
+        if ctx_val is not None:
+            ctx_val.clear()
+            ctx_val.update(snap)
+        else:
+            _MLX_SYNTHESIS_TELEMETRY.set(dict(snap))
+        _MLX_TELEMETRY_LATEST = dict(snap)
 
 
 def record_mlx_synthesis_telemetry(
@@ -41,16 +75,39 @@ def record_mlx_synthesis_telemetry(
     decode_tps: float,
     synthesis_total_ms: float,
     peak_metal_mb: float,
+    llm_calls: int = 1,
+    used_overflow_mapreduce: bool = False,
+    truncated_max_tokens: bool = False,
+    batch_size: int = 1,
+    batch_wall_ms: float = 0.0,
+    prompt: str = "",
+    max_tokens: int = 0,
 ) -> dict[str, Any]:
     """Records or accumulates MLX synthesis timing telemetry for the active query."""
     global _MLX_TELEMETRY_LATEST
     with _MLX_TELEMETRY_LOCK:
-        prev = _MLX_SYNTHESIS_TELEMETRY.get() or _MLX_TELEMETRY_LATEST
+        ctx_val = _MLX_SYNTHESIS_TELEMETRY.get()
+        prev = ctx_val if ctx_val is not None else _MLX_TELEMETRY_LATEST
         total_synth = round(
             (float(prev["synthesis_total_ms"]) if prev else 0.0) + float(synthesis_total_ms), 3
         )
         total_out = (int(prev["output_tokens"]) if prev else 0) + int(output_tokens)
         peak_mb = max(float(prev["peak_metal_mb"]) if prev else 0.0, float(peak_metal_mb))
+        total_calls = (int(prev.get("llm_calls", 0)) if prev else 0) + int(llm_calls)
+        prev_mr = bool(prev.get("used_overflow_mapreduce", False)) if prev else False
+        is_mr = (
+            prev_mr or bool(used_overflow_mapreduce) or ("Map-Reduce Synthesis Rules:" in prompt)
+        )
+        prev_trunc = bool(prev.get("truncated_max_tokens", False)) if prev else False
+        is_trunc = (
+            prev_trunc
+            or bool(truncated_max_tokens)
+            or (int(max_tokens) > 0 and int(output_tokens) >= int(max_tokens))
+        )
+        eff_batch = max(int(prev.get("batch_size", 1)) if prev else 1, max(1, int(batch_size)))
+        eff_batch_wall = max(
+            float(prev.get("batch_wall_ms", 0.0)) if prev else 0.0, float(batch_wall_ms)
+        )
         rec: dict[str, Any] = {
             "model_id": str(model_id),
             "prompt_chars": int(prompt_chars),
@@ -61,29 +118,32 @@ def record_mlx_synthesis_telemetry(
             "decode_tps": round(float(decode_tps), 3),
             "synthesis_total_ms": total_synth,
             "peak_metal_mb": round(peak_mb, 2),
+            "llm_calls": total_calls,
+            "used_overflow_mapreduce": is_mr,
+            "truncated_max_tokens": is_trunc,
+            "batch_size": eff_batch,
+            "batch_wall_ms": round(eff_batch_wall, 3),
         }
-        _MLX_SYNTHESIS_TELEMETRY.set(rec)
-        _MLX_TELEMETRY_LATEST = rec
-        return rec
+        if ctx_val is not None:
+            ctx_val.clear()
+            ctx_val.update(rec)
+            out = dict(ctx_val)
+        else:
+            _MLX_SYNTHESIS_TELEMETRY.set(dict(rec))
+            out = dict(rec)
+        _MLX_TELEMETRY_LATEST = dict(rec)
+        return out
 
 
 def get_mlx_synthesis_telemetry() -> dict[str, Any]:
     """Returns the current query's accumulated MLX synthesis telemetry (or zeroed defaults)."""
     with _MLX_TELEMETRY_LOCK:
-        cur = _MLX_SYNTHESIS_TELEMETRY.get() or _MLX_TELEMETRY_LATEST
-        if cur is not None:
-            return dict(cur)
-    return {
-        "model_id": "",
-        "prompt_chars": 0,
-        "prompt_tokens": 0,
-        "output_tokens": 0,
-        "ttft_ms": 0.0,
-        "prefill_tps": 0.0,
-        "decode_tps": 0.0,
-        "synthesis_total_ms": 0.0,
-        "peak_metal_mb": 0.0,
-    }
+        ctx_val = _MLX_SYNTHESIS_TELEMETRY.get()
+        if ctx_val is not None:
+            return dict(ctx_val)
+        if _MLX_TELEMETRY_LATEST is not None:
+            return dict(_MLX_TELEMETRY_LATEST)
+    return _zero_telemetry_dict()
 
 
 def capture_stream_mlx_telemetry(
@@ -96,6 +156,7 @@ def capture_stream_mlx_telemetry(
     t_start: float,
     t_first: float | None,
     t_end: float,
+    max_tokens: int = 0,
 ) -> dict[str, Any]:
     """Computes and records timing, throughput, and Metal peak memory for an MLX stream call."""
     total_ms = (t_end - t_start) * 1000.0
@@ -138,6 +199,8 @@ def capture_stream_mlx_telemetry(
         decode_tps=decode_tps,
         synthesis_total_ms=total_ms,
         peak_metal_mb=peak_metal_mb,
+        prompt=formatted_prompt,
+        max_tokens=max_tokens,
     )
 
 
@@ -190,5 +253,6 @@ def run_timed_mlx_stream(
         t_start=t_start,
         t_first=t_first,
         t_end=t_end,
+        max_tokens=max_tokens,
     )
     return raw
