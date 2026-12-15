@@ -5,6 +5,6 @@ Append-only JSONL + split-partitioned Markdown ledgers. Runners auto-append afte
 | Ledger | Scope | Files |
 |---|---|---|
 | `erb_512k_layer_a` | `105` recorded entries | [`erb_512k_layer_a.md`](./erb_512k_layer_a.md), [`erb_512k_layer_a.jsonl`](./erb_512k_layer_a.jsonl) |
-| `erb_512k_layer_b` | `105` recorded entries | [`erb_512k_layer_b.md`](./erb_512k_layer_b.md), [`erb_512k_layer_b.jsonl`](./erb_512k_layer_b.jsonl) |
+| `erb_512k_layer_b` | `109` recorded entries | [`erb_512k_layer_b.md`](./erb_512k_layer_b.md), [`erb_512k_layer_b.jsonl`](./erb_512k_layer_b.jsonl) |
 | `multihop_rag` | `14` recorded entries | [`multihop_rag.md`](./multihop_rag.md), [`multihop_rag.jsonl`](./multihop_rag.jsonl) |
 | `core_and_domain_suites` | `6` recorded entries | [`core_and_domain_suites.md`](./core_and_domain_suites.md), [`core_and_domain_suites.jsonl`](./core_and_domain_suites.jsonl) |

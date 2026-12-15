@@ -1064,8 +1064,9 @@ def build_layer_b_telemetry_fields(
     *,
     cached_entry: CachedLayerAEntry | None,
     fallback_model_id: str | None = None,
+    config_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """Builds the 11 per-query Layer B timing and Metal memory telemetry fields."""
+    """Builds per-query Layer B timing, Metal memory, and batch telemetry fields."""
     from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
         get_mlx_synthesis_telemetry,
     )
@@ -1075,7 +1076,7 @@ def build_layer_b_telemetry_fields(
         round(float(cached_entry.layer_a_retrieval_ms), 3) if cached_entry is not None else 0.0
     )
     synth_ms = round(float(telem["synthesis_total_ms"]), 3)
-    return {
+    fields: dict[str, Any] = {
         "layer_a_retrieval_ms": layer_a_ms,
         "prompt_chars": int(telem["prompt_chars"]),
         "prompt_tokens": int(telem["prompt_tokens"]),
@@ -1087,4 +1088,12 @@ def build_layer_b_telemetry_fields(
         "e2e_estimated_ms": round(layer_a_ms + synth_ms, 3),
         "model_id": str(telem["model_id"] or fallback_model_id or ""),
         "peak_metal_mb": float(telem["peak_metal_mb"]),
+        "llm_calls": int(telem.get("llm_calls", 0)),
+        "used_overflow_mapreduce": bool(telem.get("used_overflow_mapreduce", False)),
+        "truncated_max_tokens": bool(telem.get("truncated_max_tokens", False)),
+        "batch_size": int(telem.get("batch_size", 1)),
+        "batch_wall_ms": float(telem.get("batch_wall_ms", 0.0)),
     }
+    if config_fingerprint is not None:
+        fields["config_fingerprint"] = config_fingerprint
+    return fields

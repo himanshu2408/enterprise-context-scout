@@ -2,7 +2,7 @@
 
 Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own table so subsets (`dev50`, `dev150`, `test350_blind`) are never mixed.
 
-## Split: `dev50` (`60` runs)
+## Split: `dev50` (`63` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
 |---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -66,8 +66,11 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-14 21:27Z | `tier2_bm25_dev150_qwen38` | `matched_subset_projection` | `9428080b*` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 70.28% | 76.00% | 73.69% | — | — | — | — | — | 0 | `—` | Matched Dev-50 (50q) sliced from Dev-150 tier2_bm25_dev150_qwen38 |
 | 2026-12-14 22:11Z | `eval_512k_dev_tier2_bm25_dev150_onyx2stage_gemma4` | `matched_subset_projection` | `26f8524b*` · Tier-1A+1B+2 · `v1.1.1+` | `tier2_cal_dev150_v2` | `onyx_2stage` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 77.91% | 80.00% | 82.51% | 76.10% | 0.540 | — | — | — | — | `PROMOTED` | End-to-end 512k Dev-150 official onyx_2stage Gemma-4-26B judge (tier2_bm25_dev150_qwen38) |
 | 2026-12-14 22:11Z | `eval_512k_dev_tier2_bm25_dev150_compact_gemma4` | `matched_subset_projection` | `26f8524b*` · Tier-1A+1B+2 · `v1.1.1+` | `tier2_cal_dev150_v2` | `compact` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 76.59% | 78.00% | 81.34% | 76.10% | 0.540 | — | — | — | — | `PROMOTED` | End-to-end 512k Dev-150 official compact Gemma-4-26B judge (tier2_bm25_dev150_qwen38) |
+| 2026-12-15 01:20Z | `fastwire_b6_dev50` | `direct_run` | `ff01f8c7*` · PR #137 · `v1.1.1+` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 67.45% | 74.00% | 70.61% | — | — | 36,431 | 26.17 | 40.54 | 0 | `PROMOTED` | Frame-aware 1-shot budget + compact [C1..Ck] wire brief + W=18/B=6 MLX microbatching |
+| 2026-12-15 01:23Z | `fastwire_b6_dev50_onyx2stage_gemma4` | `direct_run` | `ff01f8c7*` · PR #137 · `v1.1.1+` | `tier2_cal_dev150_v2` | `onyx_2stage` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 81.35% | 84.00% | 82.92% | 76.31% | 0.319 | — | — | — | — | `PROMOTED` | Frame-aware 1-shot budget + compact [C1..Ck] wire brief + W=18/B=6 MLX microbatching (onyx_2stage) |
+| 2026-12-15 01:24Z | `fastwire_b6_dev50_compact_gemma4` | `direct_run` | `ff01f8c7*` · PR #137 · `v1.1.1+` | `tier2_cal_dev150_v2` | `compact` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 76.85% | 80.00% | 80.32% | 76.31% | 0.319 | — | — | — | — | `PROMOTED` | Frame-aware 1-shot budget + compact [C1..Ck] wire brief + W=18/B=6 MLX microbatching (compact) |
 
-## Split: `dev50_timing15` (`6` runs)
+## Split: `dev50_timing15` (`7` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
 |---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -77,6 +80,7 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-13 00:37Z | `pipeshub_v1_gpt_oss_20b` | `matched_subset_projection` | `65574188` | `pipeshub_v1` | `stage0_fact` | `mlx-community/gpt-oss-20b-MXFP4-Q8 / stage0` | 73.44% | 80.00% | 74.78% | — | — | 59,171 | 6.26 | 14.08 | — | `—` | Matched 15q timing_anchor_15 slice |
 | 2026-12-13 15:45Z | `tier1a_dev50` | `matched_subset_projection` | `f4055f8e` | `tier1a_dev50` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 90.44% | 93.33% | 91.78% | — | — | 26,022 | 14.32 | 69.66 | — | `—` | Matched 15q timing_anchor_15 slice |
 | 2026-12-14 21:27Z | `tier2_bm25_dev150_qwen38` | `matched_subset_projection` | `9428080b*` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 84.44% | 86.67% | 85.78% | — | — | 19,815 | 12.10 | 69.26 | — | `—` | Matched 15q timing_anchor_15 slice |
+| 2026-12-15 01:20Z | `fastwire_b6_dev50` | `matched_subset_projection` | `ff01f8c7*` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 79.44% | 86.67% | 79.44% | — | — | 28,862 | 15.50 | 25.81 | — | `—` | Matched 15q timing_anchor_15 slice |
 
 ## Split: `dev150` (`26` runs)
 

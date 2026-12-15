@@ -604,39 +604,72 @@ def run_multihop_external_eval(
         )
 
     raw_checkpoint_path = reports_dir / f"multihop_{tag}_raw_rows.jsonl"
-    done_rows: dict[str, dict[str, Any]] = {}
-    if raw_checkpoint_path.is_file():
-        for line in raw_checkpoint_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                done_rows[str(rec["question_id"])] = rec
+    from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import (
+        build_layer_b_telemetry_fields,
+    )
+    from context_scout.evals.enterprise_rag_bench.layer_b_microbatch import (
+        MicrobatchQuerySpec,
+        compute_layer_b_config_fingerprint,
+        load_and_validate_layer_b_checkpoint,
+        run_bench_workflow_microbatch,
+    )
 
-    ans_rows: list[dict[str, Any]] = []
-    layer_a_cache_hits = 0
+    config_fp = compute_layer_b_config_fingerprint(
+        model_id=eff_base_model,
+        lora_path=resolved_lora_path,
+        scale=f"multihop_{subset}",
+        layer_a_cache_tag=layer_a_cache_tag,
+    )
+    existing_rows = load_and_validate_layer_b_checkpoint(
+        raw_checkpoint_path, expected_fingerprint=config_fp, lora_enabled=lora_enabled
+    )
+    done_rows = {str(rec["question_id"]): rec for rec in existing_rows}
+    pending_specs = [
+        MicrobatchQuerySpec(
+            query_id=q.question_id,
+            prompt=q.question,
+            cached_entry=cached_layer_a.get(q.question_id),
+            payload=q,
+        )
+        for q in questions
+        if q.question_id not in done_rows
+    ]
+    layer_a_cache_hits = sum(1 for spec in pending_specs if spec.cached_entry is not None)
+
+    def _run_mh_query(
+        wf: Any,
+        *,
+        user_prompt: str,
+        principal: PrincipalContext,
+        domain_id: str,
+        cached_entry: CachedLayerAEntry | None = None,
+    ) -> Any:
+        return run_bench_workflow_query(
+            wf,
+            user_prompt=user_prompt,
+            principal=principal,
+            domain_id=domain_id,
+            cached_entry=cached_entry,
+        )
+
     try:
         with raw_checkpoint_path.open("a", encoding="utf-8") as ckpt_fh:
-            for q in questions:
-                if q.question_id in done_rows:
-                    ans_rows.append(done_rows[q.question_id])
-                    continue
-                cached_entry = cached_layer_a.get(q.question_id)
-                if cached_entry is not None:
-                    layer_a_cache_hits += 1
-                res = run_bench_workflow_query(
-                    workflow,
-                    user_prompt=q.question,
-                    principal=eval_p,
-                    domain_id=MULTIHOP_DOMAIN_ID,
-                    cached_entry=cached_entry,
+
+            def _on_mh_result(spec: MicrobatchQuerySpec, res: Any) -> None:
+                q = spec.payload
+                telem_fields = build_layer_b_telemetry_fields(
+                    cached_entry=spec.cached_entry,
+                    fallback_model_id=getattr(workflow.local_client, "model_id", None),
+                    config_fingerprint=config_fp,
                 )
                 doc_scores = resolve_retriever_doc_scores(
-                    res, cached_entry=cached_entry, local_client=workflow.local_client
+                    res, cached_entry=spec.cached_entry, local_client=workflow.local_client
                 )
                 md_mode = resolve_multi_doc_mode(
-                    res, cached_entry=cached_entry, user_prompt=q.question
+                    res, cached_entry=spec.cached_entry, user_prompt=q.question
                 )
                 fed_docs = resolve_prompt_fed_doc_ids(
-                    cached_entry,
+                    spec.cached_entry,
                     multi_doc_mode=md_mode,
                     model_id=getattr(workflow.local_client, "model_id", None),
                 )
@@ -653,17 +686,28 @@ def run_multihop_external_eval(
                     "document_ids": doc_ids,
                     "abstained": abstained,
                     "synthesis_mode": synthesis_mode,
+                    **telem_fields,
                 }
-                ans_rows.append(row_payload)
                 done_rows[q.question_id] = row_payload
                 ckpt_fh.write(json.dumps(row_payload, ensure_ascii=False) + "\n")
                 ckpt_fh.flush()
+
+            run_bench_workflow_microbatch(
+                workflow,
+                queries=pending_specs,
+                principal=eval_p,
+                domain_id=MULTIHOP_DOMAIN_ID,
+                on_result=_on_mh_result,
+                run_query_fn=_run_mh_query,
+            )
     finally:
         mgr.close()
         workflow = None
         reranker = None
         clear_mlx_prompt_caches()
         release_accelerator_memory()
+
+    ans_rows = [done_rows[q.question_id] for q in questions]
 
     ans_path = export_onyx_answers_jsonl(ans_rows, reports_dir / f"multihop_{tag}_answers.jsonl")
     q_map = {q.question_id: q for q in questions}
