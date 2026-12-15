@@ -1098,7 +1098,9 @@ def record_multihop_run(
     if not should_auto_record_to_ledger(reports_dir, ledger_dir):
         return
     subset = str(summary.get("subset") or "")
-    split_id = "mh_160_blind" if subset == "holdout_160" else "mh_dev40"
+    ov0 = summary.get("official_eval") or summary.get("official_eval_compact") or {}
+    n0 = int(ov0.get("count") or ov0.get("questions_scored") or 0)
+    split_id = "mh_160_blind" if (subset in {"holdout_160", "full"} or n0 >= 100) else "mh_dev40"
     prov = resolve_live_run_provenance()
     now_utc = datetime.now(UTC).isoformat()
     la = summary.get("layer_a") or {}
@@ -1112,6 +1114,11 @@ def record_multihop_run(
         ov = summary.get(field_name) or {}
         if not ov:
             continue
+        eval_fname = (
+            f"multihop_{run_tag}_official_eval_compact.json"
+            if rubric_key == "compact"
+            else f"multihop_{run_tag}_official_eval.json"
+        )
         to_write.append(
             BenchmarkLedgerEntry(
                 entry_id=make_entry_id(
@@ -1133,22 +1140,24 @@ def record_multihop_run(
                 run_tag=run_tag,
                 entry_kind="direct_run",
                 is_blind_holdout=(split_id == "mh_160_blind"),
-                source_artifact=repo_relative_artifact(
-                    reports_dir / f"multihop_{run_tag}_official_eval.json"
-                ),
+                source_artifact=repo_relative_artifact(reports_dir / eval_fname),
                 benchmark_id="multihop_rag",
                 split_id=split_id,
                 stage="e2e",
                 rubric=rubric_key,
-                total_queries=ov.get("questions_scored"),
+                total_queries=(ov.get("count") or ov.get("questions_scored")),
                 synthesis_model=summary.get("base_model_id"),
                 judge_model=summary.get("judge_model_id"),
                 lora_enabled=bool(summary.get("lora_enabled", False)),
                 r_at_10=la_ov.get("doc_recall_at_10"),
                 r_at_20=la_ov.get("doc_recall_at_20"),
                 overall_score=ov.get("overall_score"),
-                correctness=ov.get("answer_correctness"),
-                completeness=ov.get("answer_completeness"),
+                correctness=ov.get("correctness")
+                if ov.get("correctness") is not None
+                else ov.get("answer_correctness"),
+                completeness=ov.get("completeness")
+                if ov.get("completeness") is not None
+                else ov.get("answer_completeness"),
                 cited_doc_recall=ov.get("doc_recall"),
                 invalid_extra_docs=ov.get("invalid_extra_docs_avg"),
                 acl_leaks=la_ov.get("cross_tenant_or_acl_leaks"),

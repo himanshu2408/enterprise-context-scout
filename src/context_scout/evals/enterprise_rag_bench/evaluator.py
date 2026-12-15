@@ -290,6 +290,7 @@ def evaluate_layer_a_with_breakdown(
                         query_embedding=list(case.query_embedding),
                         market_scope=None,
                         top_k=fetch_k,
+                        statement_timeout_ms=int(getattr(conn_mgr, "statement_timeout_ms", 60_000)),
                     )
                 )
                 if sub_queries:
@@ -302,6 +303,9 @@ def evaluate_layer_a_with_breakdown(
                             query_embedding=list(fvec),
                             market_scope=None,
                             top_k=15,
+                            statement_timeout_ms=int(
+                                getattr(conn_mgr, "statement_timeout_ms", 60_000)
+                            ),
                         ):
                             prev = by_item.get(sub_hit.item_id)
                             sub_sc = float(

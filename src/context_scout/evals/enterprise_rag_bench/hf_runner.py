@@ -20,6 +20,7 @@ from context_scout.config import ScoutSettings
 from context_scout.db.migrations_runner import run_alembic_upgrade
 from context_scout.db.repositories import DocChunkRecord, PostgresRLSRepository
 from context_scout.evals.enterprise_rag_bench.bench_db import (
+    BENCH_QUERY_STATEMENT_TIMEOUT_MS,
     check_hnsw_768_index_state,
     create_bench_rls_manager,
     drop_hnsw_768_index,
@@ -662,6 +663,7 @@ def run_oracle_and_layer_a(
                 query_text=c.query,
                 query_embedding=list(c.query_embedding),
                 top_k=20,
+                statement_timeout_ms=mgr.statement_timeout_ms,
             )
         latencies_ms.append((time.perf_counter() - t_q0) * 1000.0)
     lat_sorted = sorted(latencies_ms)
@@ -711,7 +713,13 @@ def run_oracle_and_layer_a(
                 domain_id=domain_id, principal=eval_principal
             )
 
-        adapter_a = PostgresScoutGraphAdapter(mgr, ScoutSettings(db_app_url=bench_app_url))
+        bench_timeout_ms = max(
+            BENCH_QUERY_STATEMENT_TIMEOUT_MS, ScoutSettings().query_statement_timeout_ms
+        )
+        adapter_a = PostgresScoutGraphAdapter(
+            mgr,
+            ScoutSettings(db_app_url=bench_app_url, query_statement_timeout_ms=bench_timeout_ms),
+        )
         ag_ret = build_agentic_doc_retriever(
             repo=adapter_a,
             reranker=reranker,
@@ -899,7 +907,12 @@ def run_layer_b_live_eval(
         split_qs = split_qs[:max_queries]
 
     domain_id = f"bench_redwood_{scale}"
-    settings = ScoutSettings(db_app_url=bench_app_url)
+    settings = ScoutSettings(
+        db_app_url=bench_app_url,
+        query_statement_timeout_ms=max(
+            BENCH_QUERY_STATEMENT_TIMEOUT_MS, ScoutSettings().query_statement_timeout_ms
+        ),
+    )
     mgr = create_bench_rls_manager(bench_app_url, use_pool=True)
     adapter = PostgresScoutGraphAdapter(mgr, settings)
     workflow, resolved_lora_path, lora_enabled = build_bench_workflow(

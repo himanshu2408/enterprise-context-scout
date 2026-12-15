@@ -147,3 +147,14 @@ def test_empty_domain_guard_raises_against_real_pg17_and_writes_no_report(tmp_pa
         tenant_id=DEFAULT_TENANT_ID,
     )
     assert_domain_has_visible_chunks(mgr, default_principal, "enterprise_docs_scout")
+
+
+def test_bench_rls_manager_defaults_to_60s_statement_timeout() -> None:
+    """512k benchmark RLSConnectionManager defaults to 60s query timeout (not 5s interactive)."""
+    from context_scout.evals.enterprise_rag_bench.bench_db import create_bench_rls_manager
+
+    mgr = create_bench_rls_manager(
+        "postgresql://u:p@127.0.0.1:54330/context_scout_bench",
+        use_pool=False,
+    )
+    assert mgr.statement_timeout_ms == 60_000

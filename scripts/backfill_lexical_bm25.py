@@ -632,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["SCOUT_BENCH_VERDICT"] = str(args.verdict).strip()
     if args.base_model_id:
         os.environ["SCOUT_BENCH_BASE_MODEL_ID"] = str(args.base_model_id).strip()
+    os.environ.setdefault("SCOUT_QUERY_STATEMENT_TIMEOUT_MS", "60000")
 
     repo_root = Path(__file__).resolve().parents[1]
     if str(repo_root) not in sys.path:
