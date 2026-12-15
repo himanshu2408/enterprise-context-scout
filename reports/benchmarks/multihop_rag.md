@@ -17,7 +17,7 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-10 19:43Z | `prd_mh_dev40_qwen38` | `46d72880` · PR #131 (PR-D) · `v1.1.1+` | `onyx_2stage` | `Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 92.50% | 95.83% | 82.50% | 82.50% | 82.50% | 58.33% | 0.833 | — / 0 | `PROMOTED` | PR-D ECS-307 same-entity supersession, Ubuntu CI & post-GA scorecard sync |
 | 2026-12-10 19:44Z | `prd_mh_dev40_qwen38` | `46d72880` · PR #131 (PR-D) · `v1.1.1+` | `compact` | `Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 92.50% | 95.83% | 82.50% | 82.50% | 82.50% | 58.33% | 0.833 | — / 0 | `PROMOTED` | PR-D ECS-307 same-entity supersession, Ubuntu CI & post-GA scorecard sync |
 
-## Split: `mh_160_blind` (`4` runs)
+## Split: `mh_160_blind` (`6` runs)
 
 | Date (UTC) | Run Tag | Git / PR / Tag | Rubric | Synth / Judge | R@10 | R@20 | Overall | Corr | Comp | Doc Rec | Extra | FB/ACL | Verdict | What Changed & Why |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -25,3 +25,5 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-02 11:11Z | `pr2_agentic` | `371d9a25` · PR #89 · `v1.1.1+` | `onyx_2stage` | `Gemma-4-26B-A4B / mlx-community/Qwen3-8B-4bit` | 90.07% | 98.61% | 76.88% | 76.88% | 87.50% | 45.07% | 0.469 | — / 0 | `PROMOTED` | Tier-1 deterministic AgenticDocRetriever multi-hop recall + Onyx exporter |
 | 2026-12-02 21:25Z | `pr3_rslora` | `dca56044` · PR #90 · `v1.1.1+` | `onyx_2stage` | `Gemma-4-26B-A4B / mlx-community/Qwen3-8B-4bit` | 90.07% | 98.61% | 70.62% | 70.62% | 81.25% | 46.74% | 0.619 | — / 0 | `REJECTED` | 54-row prose rsLoRA+DPO; quarantined due to -10.0pp MultiHopRAG OOD drop |
 | 2026-12-09 08:54Z | `v120_final_mh160` | `57b09284` · PR #126/#127 · `v1.1.1+` | `onyx_2stage` | `Qwen3.8-27B-4bit / mlx-community/Qwen3.8-27B-4bit` | 90.35% | 97.92% | 73.75% | 73.75% | 74.38% | 56.60% | 0.467 | — / 0 | `SEALED_HOLDOUT` | Frozen 57b09284 post-PR-5 SSE/KV-cache $0 qualification (blind Test-350 / MH) |
+| 2026-12-15 03:23Z | `v131_post138_blind_mh160` | `3dd59732` · PR #138 · `v1.1.1+` | `compact` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 90.00% | 97.64% | 70.00% | 70.00% | 70.62% | 42.99% | 0.425 | — / 0 | `SEALED_HOLDOUT` | Post-PR #138 sealed blind MultiHopRAG-160 qualification (Tier 1A+1B+2 + B=6 compact wire) |
+| 2026-12-15 03:23Z | `v131_post138_blind_mh160` | `3dd59732` · PR #138 · `v1.1.1+` | `onyx_2stage` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 90.00% | 97.64% | 68.12% | 70.00% | 68.12% | 42.99% | 0.425 | — / 0 | `SEALED_HOLDOUT` | Post-PR #138 sealed blind MultiHopRAG-160 qualification (Tier 1A+1B+2 + B=6 compact wire) |

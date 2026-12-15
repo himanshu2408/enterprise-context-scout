@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import time
+from typing import Final
 from uuid import UUID
 
 import psycopg
 
 from context_scout.db.session import PoolRole, RLSConnectionManager
+
+BENCH_QUERY_STATEMENT_TIMEOUT_MS: Final[int] = 60_000
 
 
 def check_hnsw_768_index_state(admin_url: str) -> tuple[bool, bool]:
@@ -70,9 +73,17 @@ def rebuild_hnsw_768_index(admin_url: str, *, drop_invalid: bool) -> float:
 
 
 def create_bench_rls_manager(
-    bench_app_url: str, *, use_pool: bool = True, max_size: int = 8
+    bench_app_url: str,
+    *,
+    use_pool: bool = True,
+    max_size: int = 8,
+    statement_timeout_ms: int = BENCH_QUERY_STATEMENT_TIMEOUT_MS,
 ) -> RLSConnectionManager:
     """Builds a pooled RLSConnectionManager for benchmark queries."""
     return RLSConnectionManager(
-        bench_app_url, use_pool=use_pool, pool_role=PoolRole.QUERY, max_size=max_size
+        bench_app_url,
+        use_pool=use_pool,
+        pool_role=PoolRole.QUERY,
+        max_size=max_size,
+        statement_timeout_ms=statement_timeout_ms,
     )

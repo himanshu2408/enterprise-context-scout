@@ -378,3 +378,54 @@ def test_official_eval_recorder_links_companion_and_emits_dev50_projection(
     assert by_split["dev50"].entry_kind == "matched_subset_projection"
     assert by_split["dev50"].overall_score == pytest.approx(0.78)
     assert by_split["dev50"].layer_a_cache_tag == "tier2_cal_dev150_v2"
+
+
+def test_record_multihop_run_maps_full_subset_to_mh160_blind_and_reads_correctness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """record_multihop_run maps subset='full' to mh_160_blind and reads correctness/completeness."""
+    from context_scout.evals.benchmark_run_ledger import record_multihop_run
+
+    ledger_dir = tmp_path / "ledger"
+    monkeypatch.setenv("SCOUT_BENCHMARK_LEDGER_DIR", str(ledger_dir))
+    record_multihop_run(
+        summary={
+            "subset": "full",
+            "base_model_id": "mlx-community/Qwen3.8-27B-4bit",
+            "judge_model_id": "mlx-community/gemma-4-26b-a4b-it-4bit",
+            "layer_a": {
+                "overall": {
+                    "doc_recall_at_10": 0.9,
+                    "doc_recall_at_20": 0.9764,
+                    "cross_tenant_or_acl_leaks": 0,
+                }
+            },
+            "official_eval": {
+                "count": 160,
+                "overall_score": 0.68125,
+                "correctness": 0.7,
+                "completeness": 0.68125,
+                "doc_recall": 0.429861,
+                "invalid_extra_docs_avg": 0.425,
+            },
+            "official_eval_compact": {
+                "count": 160,
+                "overall_score": 0.7,
+                "correctness": 0.7,
+                "completeness": 0.70625,
+                "doc_recall": 0.429861,
+                "invalid_extra_docs_avg": 0.425,
+            },
+        },
+        run_tag="v131_post138_blind_mh160",
+        reports_dir=tmp_path,
+        ledger_dir=ledger_dir,
+    )
+    entries = load_ledger_entries(ledger_dir / "multihop_rag.jsonl")
+    assert len(entries) == 2
+    for e in entries:
+        assert e.split_id == "mh_160_blind"
+        assert e.is_blind_holdout is True
+        assert e.total_queries == 160
+        assert e.correctness == pytest.approx(0.7)
+        assert e.completeness in (pytest.approx(0.68125), pytest.approx(0.70625))
