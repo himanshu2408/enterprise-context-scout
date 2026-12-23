@@ -338,6 +338,7 @@ def _verify_mlx_fast_embedder_non_apple_contract_and_pooling() -> None:
 
     clear_mlx_fast_embedder_caches()
     with (
+        patch.dict(sys.modules, {"mlx": None, "mlx.core": None, "mlx_lm": None}),
         patch.object(mfe_mod, "is_apple_silicon_mlx_embedding_available", return_value=False),
         pytest.raises(RuntimeError, match="requires Apple Silicon macOS"),
     ):

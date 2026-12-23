@@ -29,12 +29,17 @@ _MLX_EMBED_LOCK: Final[threading.Lock] = threading.Lock()
 _MLX_MODEL_CACHE: dict[str, tuple[Any, Any]] = {}
 
 
+def _has_module_spec(mod_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
 def is_apple_silicon_mlx_embedding_available() -> bool:
     """Returns True on Apple Silicon macOS when mlx, mlx_lm, and transformers are importable."""
     ok_plat = platform.system() == "Darwin" and platform.machine() == "arm64"
-    return ok_plat and all(
-        importlib.util.find_spec(mod) is not None for mod in ("mlx", "mlx_lm", "transformers")
-    )
+    return ok_plat and all(_has_module_spec(mod) for mod in ("mlx", "mlx_lm", "transformers"))
 
 
 def clear_mlx_fast_embedder_caches() -> None:
@@ -220,7 +225,6 @@ class MLXFastEmbedder:
             prepared.append(cleaned)
 
         eff_bs = max(1, min(int(batch_size or self._batch_size), 32))
-        import mlx.core as mx
 
         with (
             GPUMutualExclusionLock(timeout_seconds=120.0, poll_interval=0.01),
@@ -231,6 +235,14 @@ class MLXFastEmbedder:
                 cached = _load_mlx_qwen3_embedding_model(self._model_id)
                 _MLX_MODEL_CACHE[self._model_id] = cached
             model, tokenizer = cached
+
+            try:
+                import mlx.core as mx
+            except ImportError as exc:
+                raise RuntimeError(
+                    "MLXFastEmbedder requires Apple Silicon macOS with "
+                    "mlx, mlx_lm, and transformers."
+                ) from exc
 
             if hasattr(mx, "set_cache_limit"):
                 mx.set_cache_limit(_MLX_CACHE_CAP_BYTES)
