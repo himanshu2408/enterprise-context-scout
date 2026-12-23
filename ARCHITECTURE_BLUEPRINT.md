@@ -1,8 +1,8 @@
-# Enterprise Context Scout (`v1.1.1`)
+# Enterprise Context Scout (`v1.2.0`)
 ## Principal Architecture Blueprint, Trade-Off Defense & Implementation Specification
 
 **Project Repository:** `enterprise-context-scout`  
-**Release Version:** `1.1.1` (`v1.1.1 GA` + post-GA scale & agentic hardening, Apache-2.0)  
+**Release Version:** `1.2.0` (`v1.2.0 GA` + V3 whole-doc hybrid retrieval & scale hardening, Apache-2.0)  
 **Last Updated:** 2026-12-23  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
 **Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `google/embeddinggemma-2`, `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
