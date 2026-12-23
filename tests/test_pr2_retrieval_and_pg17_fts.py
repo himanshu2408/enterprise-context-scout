@@ -216,12 +216,12 @@ def test_ecs_279_gpu_lock_serialization_max_len_qwen3_and_mps_device(
     assert len(scores) == 1 and scores[0] > 0.7
     assert seen_pairs[0][1].endswith(QWEN3_ASSISTANT_THINK_SUFFIX)
 
-    # Multi-batch score_pairs releases GPU lock between 32-item chunks to prevent starvation.
+    # Multi-batch score_pairs releases GPU lock between 16-item MPS chunks to prevent starvation.
     locked_calls.clear()
     fake_model.device = "mps"
     scores_40 = provider.score_pairs("which ticket?", [f"doc {i}" for i in range(40)])
     assert len(scores_40) == 40
-    assert locked_calls == ["enter", "exit", "enter", "exit"]
+    assert locked_calls == ["enter", "exit", "enter", "exit", "enter", "exit"]
 
     # Even with CONTEXT_SCOUT_USE_LIVE_MLX=1, MPS is allowed because GPU lock guards it.
     monkeypatch.delenv("SCOUT_EMBEDDING_DEVICE", raising=False)

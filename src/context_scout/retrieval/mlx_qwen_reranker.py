@@ -28,7 +28,7 @@ DEFAULT_STAGE2_TOP_N: Final[int] = 36
 DEFAULT_STAGE2_MAX_LENGTH: Final[int] = 1024
 DEFAULT_STAGE2_BLEND_WEIGHT: Final[float] = 0.65
 DEFAULT_LOCKED_WINNER_STAGE2_MODEL: Final[str | None] = None
-_CACHE_CAP: Final[int] = 256 * 1024 * 1024
+_CACHE_CAP: Final[int] = 4 * 1024 * 1024 * 1024
 
 
 def is_apple_silicon_mlx_available() -> bool:
@@ -76,7 +76,7 @@ class MLXQwen3CausalRerankerProvider(_BaseRerankMixin):
         *,
         model_id: str = DEFAULT_MLX_QWEN3_RERANKER_MODEL,
         max_length: int = DEFAULT_STAGE2_MAX_LENGTH,
-        batch_size: int = 8,
+        batch_size: int = 16,
         instruction: str | None = None,
         local_weights_dir: str | Path | None = None,
     ) -> None:
@@ -203,19 +203,15 @@ class TwoStageCascadeRerankerProvider(_BaseRerankMixin):
         return "mlx-cascade"
 
     def _merge_group(
-        self, g_idx: Sequence[int], s1: Sequence[float], s2: dict[int, float]
+        self,
+        g_idx: Sequence[int],
+        s1: Sequence[float],
+        s2: dict[int, float],
+        *,
+        top_n: int | None = None,
     ) -> dict[int, float]:
-        w2, w1 = self.stage2_weight, 1.0 - self.stage2_weight
-        top_g = sorted(g_idx, key=lambda i: (-s1[i], i))[: self.stage2_top_n]
-        top_set = set(top_g)
-        out = {i: round(max(0.0, min(1.0, w2 * s2[i] + w1 * float(s1[i]))), 6) for i in top_g}
-        tail = [i for i in g_idx if i not in top_set]
-        if tail and out:
-            tail_cap = max(0.0, min(out.values()) - 1e-4)
-            denom = max(max(float(s1[i]) for i in tail), 1e-6)
-            for i in tail:
-                out[i] = round(min(float(s1[i]), tail_cap * (float(s1[i]) / denom)), 6)
-        return out
+        eff_n = self.stage2_top_n if top_n is None else max(1, int(top_n))
+        return _s1.merge_cascade_group(g_idx, s1, s2, stage2_weight=self.stage2_weight, eff_n=eff_n)
 
     def score_pair_tuples(self, pairs: Sequence[tuple[str, str]]) -> list[float]:
         items = [(str(q), str(d)) for q, d in pairs]
@@ -227,13 +223,18 @@ class TwoStageCascadeRerankerProvider(_BaseRerankMixin):
         groups: dict[str, list[int]] = {}
         for idx, (q, _) in enumerate(items):
             groups.setdefault(q, []).append(idx)
-        top_n = self.stage2_top_n
-        sel = [i for g in groups.values() for i in sorted(g, key=lambda x: (-s1[x], x))[:top_n]]
+        n_groups = max(1, len(groups))
+        per_group_n = (
+            self.stage2_top_n if n_groups == 1 else max(6, min(12, self.stage2_top_n // n_groups))
+        )
+        sel = [
+            i for g in groups.values() for i in sorted(g, key=lambda x: (-s1[x], x))[:per_group_n]
+        ]
         s2_by_idx = dict(
             zip(sel, _score_tuples_via(self.stage2, [items[i] for i in sel]), strict=True)
         )
         out = [0.0] * len(items)
         for g in groups.values():
-            for idx, sc in self._merge_group(g, s1, s2_by_idx).items():
+            for idx, sc in self._merge_group(g, s1, s2_by_idx, top_n=per_group_n).items():
                 out[idx] = sc
         return out

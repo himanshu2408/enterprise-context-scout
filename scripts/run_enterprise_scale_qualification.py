@@ -257,6 +257,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional verdict tag (e.g. BASELINE, PROMOTED, PASS_GATE, HOLD_GATE, REJECTED)",
     )
+    parser.add_argument(
+        "--categories",
+        default=None,
+        help="Optional comma-separated category filter (e.g. semantic,project_related)",
+    )
+    parser.add_argument(
+        "--question-ids",
+        default=None,
+        help="Optional comma-separated question IDs filter (e.g. qst_0001,qst_0002)",
+    )
+    parser.add_argument(
+        "--canary-regression-check",
+        action="store_true",
+        help="Permit sealed Test-350 / MH-160 canary regression run after Dev gates pass",
+    )
     args = parser.parse_args(argv)
     if args.base_model_id:
         os.environ["SCOUT_BENCH_BASE_MODEL_ID"] = str(args.base_model_id).strip()
@@ -333,6 +348,9 @@ def main(argv: list[str] | None = None) -> int:
             use_agentic_retriever=args.use_agentic_retriever or args.agentic_llm,
             use_agentic_llm=args.agentic_llm,
             run_tag=args.run_tag,
+            categories=args.categories,
+            question_ids=args.question_ids,
+            canary_regression_check=args.canary_regression_check,
         )
     if args.stage == "eval-layer-b" or (args.stage == "run-all" and args.with_layer_b):
         out["layer_b"] = run_layer_b_live_eval(
@@ -346,6 +364,9 @@ def main(argv: list[str] | None = None) -> int:
             lora_adapter_path=args.lora_adapter_path,
             reuse_layer_a_cache=args.reuse_layer_a_cache or bool(args.layer_a_cache_tag),
             layer_a_cache_tag=args.layer_a_cache_tag,
+            categories=args.categories,
+            question_ids=args.question_ids,
+            canary_regression_check=args.canary_regression_check,
         )
     if args.stage == "eval-multihop":
         out["multihop"] = run_multihop_external_eval(
@@ -361,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
             run_layer_b=not args.layer_a_only,
             lora_adapter_path=args.lora_adapter_path,
             base_model_id=args.base_model_id,
+            canary_regression_check=args.canary_regression_check,
         )
     if args.stage == "distill-train":
         out["distill_train"] = {"status": "ready", "note": "Run against TENANT_TRAIN_CORPUS only"}

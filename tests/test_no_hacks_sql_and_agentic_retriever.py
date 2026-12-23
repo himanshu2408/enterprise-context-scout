@@ -822,7 +822,8 @@ def test_doc_window_targets_matched_ordinal_and_telemetry_flags_failures(
     assert res_fail.reranker_failures >= 1
     warning_msgs = " ".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
     assert "hop1_planner" in warning_msgs
-    assert "hop1_gap_check" in warning_msgs
+    # M0b replaced hop1_gap_check with granularity_assessment in confidence-gated mode.
+    assert "granularity_assessment" in warning_msgs
     assert "reranker failed" in warning_msgs
 
 

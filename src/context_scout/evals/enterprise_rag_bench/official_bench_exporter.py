@@ -31,16 +31,19 @@ DEEPSEEK_PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
 }
 JudgeRubric = Literal["compact", "onyx_2stage"]
 JudgeProvider = Literal["mlx", "deepseek"]
-JUDGE_CACHE_VERSION = "v2"
+JUDGE_CACHE_VERSION = "v3"
 DEFAULT_JUDGE_MAX_TOKENS = 512
-DEFAULT_STAGE_MAX_TOKENS = 96
-DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT = 8000
+DEFAULT_STAGE_MAX_TOKENS = 192
+DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT = 24000
 DEFAULT_MAX_JUDGE_USD = 1.40
 ABSTENTION_ANSWER_TEXT = (
     "I could not find sufficient information in the available documents to answer this question."
 )
 _PURE_NULL_GOLD_VALUES = frozenset({"", "insufficient information", "none", "null", "n/a"})
-_INLINE_CITATION_TAG_RE = re.compile(r"\s*\[(?:chunk_id|doc_id)\s*=\s*[^\]]+\]", re.IGNORECASE)
+_INLINE_CITATION_TAG_RE = re.compile(
+    r"\s*(?:\[(?:chunk_id|doc_id)\s*=\s*[^\]]+\]|\[(?:[CD]\d+|dsid_[a-f0-9]{20,32})\]|\bdsid_[a-f0-9]{20,32}\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -119,7 +122,7 @@ def export_stage0_answers_from_generations(
         rows.append(
             {
                 "question_id": rec["query_id"],
-                "answer": rec.get("answer_excerpt", ""),
+                "answer": rec.get("answer") or rec.get("answer_excerpt") or "",
                 "document_ids": rec.get("cited_doc_ids") or [],
                 "abstained": bool(rec.get("abstained", False)),
             }
@@ -234,6 +237,30 @@ def _is_explicit_insufficient_info(answer: str) -> bool:
     return any(m in low for m in markers) and len(low) <= 280
 
 
+_ONYX_WHOLISTIC_RULES = (
+    "Use the following metrics for evaluating the answer:\n"
+    "- The candidate answer must provide loosely the same information as the gold answer. "
+    "The core aspects directly asked by the query must be addressed in the candidate answer "
+    "and they must not conflict with the gold answer.\n"
+    "- If there are any specific quantities mentioned in both answers, they must match.\n"
+    "- The candidate answer is not required to contain all of the same details as the "
+    "gold answer.\n"
+    "- The candidate answer must address the key parts of the query, if it is missing anything "
+    "critical to the question, it is misaligned.\n"
+    "- The candidate answer may contain more details, richer information, or other helpful "
+    "relevant information than the gold answer, this is ok.\n"
+    "- The candidate answer may offer up additional loosely related information that adds to the "
+    "context of the answer, this is ok as long as it does not lead the user to an incorrect "
+    "conclusion (compared to the gold answer).\n"
+    "- Do not penalize the candidate answer for stylistic differences. If the candidate answer "
+    "offers follow up questions, asks additional clarifications to the user, or offers "
+    "additional context, this is ok as long as it contains the necessary information to "
+    "answer the question.\n\n"
+    "There is a separate check for answer completeness, this is not in scope for this evaluation. "
+    "However, if there are core parts of the question being left out, this is misaligned.\n"
+)
+
+
 def _build_holistic_rubric_rule(expected_abstain: bool) -> str:
     if expected_abstain:
         return (
@@ -244,11 +271,51 @@ def _build_holistic_rubric_rule(expected_abstain: bool) -> str:
             "unavailable without fabricating it; set 'correct': 0 if it fabricates the missing "
             "information or fails to clearly acknowledge that it is missing.\n"
         )
-    return (
-        "2. 'correct': 1 if Candidate Answer accurately answers the Question in alignment "
-        "with Gold Answer without contradicting key facts; 0 if wrong, hallucinated, or "
-        "falsely abstains.\n"
-    )
+    return _ONYX_WHOLISTIC_RULES
+
+
+def _parse_correct_flag(parsed: Mapping[str, Any]) -> int | None:
+    """Parses 'correct' (0|1|bool) or Onyx 'aligned' ('yes'|'no'), ignoring optional 'reason'."""
+    if "correct" in parsed and parsed.get("correct") is not None:
+        raw = parsed["correct"]
+        if isinstance(raw, bool):
+            return 1 if raw else 0
+        if isinstance(raw, str):
+            low = raw.strip().lower()
+            if low in {"1", "yes", "true"}:
+                return 1
+            if low in {"0", "no", "false"}:
+                return 0
+        try:
+            return 1 if int(raw) == 1 else 0
+        except (TypeError, ValueError):
+            return None
+    if "aligned" in parsed and isinstance(parsed.get("aligned"), str):
+        low = str(parsed["aligned"]).strip().lower()
+        if re.search(r"\byes\b", low):
+            return 1
+        if re.search(r"\bno\b", low):
+            return 0
+    return None
+
+
+def _parse_supported_flag(parsed: Mapping[str, Any]) -> bool | None:
+    """Parses 'supported' (0|1|bool|'yes'|'no') with backward compatibility."""
+    raw = parsed.get("supported")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"1", "yes", "true"}:
+            return True
+        if low in {"0", "no", "false"}:
+            return False
+    try:
+        return int(raw) == 1
+    except (TypeError, ValueError):
+        return None
 
 
 def _build_compact_prompt(
@@ -262,25 +329,34 @@ def _build_compact_prompt(
         f"Required Answer Facts:\n{facts_block}\n\n"
         f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
         "Evaluate strictly:\n"
-        "1. 'supported_fact_indices': list of 1-based integer indices from Required Answer "
-        "Facts clearly supported by Candidate Answer. IMPORTANT: for any negative-constraint "
-        "fact (e.g. 'The answer must not attribute...', 'must not state...', 'should not "
-        "confuse...'), mark its index as supported if the Candidate Answer obeys the "
-        "constraint (does NOT make the forbidden claim or attribution).\n"
+        "1. 'reason': concise (max 1 sentence) explanation of why the Candidate Answer is "
+        "aligned or misaligned with the Gold Answer.\n"
+        "2. 'supported_fact_indices': list of 1-based integer indices from Required Answer "
+        "Facts clearly supported by Candidate Answer. The Candidate Answer may contain more "
+        "details or richer information as long as it does not contradict the fact. "
+        "IMPORTANT: for any negative-constraint fact (e.g. 'The answer must not attribute...', "
+        "'must not state...', 'should not confuse...', 'The answer must not say...'), mark its "
+        "index as supported if the Candidate Answer obeys the constraint or mentions the "
+        "statement with caveats or qualifications.\n"
         f"{rubric_rule_2}"
-        'Return ONLY JSON: {"supported_fact_indices": [1, ...], "correct": 0 or 1}'
+        'Return ONLY JSON in this field order: {"reason": "1 sentence explanation", '
+        '"supported_fact_indices": [1, ...], "correct": 0 or 1}'
     )
 
 
 def _build_onyx_correctness_prompt(question: OfficialEvalQuestion, candidate_answer: str) -> str:
     rule = _build_holistic_rubric_rule(question.expected_abstain)
     return (
-        f"Question: {question.question}\n"
-        f"Gold Answer: {question.gold_answer}\n\n"
-        f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
-        "Evaluate holistic answer correctness strictly:\n"
-        f"{rule}"
-        'Return ONLY JSON: {"correct": 0 or 1}'
+        "You are a wholistic and detail-oriented answer evaluator. Evaluate holistic answer "
+        "correctness strictly against the Gold Answer.\n"
+        f"## Query\n```\n{question.question}\n```\n\n"
+        f"## Gold Answer\n```\n{question.gold_answer}\n```\n\n"
+        "## Candidate Answer\n"
+        f"```\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n```\n\n"
+        f"{rule}\n"
+        'Output a JSON object with "reason" (max 1 sentence explanation of why the candidate '
+        'answer is aligned or misaligned with the gold answer) BEFORE "correct" (0 or 1).\n'
+        'Return ONLY JSON: {"reason": "1 sentence explanation", "correct": 0 or 1}'
     )
 
 
@@ -289,14 +365,19 @@ def _build_onyx_single_fact_prompt(
     candidate_answer: str,
     fact: str,
 ) -> str:
+    _ = question
     return (
-        f"Question: {question.question}\n"
-        f"Required Fact: {fact}\n\n"
-        f"Candidate Answer:\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n\n"
-        "Determine whether the Candidate Answer clearly supports this Required Fact.\n"
-        "IMPORTANT: if the Required Fact is a negative constraint (e.g. 'must not attribute...', "
-        "'must not state...', 'should not confuse...'), return 1 if the Candidate Answer obeys "
-        "the constraint (does NOT make the forbidden claim or attribution), else 0.\n"
+        "You are an answer validator. Given an answer and a statement, determine if the answer "
+        "is consistent with and contains the information in the statement. The answer may contain "
+        "more details or richer information than the statement but as long as it does not "
+        "contradict the statement, this is valid. If there are negative statements such as "
+        '"The answer must not say...", it is valid if the answer mentions the statement with '
+        "caveats or qualifications. It is valid if additional context is shared for completeness "
+        "however hallucinations are not allowed.\n\n"
+        "## Answer\n"
+        f"```\n{candidate_answer[:DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT]}\n```\n\n"
+        "## Statement\n"
+        f"```\nRequired Fact: {fact}\n```\n\n"
         'Return ONLY JSON: {"supported": 0 or 1}'
     )
 
@@ -307,10 +388,8 @@ def _parse_compact_payload(
 ) -> tuple[int, float, int, bool]:
     if parsed is None:
         return 0, 0.0, 0, False
-    try:
-        correct = 1 if int(parsed.get("correct", 0)) == 1 else 0
-    except (TypeError, ValueError):
-        correct = 0
+    parsed_correct = _parse_correct_flag(parsed)
+    correct = parsed_correct if parsed_correct is not None else 0
     raw_indices = parsed.get("supported_fact_indices") or []
     valid_idxs: set[int] = set()
     if isinstance(raw_indices, list):
@@ -429,10 +508,10 @@ class _BaseCrossFamilyJudge:
             )
             if corr_parsed is None:
                 return 0, 0.0, 0
-            try:
-                correct = 1 if int(corr_parsed.get("correct", 0)) == 1 else 0
-            except (TypeError, ValueError):
+            parsed_correct = _parse_correct_flag(corr_parsed)
+            if parsed_correct is None:
                 return 0, 0.0, 0
+            correct = parsed_correct
             supported_cnt = 0
             all_parsed = True
             for fact in facts:
@@ -443,10 +522,8 @@ class _BaseCrossFamilyJudge:
                 if f_parsed is None:
                     all_parsed = False
                     continue
-                try:
-                    raw_sup = f_parsed.get("supported", 0)
-                    is_sup = raw_sup is True or int(raw_sup) == 1
-                except (TypeError, ValueError):
+                is_sup = _parse_supported_flag(f_parsed)
+                if is_sup is None:
                     all_parsed = False
                     continue
                 if is_sup:

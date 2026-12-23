@@ -3,10 +3,10 @@
 
 **Project Repository:** `enterprise-context-scout`  
 **Release Version:** `1.1.1` (`v1.1.1 GA` + post-GA scale & agentic hardening, Apache-2.0)  
-**Last Updated:** 2026-12-11  
+**Last Updated:** 2026-12-23  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
 **Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `google/embeddinggemma-2`, `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
-**Core Runtime Stack:** Python `3.12+`, FastAPI + SSE, `google-adk`, stateless Streamable HTTP MCP (`2026-07-28`), PostgreSQL 17 (`23/23` tables `FORCE ROW LEVEL SECURITY` + `pgvector` `halfvec(D)` + `pg_trgm` + FTS), Zoekt RE2, Redis, Air-Gapped React/TypeScript Workbench (`web-ui/`).
+**Core Runtime Stack:** Python `3.12+`, FastAPI + SSE, `google-adk`, stateless Streamable HTTP MCP (`2026-07-28`), PostgreSQL 17 (`30/30` tables `FORCE ROW LEVEL SECURITY` + `pgvector` `halfvec(D)` + `pg_trgm` + FTS), Zoekt RE2, Redis, Air-Gapped React/TypeScript Workbench (`web-ui/`).
 
 ---
 
@@ -28,7 +28,7 @@ Enterprise Context Scout decouples **local `$0` context discovery, ACL enforceme
 | **Local / VPC Scout Inference** | `google/gemma-4-26B-A4B-it` (MoE, `3.8B` active) via `vLLM`/`SGLang` or 4-bit `mlx-lm` | `Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite` (`config/model_registry.yaml`) |
 | **Embeddings (Blue/Green `halfvec(D)`)** | `google/embeddinggemma-2` (`768d`) | `BAAI/bge-m3` (`1024d`), `Qwen3-Embedding` (`1024d`/`2560d`), Vertex AI embeddings via zero-downtime `embedding_spaces` |
 | **Input & Content Guardrails** | Deterministic WHATWG HTML5 $O(n)$ + `SecretRedactor` + `google/shieldgemma-2-2b-it` | Google Cloud Model Armor, `Prompt-Guard-2`, `Qwen3Guard`, `Granite-Guardian` via `GuardrailProviderSPI` |
-| **Storage Kernel & ACL Isolation** | PostgreSQL 17 (`23/23` `FORCE RLS`, `NOBYPASSRLS`) + Zoekt RE2 + Redis | Cloud SQL PG17 (Private Service Connect + IAM Auth) / AlloyDB + Memorystore + CMEK GCS (`gs://`) or S3 (`s3://`) |
+| **Storage Kernel & ACL Isolation** | PostgreSQL 17 (`30/30` `FORCE RLS`, `NOBYPASSRLS`) + Zoekt RE2 + Redis | Cloud SQL PG17 (Private Service Connect + IAM Auth) / AlloyDB + Memorystore + CMEK GCS (`gs://`) or S3 (`s3://`) |
 | **Zero-Trust Edge & Health** | Nginx air-gapped SPA proxy (`proxy_pass $scout_api_upstream;` for `/api/`, `/mcp/`, `/.well-known/*`) | Split `/api/v1/health/live` + `/api/v1/health/ready`, Cloud IAP (`ES256`), Cloud Armor WAF |
 | **Optional Cloud Handoff** | Disabled by default (`allow_external_cloud_egress: false`) | Opt-in keyless Vertex AI ADC (`vertexai=True`) with YAML-governed tiers (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `config/model_pricing.yaml`) or approved IDE/MCP export—never host RCE (`OWASP ASI05`) |
 
@@ -54,7 +54,7 @@ flowchart TD
         G2["Graph 2: PreFlightValidator + ClaimVerifier + $0 Local Bounce-Back"]
     end
 
-    subgraph Retrieval["3. 5-Pillar Retrieval Engine (PostgreSQL 17 23/23 FORCE RLS)"]
+    subgraph Retrieval["3. 5-Pillar & V3 Whole-Doc Retrieval Engine (PostgreSQL 17 30/30 FORCE RLS)"]
         direction LR
         P1["Pillar 1: Zoekt RE2 + CoW MR Overlays\n(ref_snapshots, overlay_file_deltas)"]
         P2["Pillar 2: 15-Plugin Tree-sitter & SCIP\n+ Cross-Boundary Contracts + CODEOWNERS"]
@@ -111,13 +111,13 @@ flowchart LR
 
 ---
 
-## 3. PostgreSQL 17 Schema (`23/23` Tables, Alembic `0001`–`0030`)
+## 3. PostgreSQL 17 Schema (`30/30` Tables, Alembic `0001`–`0037`)
 
-All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0030_m8_leakproof_arrayoverlap.py`, head `0030_m8_leakproof_arrayoverlap`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `29` forward revisions `0002`–`0030`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`. Revisions `0025`–`0030` add `chunk_ordinal`/`is_low_signal`, nullable float32 `embedding`, `LEAKPROOF` `ts_match_vq`/`ts_match_qv`/`to_tsvector`/`textcat`/`arrayoverlap` for RLS-safe GIN index pushdown, concurrent `idx_doc_chunks_natural_lookup (tenant_id, domain_id, doc_id, chunk_ordinal)`, `idx_doc_chunks_title_fts`, `idx_doc_chunks_source_type`, and validated `chk_doc_chunks_nonzero_vec`.
+All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0037_v3_doc_documents_conc_idx.py`, head `0037_v3_doc_documents_conc_idx`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `36` forward revisions `0002`–`0037`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`. Revisions `0025`–`0030` add `chunk_ordinal`/`is_low_signal`, nullable float32 `embedding`, `LEAKPROOF` `ts_match_vq`/`ts_match_qv`/`to_tsvector`/`textcat`/`arrayoverlap` for RLS-safe GIN index pushdown, concurrent `idx_doc_chunks_natural_lookup (tenant_id, domain_id, doc_id, chunk_ordinal)`, `idx_doc_chunks_title_fts`, `idx_doc_chunks_source_type`, and validated `chk_doc_chunks_nonzero_vec`; revisions `0031`–`0035` add lexical BM25 and summary/entity graph tables; revisions `0036`–`0037` add generic `doc_documents_v3` whole-document storage with `body_fts` and concurrent GIN/BTREE indexes.
 
-### 3.1 Complete 23-Table Inventory (`ENABLE` + `FORCE ROW LEVEL SECURITY`)
+### 3.1 Complete 30-Table Inventory (`ENABLE` + `FORCE ROW LEVEL SECURITY`)
 
-| Domain Group | Tables (`tenant_id UUID NOT NULL` + `FORCE RLS` on 23/23) | Alembic Origin |
+| Domain Group | Tables (`tenant_id UUID NOT NULL` + `FORCE RLS` on 30/30) | Alembic Origin |
 |---|---|---|
 | **Domain & Model Registry (3)** | `domain_packs`, `domain_sync_manifests`, `model_artifacts` | `0001`, `0002`, `0018`–`0020` |
 | **Code Graph & Overlays (7)** | `repositories`, `repo_commits`, `code_files`, `ast_symbols`, `ast_edges`, `ref_snapshots`, `overlay_file_deltas` | `0001`, `0007`–`0010` |
@@ -126,6 +126,8 @@ All database DDL is managed via Alembic (`src/context_scout/db/migrations/versio
 | **Sync & Worker Queues (3)** | `indexing_queue`, `indexing_dead_letter`, `connector_sync_watermarks` | `0001`, `0011`–`0014`, `0024` |
 | **Sessions & Telemetry (2)** | `scout_sessions`, `execution_telemetry` | `0001`, `0015`–`0017` |
 | **Zero-Trust Audit & SCIM (3)** | `audit_events` (WORM hash-chained), `scim_users`, `scim_groups` | `0021`–`0024` |
+| **Lexical & Summary/Entity Graph (6)** | `doc_chunk_lexical`, `doc_term_stats`, `doc_corpus_stats`, `doc_summaries`, `doc_entities`, `doc_edges` | `0031`–`0035` |
+| **V3 Whole-Document Store (1)** | `doc_documents_v3` | `0036`–`0037` |
 
 ### 3.2 Kernel Security Invariants (No Hardcoded Passwords)
 
@@ -227,7 +229,7 @@ Detailed control-by-control documentation lives in [`docs/SECURITY_AND_GOVERNANC
 
 - **ASI01 (Prompt Hijack):** Per-request 128-bit random XML nonces, single-pass $O(n)$ anti-ReDoS + 11-state WHATWG HTML5 scanner, NFKC/homoglyph folding, Base64/URI-entity decoding, `SecretRedactor`.
 - **ASI02 (Tool Misuse):** Stateless Streamable HTTP MCP (`2026-07-28`), forbidden identity argument rejection, path traversal blocking, SQL `ILIKE` escaping, client score stripping.
-- **ASI03 (Privilege Abuse):** Cloud IAP (`ES256`) / OIDC JWTs, untrusted tenant header rejection (`403`), recursive RBAC checks, PG17 `23/23` `FORCE RLS`.
+- **ASI03 (Privilege Abuse):** Cloud IAP (`ES256`) / OIDC JWTs, untrusted tenant header rejection (`403`), recursive RBAC checks, PG17 `30/30` `FORCE RLS`.
 - **ASI04 (Supply Chain):** `.safetensors`-only, `trust_remote_code=False`, Cosign verification, CycloneDX `1.6` AI-BOM.
 - **ASI05 (Zero Host Code Execution):** `0` `shell=True` calls in `src/context_scout/`; `POST /api/v1/handoff/apply` rejects `custom_patch` (`HTTP 400`); host-side `pytest` invocation and arbitrary host repository patching are strictly prohibited.
 - **ASI06 (Memory/Context Poisoning):** `AdapterRouter` `training_scope_ceiling` subset routing, `0/10` `CanaryMemorizationGate`, zero domain lock-in.
@@ -262,14 +264,15 @@ enterprise-context-scout/
 │   ├── api/                            # FastAPI SSE, IAP/OIDC/SCIM, stateless MCP HTTP, /health/{live,ready}
 │   ├── ast_engine/                     # 15-plugin Tree-sitter/SCIP (PEP 562 lazy package exports), slicer
 │   ├── connectors/                     # GitLab 18.7+, GitHub App, Confluence, Jira, air-gap bundle, 3-tier sync
-│   ├── db/                             # Alembic migrations 0001–0030, RLSConnectionManager, PG17 repositories
+│   ├── db/                             # Alembic migrations 0001–0037, RLSConnectionManager, PG17 repositories
 │   ├── evals/                          # Retrieval, citation faithfulness, 10-dim baseline ledger/probes, wiki-scale harnesses
 │   ├── ops/                            # ArtifactPurgeCoordinator (<60s) & PITR StateReconciler
+│   ├── retrieval_v3/                   # Whole-doc hybrid pool, 4-model LOGIT cascade, B3 verifier, token-routed packing
 │   ├── schemas/                        # Domain-neutral Pydantic v2 contracts
 │   ├── security/                       # OWASP ASI01–ASI10 guardrails, RBAC, IAP/OIDC, WORM audit, mutation gate
 │   ├── serving/                        # Pruned per-pod AdapterSyncSidecar (gs:// & s3://)
 │   ├── storage/                        # Keyless GCS (ADC/WIF) & S3 object stores
 │   └── tuning/                         # SpecializationCompiler, TeacherDistiller v2, PEFTRsLoRATrainer, CanaryGate
 ├── tests/                              # 109 zero-skip Python suites / 1,307 tests (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
-└── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 83 tests, WCAG 2.2 AA)
+└── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 84 tests, WCAG 2.2 AA)
 ```

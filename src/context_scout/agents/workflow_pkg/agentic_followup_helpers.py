@@ -17,8 +17,21 @@ from context_scout.agents.workflow_pkg.agentic_doc_tools import (
     QueryProbePlan,
     extract_grammatical_content_tokens,
 )
+from context_scout.agents.workflow_pkg.evidence_conditioned_escalation import (
+    WHOLE_DOC_MAX_CHUNKS,
+    run_deterministic_anchor_sql_expansion,
+)
 from context_scout.db.repos.pg_lexical_bm25 import is_pg_bm25_enabled
 from context_scout.db.schema import DocChunkRecord
+from context_scout.retrieval.coverage_select import (
+    calibrate_deferred_stage2_scores,
+    merge_stage2_with_aspect_coverage,
+)
+from context_scout.retrieval.doc_aggregation import (
+    aggregate_top3_chunk_doc_scores,
+    run_2stage_merged_doc_cascade,
+)
+from context_scout.schemas.contracts import PrincipalContext
 
 logger = logging.getLogger(__name__)
 
@@ -819,6 +832,346 @@ def resolve_stage1_max_chunks_per_doc(explicit: int | None = None) -> int:
     return 0
 
 
+def pack_round_robin_chunks(
+    *,
+    ranked_docs: Sequence[str],
+    doc_top_chunk: dict[str, DocChunkRecord],
+    doc_chunks: dict[str, list[DocChunkRecord]],
+    chunk_scores: dict[UUID, float],
+    max_chunks_total: int,
+    expanded_doc_ids: Collection[str] = (),
+    default_chunks_per_doc: int = 3,
+) -> list[DocChunkRecord]:
+    """Packs chunks round-robin across ranked_docs, then orders by chunk_ordinal per doc."""
+    budget = max(1, int(max_chunks_total))
+    expanded_set = set(expanded_doc_ids)
+    max_per_doc_cap = WHOLE_DOC_MAX_CHUNKS if expanded_set else default_chunks_per_doc
+    per_doc_ordered: dict[str, list[DocChunkRecord]] = {}
+    for did in ranked_docs:
+        cands = list({c.chunk_id: c for c in doc_chunks.get(did, [])}.values())
+        if not cands:
+            continue
+        doc_cap = WHOLE_DOC_MAX_CHUNKS if did in expanded_set else default_chunks_per_doc
+        best_c = doc_top_chunk.get(did, cands[0])
+        direct_scored = sorted(
+            (c for c in cands if c.chunk_id != best_c.chunk_id and c.chunk_id in chunk_scores),
+            key=lambda c: (
+                chunk_scores[c.chunk_id],
+                -abs(c.chunk_ordinal - best_c.chunk_ordinal),
+            ),
+            reverse=True,
+        )
+        neighbors = sorted(
+            (c for c in cands if c.chunk_id != best_c.chunk_id and c.chunk_id not in chunk_scores),
+            key=lambda c: (abs(c.chunk_ordinal - best_c.chunk_ordinal), c.chunk_ordinal),
+        )
+        ordered: list[DocChunkRecord] = [best_c]
+        for extra in [*direct_scored[:1], *neighbors, *direct_scored[1:]]:
+            if len(ordered) >= doc_cap:
+                break
+            if all(x.chunk_id != extra.chunk_id for x in ordered):
+                ordered.append(extra)
+        per_doc_ordered[did] = ordered
+
+    selected_by_doc: dict[str, list[DocChunkRecord]] = defaultdict(list)
+    total_selected = 0
+    for slot in range(max_per_doc_cap):
+        if total_selected >= budget:
+            break
+        for did in ranked_docs:
+            if total_selected >= budget:
+                break
+            doc_list = per_doc_ordered.get(did, [])
+            if slot < len(doc_list):
+                selected_by_doc[did].append(doc_list[slot])
+                total_selected += 1
+
+    final_chunks: list[DocChunkRecord] = []
+    for did in ranked_docs:
+        chosen = selected_by_doc.get(did)
+        if chosen:
+            chosen.sort(key=lambda c: (c.chunk_ordinal, str(c.chunk_id)))
+            final_chunks.extend(chosen)
+    return final_chunks
+
+
+def score_hop1_with_optional_cascade(
+    *,
+    reranker: Any | None,
+    query: str,
+    scored_chunks: Mapping[UUID, DocChunkRecord],
+    chunk_pool: Mapping[UUID, DocChunkRecord],
+    hop1_rrf: dict[UUID, float],
+    stage_doc_rankings: dict[str, list[str]],
+    score_candidates_fn: Callable[
+        [str, Sequence[DocChunkRecord], dict[UUID, float]], tuple[dict[UUID, float], bool]
+    ],
+    multi_doc: bool = False,
+    hydrate_windows_fn: Callable[[Sequence[DocChunkRecord]], None] | None = None,
+) -> tuple[dict[UUID, float], bool, dict[str, float] | None]:
+    """Runs 2-stage merged-passage cascade when stage1+stage2 exist, else single-pass."""
+    cascade_doc_scores: dict[str, float] | None = None
+    cascade_failed = False
+    if reranker is not None and hasattr(reranker, "stage1") and hasattr(reranker, "stage2"):
+        pool_by_doc: dict[str, list[DocChunkRecord]] = defaultdict(list)
+        for c in chunk_pool.values():
+            pool_by_doc[c.doc_id].append(c)
+        try:
+            cascade_out = run_2stage_merged_doc_cascade(
+                query=query,
+                stage1_chunks=list(scored_chunks.values()),
+                all_pool_chunks_by_doc=pool_by_doc,
+                rrf_by_id=hop1_rrf,
+                reranker=reranker,
+                multi_doc=multi_doc,
+                hydrate_windows_fn=hydrate_windows_fn,
+            )
+            stage_doc_rankings["stage2a"] = cascade_out.stage1_doc_ranking
+            stage_doc_rankings["stage2_mode"] = ["2stage_merged"]
+            return (
+                dict(cascade_out.chunk_scores),
+                cascade_out.rerank_failed,
+                cascade_out.stage2_doc_scores,
+            )
+        except Exception as exc:
+            cascade_failed = True
+            stage_doc_rankings["stage2_mode"] = ["single_pass_fallback"]
+            logger.warning(
+                "2-stage merged cascade failed; falling back to single-pass rerank (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+
+    ce_probs, hop1_rr_fail = score_candidates_fn(query, list(scored_chunks.values()), hop1_rrf)
+    if "stage2_mode" not in stage_doc_rankings:
+        stage_doc_rankings["stage2_mode"] = ["single_pass"]
+    s1_fn = getattr(reranker, "get_last_stage1_scores", None)
+    s1_raw = s1_fn() if callable(s1_fn) else None
+    if isinstance(s1_raw, Mapping) and s1_raw:
+        s1_cid_map = {cid: float(s1_raw[str(cid)]) for cid in scored_chunks if str(cid) in s1_raw}
+    else:
+        s1_cid_map = ce_probs
+    top3_aggs = aggregate_top3_chunk_doc_scores(list(scored_chunks.values()), s1_cid_map)
+    stage_doc_rankings["stage2a"] = [
+        a.doc_id
+        for a in sorted(
+            top3_aggs.values(),
+            key=lambda a: (a.z_score, a.raw_score, a.max_chunk_score),
+            reverse=True,
+        )
+    ]
+    return ce_probs, (hop1_rr_fail or cascade_failed), cascade_doc_scores
+
+
+def run_hop1_anchor_sql_hook(
+    *,
+    repo: Any,
+    principal: PrincipalContext,
+    domain_id: str,
+    full_query: str,
+    top_docs: Sequence[str],
+    cur_top_map: Mapping[str, DocChunkRecord],
+    chunk_pool: dict[UUID, DocChunkRecord],
+    cos_by_id: Mapping[UUID, float],
+    fts_rank_by_id: dict[UUID, int],
+    scored_chunks: dict[UUID, DocChunkRecord],
+    ce_probs: dict[UUID, float],
+    seen_chunk_ids: set[UUID],
+    cross_refs_followed: list[str],
+    hop_discovered_docs: list[str],
+    hop1_doc_set: Collection[str],
+    score_candidates_fn: Callable[
+        [str, Sequence[DocChunkRecord], dict[UUID, float]], tuple[dict[UUID, float], bool]
+    ],
+) -> tuple[bool, int]:
+    """Runs deterministic $0 Hop-1 anchor ticket/title SQL expansion and symmetric scoring."""
+    top_anchors = [cur_top_map[d] for d in top_docs[:5] if d in cur_top_map]
+    discovered, followed = run_deterministic_anchor_sql_expansion(
+        repo=repo,
+        principal=principal,
+        domain_id=domain_id,
+        top_anchors=top_anchors,
+        chunk_pool=chunk_pool,
+        max_anchors=5,
+    )
+    if followed:
+        cross_refs_followed.extend(followed)
+    if not discovered:
+        return False, 0
+
+    new_chunks: list[DocChunkRecord] = []
+    for idx, ch in enumerate(discovered, start=1):
+        chunk_pool[ch.chunk_id] = ch
+        prev = fts_rank_by_id.get(ch.chunk_id, -1)
+        fts_rank_by_id[ch.chunk_id] = idx if prev <= 0 else min(prev, idx)
+        if ch.chunk_id not in ce_probs:
+            new_chunks.append(ch)
+    if not new_chunks:
+        return False, 0
+
+    rrf_now = compute_pool_stage1_scores(list(chunk_pool.values()), cos_by_id, fts_rank_by_id)
+    new_ce, failed = score_candidates_fn(full_query, new_chunks, rrf_now)
+    for ch in new_chunks:
+        seen_chunk_ids.add(ch.chunk_id)
+        scored_chunks[ch.chunk_id] = ch
+        ce_probs[ch.chunk_id] = new_ce.get(ch.chunk_id, 0.0)
+        if ch.doc_id not in hop1_doc_set and ch.doc_id not in hop_discovered_docs:
+            hop_discovered_docs.append(ch.doc_id)
+    return True, (1 if failed else 0)
+
+
+def finalize_ranked_docs_with_coverage(
+    *,
+    scored_chunks: Mapping[UUID, DocChunkRecord],
+    ce_probs: Mapping[UUID, float],
+    final_rrf: Mapping[UUID, float],
+    aspect_chunk_scores: Mapping[str, Mapping[UUID, float]],
+    chunk_pool: Mapping[UUID, DocChunkRecord],
+    cascade_doc_scores: Mapping[str, float] | None = None,
+    multi_doc: bool = False,
+) -> tuple[dict[UUID, float], dict[str, float], dict[str, DocChunkRecord], list[str]]:
+    """Computes symmetric chunk/doc scores and merges per-aspect lists via xQuAD/MMR."""
+    chunk_cal_scores: dict[UUID, float] = {}
+    doc_scores_all: dict[str, float] = {}
+    doc_top_chunk: dict[str, DocChunkRecord] = {}
+    chunk_to_doc: dict[UUID, str] = {}
+
+    for cid, ch in scored_chunks.items():
+        chunk_to_doc[cid] = ch.doc_id
+        cal = round(
+            max(0.0, min(1.0, 0.85 * ce_probs.get(cid, 0.0) + 0.15 * final_rrf.get(cid, 0.0))),
+            6,
+        )
+        chunk_cal_scores[cid] = cal
+        if ch.doc_id not in doc_scores_all or cal > doc_scores_all[ch.doc_id]:
+            doc_scores_all[ch.doc_id] = cal
+            doc_top_chunk[ch.doc_id] = ch
+
+    if cascade_doc_scores:
+        for did, sc in cascade_doc_scores.items():
+            if did in doc_scores_all:
+                doc_scores_all[did] = round(max(0.0, min(1.0, float(sc))), 6)
+
+    if aspect_chunk_scores or cascade_doc_scores:
+        ordered_docs, merged_scores = merge_stage2_with_aspect_coverage(
+            doc_scores_all,
+            aspect_chunk_scores,
+            chunk_to_doc,
+            chunk_pool,
+            cascade_active=bool(cascade_doc_scores),
+            multi_doc=multi_doc,
+        )
+        return chunk_cal_scores, merged_scores, doc_top_chunk, ordered_docs
+
+    ordered_docs = sorted(doc_scores_all, key=lambda d: doc_scores_all[d], reverse=True)
+    return chunk_cal_scores, doc_scores_all, doc_top_chunk, ordered_docs
+
+
+def score_hop1_stage1_for_deferred_cascade(
+    *,
+    reranker: Any,
+    query: str,
+    scored_chunks: Mapping[UUID, DocChunkRecord],
+    hop1_rrf: dict[UUID, float],
+    stage_doc_rankings: dict[str, list[str]],
+    score_candidates_fn: Callable[
+        [str, Sequence[DocChunkRecord], dict[UUID, float]], tuple[dict[UUID, float], bool]
+    ],
+) -> tuple[dict[UUID, float], bool]:
+    """Runs fast Stage-1 ModernBERT only on Hop-1, deferring Stage-2 Qwen3-4B to finalize."""
+    from context_scout.retrieval import stage1_rerank_config as _s1
+
+    chunks_list = list(scored_chunks.values())
+    if not chunks_list:
+        stage_doc_rankings["stage2a"], stage_doc_rankings["stage2_mode"] = [], ["deferred_stage1"]
+        return {}, False
+    try:
+        pairs = [
+            (
+                query,
+                f"{c.doc_title} | {c.section_heading}\n{c.contextual_header}\n"
+                f"{c.verbatim_content[:2400]}".strip(),
+            )
+            for c in chunks_list
+        ]
+        raw_scores = _s1.score_tuples_via(reranker.stage1, pairs)
+        s1_probs = {
+            c.chunk_id: round(max(0.0, min(1.0, float(sc))), 6)
+            for c, sc in zip(chunks_list, raw_scores, strict=True)
+        }
+        top3 = aggregate_top3_chunk_doc_scores(chunks_list, s1_probs)
+        s_aggs = sorted(top3.values(), key=lambda a: (a.z_score, a.raw_score), reverse=True)
+        stage_doc_rankings["stage2a"] = [a.doc_id for a in s_aggs]
+        stage_doc_rankings["stage2_mode"] = ["deferred_stage1"]
+        return s1_probs, False
+    except Exception as exc:
+        stage_doc_rankings["stage2_mode"] = ["single_pass_fallback"]
+        logger.warning(
+            "Deferred Stage-1 scoring failed; falling back (%s): %s", type(exc).__name__, exc
+        )
+        ce_probs, _ = score_candidates_fn(query, chunks_list, hop1_rrf)
+        return ce_probs, True
+
+
+def run_deferred_final_stage2_cascade(
+    *,
+    reranker: Any | None,
+    query: str,
+    scored_chunks: Mapping[UUID, DocChunkRecord],
+    chunk_pool: Mapping[UUID, DocChunkRecord],
+    final_rrf: Mapping[UUID, float],
+    ce_probs: dict[UUID, float],
+    aspect_chunk_scores: Mapping[str, Mapping[UUID, float]],
+    stage_doc_rankings: dict[str, list[str]],
+    multi_doc: bool = False,
+    hydrate_windows_fn: Callable[[Sequence[DocChunkRecord]], None] | None = None,
+) -> tuple[dict[str, float] | None, bool]:
+    """Runs Stage-2 Qwen3-4B ONCE over the unified multi-hop pool (Hop-1 + Anchor + Hop-2/3)."""
+    if (
+        reranker is None
+        or not (hasattr(reranker, "stage1") and hasattr(reranker, "stage2"))
+        or stage_doc_rankings.get("stage2_mode") == ["single_pass_fallback"]
+    ):
+        return None, False
+
+    pool_by_doc: dict[str, list[DocChunkRecord]] = defaultdict(list)
+    for c in chunk_pool.values():
+        pool_by_doc[c.doc_id].append(c)
+    aspect_doc_best: dict[str, float] = {}
+    for cmap in aspect_chunk_scores.values():
+        for cid, sc in cmap.items():
+            ch = chunk_pool.get(cid) or scored_chunks.get(cid)
+            if ch is not None:
+                aspect_doc_best[ch.doc_id] = max(aspect_doc_best.get(ch.doc_id, 0.0), float(sc))
+    hop1_s2a = stage_doc_rankings.get("stage2a", [])[:12]
+    asp_top = sorted(aspect_doc_best, key=aspect_doc_best.__getitem__, reverse=True)[:4]
+    forced_dids = list(dict.fromkeys([*hop1_s2a, *asp_top]))[:8]
+    try:
+        cascade_out = run_2stage_merged_doc_cascade(
+            query=query,
+            stage1_chunks=list(scored_chunks.values()),
+            all_pool_chunks_by_doc=pool_by_doc,
+            rrf_by_id=final_rrf,
+            reranker=reranker,
+            multi_doc=multi_doc,
+            hydrate_windows_fn=hydrate_windows_fn,
+            precomputed_s1_scores=ce_probs,
+            forced_doc_ids=forced_dids,
+        )
+        calibrate_deferred_stage2_scores(
+            scored_chunks=scored_chunks,
+            ce_probs=ce_probs,
+            aspect_chunk_scores=aspect_chunk_scores,
+            cascade_doc_scores=cascade_out.stage2_doc_scores,
+            doc_aggs=cascade_out.doc_aggs,
+        )
+        stage_doc_rankings["stage2_mode"] = ["2stage_merged"]
+        return cascade_out.stage2_doc_scores, cascade_out.rerank_failed
+    except Exception as exc:
+        logger.warning("Deferred Stage-2 cascade failed (%s): %s", type(exc).__name__, exc)
+        return None, True
+
+
 __all__ = [
     "FOLLOWUP_RERANK_POOL_CAP",
     "build_best_dense_chunk_by_doc",
@@ -832,9 +1185,15 @@ __all__ = [
     "deduplicate_hop1_pool_per_doc",
     "execute_hop1_pool_tasks",
     "fill_hop1_second_slot_pass",
+    "finalize_ranked_docs_with_coverage",
+    "pack_round_robin_chunks",
     "pick_second_hop1_chunk_with_dense_diversity",
     "resolve_stage1_fusion_mode",
     "resolve_stage1_max_chunks_per_doc",
+    "run_deferred_final_stage2_cascade",
+    "run_hop1_anchor_sql_hook",
+    "score_hop1_stage1_for_deferred_cascade",
+    "score_hop1_with_optional_cascade",
     "select_hop1_breadth_and_second_slots",
     "select_hop_chunks_for_rerank",
 ]

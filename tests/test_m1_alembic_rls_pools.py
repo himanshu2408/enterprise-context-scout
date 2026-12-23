@@ -84,6 +84,10 @@ ALL_PG_TABLES: tuple[str, ...] = (
     "doc_chunk_lexical",
     "doc_term_stats",
     "doc_corpus_stats",
+    "doc_summaries",
+    "doc_entities",
+    "doc_edges",
+    "doc_documents_v3",
 )
 
 DELETE_ORDER_PG_TABLES: tuple[str, ...] = (
@@ -105,6 +109,10 @@ DELETE_ORDER_PG_TABLES: tuple[str, ...] = (
     "doc_chunk_lexical",
     "doc_term_stats",
     "doc_corpus_stats",
+    "doc_summaries",
+    "doc_entities",
+    "doc_edges",
+    "doc_documents_v3",
     "doc_chunks",
     "execution_telemetry",
     "indexing_dead_letter",
@@ -178,6 +186,9 @@ def test_m1_squawk_zero_violations_and_idempotent_upgrade() -> None:
         "0032_m9_lexical_bm25_conc_idx",
         "0033_m9_lexical_bm25_fks",
         "0034_m9_lexical_bm25_force_rls",
+        "0035_v2_summaries_graph_rls",
+        "0036_v3_doc_documents_rls",
+        "0037_v3_doc_documents_conc_idx",
     ]
 
     scan_dirs = (
@@ -731,6 +742,53 @@ def test_m1_cross_tenant_isolation_all_pg_tables_and_shared_domain_slug(
                     """,
                     (tid, shared_domain, f"sig-{label}", scopes_a),
                 )
+                conn.execute(
+                    """
+                    INSERT INTO doc_summaries (
+                        tenant_id, domain_id, doc_id, summary_text, acl_allow_principals
+                    )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (tid, shared_domain, f"doc-{label}", f"summary {label}", scopes_a),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO doc_entities (
+                        tenant_id, domain_id, doc_id, entity_norm, entity_kind,
+                        acl_allow_principals
+                    )
+                    VALUES (%s, %s, %s, %s, 'ticket', %s)
+                    """,
+                    (tid, shared_domain, f"doc-{label}", f"ent-{label}", scopes_a),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO doc_edges (
+                        tenant_id, domain_id, src_doc_id, dst_doc_id, edge_kind,
+                        acl_allow_principals
+                    )
+                    VALUES (%s, %s, %s, %s, 'references', %s)
+                    """,
+                    (tid, shared_domain, f"doc-{label}", f"dst-{label}", scopes_a),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO doc_documents_v3 (
+                        tenant_id, domain_id, doc_id, source_type, doc_title,
+                        content, content_sha256, doc_len_tokens, allowed_scopes
+                    )
+                    VALUES (%s, %s, %s, 'enterprise_doc', %s, %s, %s, 3, %s)
+                    """,
+                    (
+                        tid,
+                        shared_domain,
+                        f"doc-{label}",
+                        f"Title {label}",
+                        f"Whole doc body for {label}",
+                        "a" * 64,
+                        scopes_a,
+                    ),
+                )
 
         for viewer_tid, other_tid, viewer_principal in (
             (tenant_a, tenant_b, principal_a),
@@ -1219,10 +1277,10 @@ def test_pr7_three_way_schema_parity_sql_alembic_dataclasses() -> None:
     from context_scout.db.migrations_runner import run_alembic_downgrade
     from context_scout.db.schema import CANONICAL_PG17_TABLES, CANONICAL_TABLE_RECORD_CLASSES
 
-    assert len(CANONICAL_PG17_TABLES) == 26
+    assert len(CANONICAL_PG17_TABLES) == 30
     assert set(CANONICAL_TABLE_RECORD_CLASSES) == CANONICAL_PG17_TABLES
 
-    create_re = re.compile(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z_]+)\b", re.IGNORECASE)
+    create_re = re.compile(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z0-9_]+)\b", re.IGNORECASE)
     sql_001 = (REPO_ROOT / "sql" / "001_init_schema.sql").read_text(encoding="utf-8")
     sql_002 = (REPO_ROOT / "sql" / "002_production_enterprise_schema.sql").read_text(
         encoding="utf-8"
@@ -1273,7 +1331,7 @@ def test_pr7_three_way_schema_parity_sql_alembic_dataclasses() -> None:
             """
             ref_rls = ref_conn.execute(rls_q).fetchall()
             tmp_rls = tmp_conn.execute(rls_q).fetchall()
-            assert len(ref_rls) == 26
+            assert len(ref_rls) == 30
             assert tmp_rls == ref_rls
             assert all(row[1] and row[2] for row in tmp_rls)
 

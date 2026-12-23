@@ -368,7 +368,7 @@ def test_ecs276_bench_db_loc_pool_flag_and_session_single_round_trip() -> None:
             )
             or []
         )
-        == 5
+        == 10
     )
 
 

@@ -111,7 +111,24 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-14 15:30Z | `tier2_cal_dev150` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 74.65% | 79.40% | 83.44% | 63.16% | 66.11% | 4911.8 | 13723.0 | 0 / 0 | `ABLATION` | Dense-primary RRF (1.0/0.55) + Hop-1 Pass2<=15/BM25>=35/dense>=150 under cap=200 |
 | 2026-12-14 15:57Z | `tier2_cal_dev150_v2` | `direct_run` | `9428080b*` · Tier-2 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 74.65% | 80.11% | 83.44% | 65.79% | 66.11% | 4891.8 | 13417.2 | 0 / 0 | `PROMOTED` | Paired Pass 2 slot1+dense_slot2 for top-15 RRF anchors + BM25>=35 + dense>=150 under cap=200 (+0.38pp R@10, +4.86pp Comp R@10, +0.43pp R@14 synthesis-pruned cutoff) |
 
-## Split: `test350_blind` (`6` runs)
+## Split: `dev150_subset` (`12` runs)
+
+| Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| 2026-12-15 16:25Z | `v2_m0b_mbert_qwen4b_56q` | `direct_run` | `4f5f78b3*` · v2-m0b-cascade-ab · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 54.58% | 63.44% | 72.64% | 65.79% | 54.72% | 26215.3 | 41652.9 | 0 / 0 | `—` | V2 M0b 56q Dev-150 Layer A cascade A/B (ModernBERT vs BGE-v2-m3 -> Qwen3-Reranker-4B) |
+| 2026-12-15 16:55Z | `v2_m0b_bge_qwen4b_56q` | `direct_run` | `4f5f78b3*` · v2-m0b-cascade-ab · `v1.1.1+` | `bge-v2-m3+Qwen3-Reranker-4B-mxfp8 · agentic` | 54.17% | 60.63% | 68.38% | 63.16% | 54.44% | 28169.5 | 44651.6 | 0 / 0 | `—` | V2 M0b 56q Dev-150 Layer A cascade A/B (ModernBERT vs BGE-v2-m3 -> Qwen3-Reranker-4B) |
+| 2026-12-16 18:42Z | `v2_m2_dev150` | `direct_run` | `70f0c246*` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 63.59% | 68.50% | 73.62% | 39.47% | 36.53% | 16433.2 | 23972.5 | 0 / 0 | `—` | HEAD: perf(mlx,layer-a): fix 256MB Metal cache thrash & run Qwen3-4B Stage-2 once [dirty] |
+| 2026-12-16 20:40Z | `v2_preflight_10q` | `direct_run` | `70f0c246*` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 42.58% | 55.67% | 66.67% | 50.00% | 63.33% | 23750.4 | 36847.5 | 0 / 0 | `—` | HEAD: perf(mlx,layer-a): fix 256MB Metal cache thrash & run Qwen3-4B Stage-2 once [dirty] |
+| 2026-12-16 21:32Z | `v2_verify_12lost` | `direct_run` | `9f485bf4*` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 46.39% | 60.56% | 74.72% | 57.14% | 75.00% | 27218.8 | 37440.5 | 0 / 0 | `—` | HEAD: fix(v2-rag): fix deferred stage-2 calibration, dual-dense gemma+qwen bridge, and single-pass layer-b budget [dirty] |
+| 2026-12-16 22:12Z | `v2_stage_c_dev_sem_basic` | `direct_run` | `70e3bb84` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 67.09% | 72.09% | 76.99% | 60.53% | 57.92% | 20448.9 | 29577.7 | 0 / 0 | `—` | HEAD: fix(v2-rag): match winning aux-dense chunk by overlap & gate single-doc xquad |
+| 2026-12-16 22:19Z | `v2_spot8` | `direct_run` | `70e3bb84*` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 0.00% | 0.00% | 50.00% | 0.00% | — | 26182.0 | 29680.1 | 0 / 0 | `—` | HEAD: fix(v2-rag): match winning aux-dense chunk by overlap & gate single-doc xquad [dirty] |
+| 2026-12-16 22:21Z | `v2_spy2` | `direct_run` | `70e3bb84*` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 0.00% | 0.00% | 50.00% | 0.00% | — | 29915.8 | 23689.0 | 0 / 0 | `—` | HEAD: fix(v2-rag): match winning aux-dense chunk by overlap & gate single-doc xquad [dirty] |
+| 2026-12-16 22:49Z | `v2_spot6` | `direct_run` | `70e3bb84*` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 27.78% | 33.33% | 83.33% | 0.00% | 100.00% | 29368.6 | 30465.7 | 0 / 0 | `—` | HEAD: fix(v2-rag): match winning aux-dense chunk by overlap & gate single-doc xquad [dirty] |
+| 2026-12-16 22:54Z | `v2_spot5` | `direct_run` | `70e3bb84*` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 53.33% | 53.33% | 73.33% | 33.33% | 66.67% | 30272.0 | 30648.9 | 0 / 0 | `—` | HEAD: fix(v2-rag): match winning aux-dense chunk by overlap & gate single-doc xquad [dirty] |
+| 2026-12-16 23:37Z | `v2_stage_c_dev_sem_basic` | `direct_run` | `686edf41` · v2-autonomous-pipeline · `v1.1.1+` | `gte-modernbert+Qwen3-Reranker-4B-mxfp8 · agentic` | 65.82% | 70.91% | 79.00% | 55.26% | 55.14% | 21486.9 | 33210.7 | 0 / 0 | `—` | HEAD: fix(v2-rag): align stage-2 z-fused scores, rrf extra-chunk fill & mmr winner protection |
+| 2026-12-20 03:34Z | `p1_dev100_e3c38671` | `direct_run` | `e3c38671*` · branch:feat/v3-retrieval · `v3-start-88405e9d+` | `bge-v2-m3 · single-shot` | 58.00% | 61.00% | 61.00% | 39.47% | — | 0.0 | 0.0 | 0 / 0 | `—` | HEAD: fix(ingest,v3): decode single-quoted Gmail repr, unescape literal newlines, add P0.5 autopsy [dirty] |
+
+## Split: `test350_blind` (`7` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -121,3 +138,16 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-04 15:08Z | `pipeshub_v1_test350` | `direct_run` | `e83d14eb` · PR #104 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (gemma-4-26b-a4b-it-4bit)` | 67.48% | 71.57% | 75.95% | 44.83% | 47.09% | 18413.3 | 23169.9 | 2 / 0 | `PROMOTED` | Source-modality routing, stratified rerank pool & adaptive hydration |
 | 2026-12-05 20:18Z | `nollm_gatefix_test350` | `direct_run` | `e83d14eb` · PR #104 · `v1.1.1+` | `bge-v2-m3 · agentic` | 65.48% | 68.28% | 72.25% | 41.38% | 41.77% | 3660.4 | 4875.8 | 0 / 0 | `ABLATION` | No-LLM confidence gate fix check on blind Test-350 |
 | 2026-12-08 18:01Z | `v120_final_qwen38` | `direct_run` | `57b09284` · PR #126/#127 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (gemma-4-26b-a4b-it-4bit)` | 68.25% | 72.42% | 75.77% | 48.28% | 46.23% | 5971.3 | 64274.7 | 0 / 0 | `SEALED_HOLDOUT` | Frozen 57b09284 post-PR-5 SSE/KV-cache $0 qualification (blind Test-350 / MH) |
+| 2026-12-15 08:39Z | `v131_post138_blind_test350` | `direct_run` | `c82b281d` · PR #138 · `v1.1.1+` | `bge-v2-m3 · agentic+LLM (Qwen3.8-27B-4bit)` | 69.74% | 72.62% | 76.58% | 42.53% | 46.77% | 4809.8 | 13183.9 | 0 / 0 | `SEALED_HOLDOUT` | Post-PR #138 sealed blind 512k Test-350 Layer A qualification (Tier 1A+1B+2) |
+
+## Split: `parity_250q` (`1` runs)
+
+| Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| 2026-12-23 15:57Z | `v3_pg17_retrieval_v3_parity_250q` | `direct_run` | `edbc6aa0` · feat/v3-whole-doc-retrieval | `Qwen3-Reranker-0.6B-4bit (50q e2e parity subset) · single-shot` | — | — | — | — | — | — | — | — / 0 | `PASS_GATE` | PG17 retrieval_v3 FORCE RLS + SQL-scoped bm25s 250q pool & 50q e2e parity (0.00 pp delta) |
+
+## Split: `public_all500` (`1` runs)
+
+| Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| 2026-12-23 15:57Z | `v3_b1_deep_logit_all500` | `direct_run` | `edbc6aa0` · feat/v3-whole-doc-retrieval | `LOGIT(Qwen3-Reranker-0.6B + BGE-M3 + Qwen3-Reranker-4B + Qwen3-Reranker-8B) · single-shot` | — | 90.32% | 91.37% | 80.80% | — | — | — | — / 0 | `PROMOTED` | V3 B1_deep_logit 4-model equal-weight logit cascade over 250-doc pool (public-500, not blind) |

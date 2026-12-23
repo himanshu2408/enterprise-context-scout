@@ -444,9 +444,10 @@ def test_temporal_supersession_bias_removed_and_capacity_raised() -> None:
         "init_llm_complete_fn"
     ) or captured_retriever_kwargs.get("retrieve_llm_complete_fn")
     assert callable(active_fn)
-    assert len(captured_prompts) == 1
-    assert "NEWER EVIDENCE SUPERSEDES OLDER" not in captured_prompts[0]
-    assert "preserve each event's exact date" in captured_prompts[0]
+    # V2 evidence-first Map-Reduce runs Stage-M batches + Stage-R reduce when multi_doc_mode=True.
+    assert len(captured_prompts) >= 2
+    assert all("NEWER EVIDENCE SUPERSEDES OLDER" not in p for p in captured_prompts)
+    assert "preserve each event's exact date" in captured_prompts[-1]
 
 
 def test_workflow_runner_bypasses_redundant_db_passes_on_pre_retrieved_chunks() -> None:
@@ -1134,10 +1135,12 @@ def test_v5_bucket_c_multi_doc_mode_gates_top5_focus_and_anti_blending_prompt() 
 
     assert not isinstance(res_single, InsufficientContextDiagnostic)
     assert not isinstance(res_multi, InsufficientContextDiagnostic)
-    p_single, p_multi = captured_prompts[0], captured_prompts[1]
-    for idx in range(5):
+    p_single = captured_prompts[0]
+    p_multi = "\n".join(captured_prompts[1:])
+    # V2 removed the 10->5 single-doc clamp; single-doc hydrates 10 docs (doc_00..doc_09).
+    for idx in range(10):
         assert f"doc_id=doc_{idx:02d}" in p_single
-    for idx in range(5, 12):
+    for idx in range(10, 12):
         assert f"doc_id=doc_{idx:02d}" not in p_single
     assert "do not blend numbers, SLAs, or policies from unrelated customers" in p_single
     for idx in range(12):
@@ -1179,8 +1182,9 @@ def test_v5_bucket_c_multi_doc_mode_gates_top5_focus_and_anti_blending_prompt() 
             embed_fn=lambda _q: [0.1] * 768,
         )
     assert kb_live is not None
-    assert "doc_id=doc_04" in captured_prompts[2]
-    assert "doc_id=doc_05" not in captured_prompts[2]
+    # V2 removed the 10->5 single-doc clamp; live single-doc prompt is the last captured prompt.
+    assert "doc_id=doc_09" in captured_prompts[-1]
+    assert "doc_id=doc_10" not in captured_prompts[-1]
 
 
 def test_touched_python_files_strictly_within_1200_loc_limit() -> None:

@@ -774,6 +774,10 @@ def test_run_mlx_batch_completions_clears_metal_cache_and_bounds_prefill_step(
     B=1 _tenant_caches while preserving _global_cache, and invoke mx.clear_cache() before and
     after batch_generate (including on exception) so Metal buffer pools never OOM across batches.
     """
+    import context_scout.agents.workflow_pkg.mlx_streaming_cache as msc_mod
+
+    _install_fake_cache_mods(monkeypatch)
+    monkeypatch.setattr(msc_mod, "_KV_PREFIX_STORE", None)
     from context_scout.agents.workflow_pkg.mlx_streaming_cache import get_kv_prefix_store
     from context_scout.agents.workflow_pkg.models_and_parsing import build_tenant_kv_cache_key
 
@@ -835,6 +839,7 @@ def test_run_mlx_batch_completions_clears_metal_cache_and_bounds_prefill_step(
     fake_mlx_lm = ModuleType("mlx_lm")
     fake_mlx_lm.load = lambda *_a, **_kw: (fake_model, fake_tok)  # type: ignore[attr-defined]
     fake_mlx_lm.generate = lambda *_a, **_kw: ""  # type: ignore[attr-defined]
+    fake_mlx_lm.models = sys.modules["mlx_lm.models"]  # type: ignore[attr-defined]
     fake_mx = ModuleType("mlx.core")
     fake_mx.clear_cache = lambda: clear_events.append("clear_cache")  # type: ignore[attr-defined]
     fake_mx.get_peak_memory = lambda: 0  # type: ignore[attr-defined]

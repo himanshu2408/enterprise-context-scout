@@ -106,7 +106,7 @@ flowchart LR
 - **Primary Local Model:** `mlx-community/gemma-4-26b-a4b-it-4bit` (`google/gemma-4-26B-A4B-it`), a sparse Mixture-of-Experts model with **25.2B total / 3.8B active parameters** per token (`~17.1 GB` 4-bit footprint, streaming `~2.2 GB` active weights per token).
 - **Single-Slot GPU Cache & POSIX Lock (`src/context_scout/agents/mlx_process_cache.py`):**
   - `MAX_LOADED_MLX_MODELS = 1` enforces a process-shared single-slot `OrderedDict` cache (`ProcessMLXModelCache`) with `mlx.core.clear_cache()` on eviction, preventing 15 GB+ Metal weight duplication across concurrent requests.
-  - `detect_hardware_profile()` (`src/context_scout/config.py`) clamps `--max-kv-size` dynamically (`8,192` for `<24 GB`, `16,384` for `24–35 GB`, `32,768` for `>= 36 GB` such as a 48 GB Apple M5 Pro).
+  - `detect_hardware_profile()` (`src/context_scout/config.py`) clamps `--max-kv-size` dynamically (`8,192` for `<24 GB`, `16,384` for `24–35 GB`, `32,768` for `>= 36 GB` such as Apple Silicon with 48 GB unified memory).
   - `/tmp/context_scout_gpu.lock` serializes GPU access between inference and QLoRA training.
 - **Metal Race Prevention (`src/context_scout/retrieval/embedder.py`):** `SCOUT_EMBEDDING_DEVICE=cpu` pins PyTorch `google/embeddinggemma-2` (768-d) to CPU when running alongside MLX Metal inference so concurrent Metal command buffers never contend.
 - **`AdapterPool` & `lora_enabled` Policy (`src/context_scout/agents/domain_registry.py`):**
@@ -127,6 +127,15 @@ flowchart LR
   - `error`: Emits structured guardrail, auth, or runtime errors.
 - **`GET /api/v1/health` (`src/context_scout/api/routes/health.py`):** Probes live PostgreSQL 17 connectivity, `AdapterPool` integrity, `lora_enabled` slot count, host CPU/memory hardware profile, and active runtime mode.
 - **Dark React Workbench (`web-ui/`):** Strict TypeScript (`"strict": true`, zero `any`) dark-mode UI (`#0B0E14` / `#111620`) driven entirely by `/api/v1/workspace-config` and `/api/v1/scout/stream`—no mock stream fallbacks in production components.
+
+---
+
+## 6. V3 Whole-Document Hybrid Retrieval (`src/context_scout/retrieval_v3/`)
+
+- **Schema (`0036_v3_doc_documents_rls`, `0037_v3_doc_documents_conc_idx`):** Generic `doc_documents_v3` table (`tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS`, `allowed_scopes TEXT[]`, `body_fts` trigger, concurrent GIN/BTREE indexes) storing deterministically merged whole documents (`\n\n---\n\n` with `[COLLIDING UPSTREAM RECORD X OF Y]` banners on duplicate upstream `doc_id`s).
+- **Multi-Channel Pool & Planner Guard (`channels.py`, `pool.py`):** Fuses `DenseChunkChannel` (PG17 `halfvec` V1 768d using `COALESCE(x, x)` so PG17 selects the non-destructive `m=24, ef_construction=128` HNSW index, plus V2 1024d `m=24`) with `PGWholeDocLexicalChannel` (rare-term weighted `OR`, ordered before `LIMIT`) or the optional `[retrieval-v3]` `BM25sWholeDocChannel` gated fail-closed by SQL `FORCE RLS` `allowed_doc_ids`. Equal-weight RRF (`k=60`) and optional soft source-router boosting (`A5`, never hard-filters) build a 250-doc pool (`A0 R@100=83.20%`, `R@250=86.00%` on the 250-query parity set, `0.00 pp` delta vs exact numpy reference).
+- **4-Model Equal-Weight `LOGIT` Cascade (`rerank.py`):** Replaces saturated raw-probability averaging with parameter-free `logit(p) = log(clip(p, 1e-6, 1-1e-6)/(1-clip(p, 1e-6, 1-1e-6)))` across `Qwen3-Reranker-0.6B` + `BGE-M3` -> `Qwen3-Reranker-4B` -> `Qwen3-Reranker-8B`, coverage-tiered descending with deterministic index tie-breaking (eliminating alphabetical tail-sort bias).
+- **Quote-Grounded Verifier & Token-Routed Hydration (`verify.py`, `hydrate.py`, `packing.py`):** Pointwise `B3` verification enforces verbatim quote grounding and fail-closed abstention (`b3_relevant=None` on backend error never triggers false abstention). Token-routed packing sends single-doc queries to `single_15` (`nothink`), compact multi-doc (`<36k` raw tokens) to `compact_multi` (`<think>`), and heavy multi-doc (`>=36k`) to `heavy_54k` (`<=54,000` doc tokens, `nothink`, bracketed `[D#]` citation resolution) to avoid both `28k` body truncation and `84k` attention dilution.
 
 ---
 

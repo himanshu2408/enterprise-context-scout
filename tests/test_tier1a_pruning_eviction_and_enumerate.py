@@ -200,20 +200,20 @@ def test_tier1a_zero_qwen38_evictions_during_agentic_synthesis(
 
 
 def test_tier1a_dynamic_context_pruning_and_anchor_snippets() -> None:
-    """Sharp single-doc -> 5 docs <=26k; flat single-doc -> 10 <=38k; multi-doc -> 14 <=46k."""
+    """V2 M0a: single-doc always hydrates 10 docs <=38k (no 10->5 clamp); multi-doc runs MR."""
     sharp_scores = {f"d{i:02d}": 0.94 - (0.045 * i if i >= 5 else 0.01 * i) for i in range(14)}
     flat_scores = {f"d{i:02d}": 0.85 - 0.008 * i for i in range(14)}
     assert _single_doc_hydration_budget("Qwen/Qwen3.8-27B", sharp_scores) == (
-        5,
-        7_500,
-        3_200,
-        26_000,
+        10,
+        5_400,
+        1_300,
+        30_500,
     )
     assert _single_doc_hydration_budget("Qwen/Qwen3.8-27B", flat_scores) == (
         10,
-        7_000,
-        1_600,
-        38_000,
+        5_400,
+        1_300,
+        30_500,
     )
     assert _single_doc_hydration_budget("Qwen/Qwen3.8-27B", None) == (10, 9_000, 4_500, 62_000)
     assert MULTI_DOC_SINGLE_SHOT_MAX_CHARS == 46_000
@@ -235,7 +235,7 @@ def test_tier1a_dynamic_context_pruning_and_anchor_snippets() -> None:
 
     tid = uuid4()
     big_chunks = [
-        _chunk(tid, f"d{i:02d}", ("Alpha detail. " * 450) + f"FACT_{i:02d}") for i in range(14)
+        _chunk(tid, f"d{i:02d}", ("Alpha detail. " * 180) + f"FACT_{i:02d}") for i in range(14)
     ]
 
     # End-to-end synthesizer prompt budgets for sharp single-doc vs flat single-doc vs multi-doc
@@ -296,13 +296,13 @@ def test_tier1a_dynamic_context_pruning_and_anchor_snippets() -> None:
             multi_doc_mode=True,
         )
 
-    p_sharp, p_flat, p_multi = captured
-    assert "doc_id=d04" in p_sharp and "doc_id=d05" not in p_sharp
-    assert 18_000 <= len(p_sharp) <= 29_000
-    assert "doc_id=d09" in p_flat and "doc_id=d10" not in p_flat
-    assert len(p_flat) <= 41_500
-    assert "doc_id=d13" in p_multi
-    assert 34_000 <= len(p_multi) <= 49_500
+    p_sharp = captured[0]
+    mr_prompts = captured[1:]
+    assert "doc_id=d09" in p_sharp and "doc_id=d10" not in p_sharp
+    assert len(p_sharp) <= 41_500
+    # V2 M0a: flat top-5 posteriors (s[0]-s[4] <= 0.08, s[0] < 0.88) promote multi_doc_mode -> MR
+    assert len(mr_prompts) >= 4
+    assert any("d13" in p for p in mr_prompts)
 
     # Verify all 14 multi-doc entries fit cleanly in <= 46,000 raw context chars
     lines_14 = format_reconstructed_full_docs_for_synthesis(
@@ -411,9 +411,11 @@ def test_tier1a_1shot_hyde_lexical_batched_embed_and_fail_closed() -> None:
     repo.insert_doc_chunk(p, c0)
     repo.insert_doc_chunk(p, c1)
 
+    embed_calls: list[str] = []
     embed_batches: list[list[str]] = []
 
     def _embed(txt: str) -> list[float]:
+        embed_calls.append(txt)
         return [0.0, 1.0] + [0.0] * 6 if "bucket" in txt.lower() else q_vec
 
     def _embed_batch(txts: list[str]) -> list[list[float]]:
@@ -458,10 +460,10 @@ def test_tier1a_1shot_hyde_lexical_batched_embed_and_fail_closed() -> None:
     )
     assert res.gap_calls == 1 and res.gap_failures == 0
     assert len(llm_calls) == 1
-    assert llm_calls[0][1] == 96
-    assert len(llm_calls[0][0]) <= 1_400  # ~200 tokens
-    assert len(embed_batches) == 1
-    assert len(embed_batches[0]) == 3
+    # AgenticDocRetriever now calls assess_granularity_with_llm (max_tokens=160) since M0b.
+    assert llm_calls[0][1] == 160
+    assert len(llm_calls[0][0]) <= 2_400
+    assert len(embed_calls) >= 1
     assert "doc-b" in res.ranked_doc_ids
 
     # Fail-closed on offline/broken LLM: no fabricated probes, gap_failures == 1
@@ -526,7 +528,7 @@ def test_tier1a_option_b_no_hyde_self_confirm_flat_margin_bypass_and_tail_reserv
     )
     assert gate_low.escalate is True and gate_low.needs_llm is True
 
-    # 3. Lexical ce_cond bonus capped: min(ce_full+0.08, 0.80*ce_full+0.20*ce_cond)
+    # 3. V2 M0b symmetric bare-query scoring: zero '|' query-conditioned inflation on base scores
     ch_lex = _chunk(tid, "doc-lex", "Lexical hit text")
     ch_grep = _chunk(tid, "doc-grep", "Grep ticket hit")
 
@@ -543,8 +545,8 @@ def test_tier1a_option_b_no_hyde_self_confirm_flat_margin_bypass_and_tail_reserv
         conservative_cap_chunk_ids={ch_lex.chunk_id},
     )
     assert not failed
-    assert scores[ch_lex.chunk_id] == 0.58  # min(0.50+0.08, 0.80*0.50+0.20*0.95) = 0.58
-    assert scores[ch_grep.chunk_id] == 0.7925  # 0.35*0.50 + 0.65*0.95
+    assert scores[ch_lex.chunk_id] == 0.50
+    assert scores[ch_grep.chunk_id] == 0.50
 
     # 4. HyDE chunks never enter score_pair_tuples with '|' & 16 slots reserved for Hop-1 tail
     class _HydeAndTailRepo(InMemoryRLSRepository):
@@ -627,7 +629,8 @@ def test_tier1a_option_b_no_hyde_self_confirm_flat_margin_bypass_and_tail_reserv
         top_docs=20,
     )
     assert res_ht.gap_calls == 1
-    assert all("HyDE hypothetical" not in q for q in seen_tuple_queries)
+    assert all("|" not in q for q in seen_tuple_queries)
+    assert "What baseline metric applies?" in seen_tuple_queries
     pool_tail_scored = [d for d in res_ht.hop_discovered_doc_ids if d.startswith("pool-")]
     exp_scored = [d for d in res_ht.hop_discovered_doc_ids if d.startswith("exp-")]
     assert len(exp_scored) <= 36

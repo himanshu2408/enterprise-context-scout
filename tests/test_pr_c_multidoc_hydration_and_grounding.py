@@ -171,9 +171,9 @@ def test_ecs303_multi_doc_cues_post_retrieval_promotion_and_live_cached_parity()
         is False
     )
 
-    # Cached Layer A promotion & 14-doc alignment
-    entry = CachedLayerAEntry(
-        query_id="q_prom",
+    # Cached Layer A promotion & 14-doc alignment (V2 calibrated top1 < 0.88 guard)
+    entry_winner = CachedLayerAEntry(
+        query_id="q_winner",
         ranked_doc_ids=[f"doc_{i}" for i in range(16)],
         doc_scores={
             "doc_0": 0.88,
@@ -193,6 +193,20 @@ def test_ecs303_multi_doc_cues_post_retrieval_promotion_and_live_cached_parity()
             )
             for i in range(16)
         ],
+        multi_doc_mode=False,
+    )
+    assert resolve_multi_doc_mode(SimpleNamespace(), cached_entry=entry_winner) is False
+
+    entry = CachedLayerAEntry(
+        query_id="q_prom",
+        ranked_doc_ids=[f"doc_{i}" for i in range(16)],
+        doc_scores={
+            "doc_0": 0.86,
+            "doc_1": 0.83,
+            "doc_2": 0.80,
+            **{f"doc_{i}": 0.72 - 0.01 * i for i in range(3, 16)},
+        },
+        chunks=entry_winner.chunks,
         multi_doc_mode=False,
     )
     assert resolve_multi_doc_mode(SimpleNamespace(), cached_entry=entry) is True
@@ -219,7 +233,7 @@ def test_ecs303_multi_doc_cues_post_retrieval_promotion_and_live_cached_parity()
         def rerank(self, query: str, cands: Sequence[Any]) -> list[Any]:
             _ = query
             return [
-                SimpleNamespace(candidate_id=c.candidate_id, rerank_score=0.90 - 0.01 * idx)
+                SimpleNamespace(candidate_id=c.candidate_id, rerank_score=0.84 - 0.01 * idx)
                 for idx, c in enumerate(cands)
             ]
 
@@ -485,7 +499,7 @@ def test_ecs305a_entity_scoped_supersession_completeness_and_export_precision() 
         retriever_doc_scores=scores,
         multi_doc_mode=False,
     ) == ["d1"]
-    # multi_doc_mode=True expands up to 5 qualifying docs
+    # V2 M0a: verified citation stops uncited score-padding even when multi_doc_mode=True
     md_out = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["d0"],
@@ -493,7 +507,7 @@ def test_ecs305a_entity_scoped_supersession_completeness_and_export_precision() 
         retriever_doc_scores=scores,
         multi_doc_mode=True,
     )
-    assert len(md_out) == 5
+    assert md_out == ["d0"]
 
 
 def test_ecs305b_multihop_accurate_parity_cache_release_and_dual_rubric(tmp_path: Path) -> None:

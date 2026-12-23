@@ -92,4 +92,10 @@ reports/*.jsonl
 install_antigravity_kit.*
 
 docs/*
+!docs/ARCHITECTURE_DEEP_DIVE.md
+!docs/BENCHMARKS_AND_ENGINEERING_LOG.md
+!docs/CUSTOM_DOMAINS_AND_TRAINING.md
+!docs/M4_DESIGN.md
+!docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md
 !docs/ROADMAP_AND_KNOWN_LIMITS.md
+!docs/SECURITY_AND_GOVERNANCE.md

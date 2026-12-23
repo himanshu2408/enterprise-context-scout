@@ -192,12 +192,12 @@ def test_bug_b_info_not_found_routes_to_judge_while_pure_null_query_requires_abs
 def test_bug_d_judge_max_tokens_512_char_limit_8000_v2_cache_key_and_abstain_rubric(
     tmp_path: Path,
 ) -> None:
-    """Bug D: max_tokens=512, [:8000] answer slice, v2: cache key bypasses poisoned v1 entries."""
+    """Bug D / V2 Phase 0: max_tokens=512, [:24000] answer slice, v3: cache key bypasses v1/v2."""
     sig = inspect.signature(CrossFamilyMLXJudge._generate_json)
     assert sig.parameters["max_tokens"].default == 512
     assert DEFAULT_JUDGE_MAX_TOKENS == 512
-    assert DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT == 8000
-    assert JUDGE_CACHE_VERSION == "v2"
+    assert DEFAULT_JUDGE_CANDIDATE_CHAR_LIMIT == 24000
+    assert JUDGE_CACHE_VERSION == "v3"
 
     facts = tuple(f"Required fact number {i}" for i in range(1, 46))
     long_answer = ("A" * 4500) + " TAIL_MARKER_4500_PLUS_VERIFIED"
@@ -250,8 +250,8 @@ def test_bug_d_judge_max_tokens_512_char_limit_8000_v2_cache_key_and_abstain_rub
     assert supported == 45
 
     saved_cache = json.loads(cache_file.read_text(encoding="utf-8"))
-    v2_keys = [k for k in saved_cache if k.startswith("v2:")]
-    assert len(v2_keys) == 1
+    v3_keys = [k for k in saved_cache if k.startswith("v3:")]
+    assert len(v3_keys) == 1
 
     # Also verify unanswerable rubric note is injected when expected_abstain=True.
     q_inf = OfficialEvalQuestion(
@@ -494,8 +494,7 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
     )
     assert docs_with_scores == ["doc-1", "doc-2"]
 
-    # PR-4: multi_doc_mode=True tightens uncited padding to max(0.62, top_score - 0.14) up to
-    # max(len(verified), 4), while preserving >4 (up to 12) when LLM genuinely cites them!
+    # V2 M0a: verified citations never pad uncited tail docs even when multi_doc_mode=True.
     assert DEFAULT_EXPORT_DOC_MAX_WITH_SCORES == 12
     nine_doc_scores = {f"doc-{i}": round(0.80 - 0.05 * i, 2) for i in range(1, 10)}
     nine_doc_scores["doc-noise"] = 0.20
@@ -506,7 +505,7 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
         retriever_doc_scores=nine_doc_scores,
         multi_doc_mode=True,
     )
-    assert docs_multi_supp == ["doc-2", "doc-1", "doc-3"]
+    assert docs_multi_supp == ["doc-2"]
     assert "doc-6" not in docs_multi_supp and "doc-noise" not in docs_multi_supp
     docs_eight_cited = select_export_document_ids(
         abstained=False,
@@ -542,7 +541,7 @@ def test_document_ids_export_recovers_confident_evidence_and_zeros_abstentions()
         supporting_doc_ids=["doc-1", "doc-2", "doc-3", "doc-4"],
         retriever_doc_scores=None,
         multi_doc_mode=True,
-    ) == ["doc-2", "doc-1", "doc-3"]
+    ) == ["doc-2"]
     assert select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["doc-2"],
@@ -733,7 +732,7 @@ def test_layer_a_cache_enforces_rls_and_feeds_layer_b_pre_retrieved_chunks(
     abstained_m, _ans_m, docs_m, _mode_m = extract_layer_b_pack_result(
         pack_with_caveat, retriever_doc_scores=scores_m, multi_doc_mode=True
     )
-    assert abstained_m is False and docs_m == ["d_visible", "d_second_hop", "d_third_hop"]
+    assert abstained_m is False and docs_m == ["d_visible"]
 
     # Signature-safe multi_doc_mode forwarding in run_bench_workflow_query
     seen_mdm: list[bool | None] = []

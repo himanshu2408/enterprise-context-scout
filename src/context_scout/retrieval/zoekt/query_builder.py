@@ -39,10 +39,6 @@ class TrigramQueryPlan:
 
     required_groups: tuple[tuple[str, ...], ...]
 
-    @property
-    def is_unindexed(self) -> bool:
-        return len(self.required_groups) == 0
-
 
 def _scan_unsupported_re2_tokens(pattern: str) -> None:
     """Rejects backreferences, lookarounds, conditionals, and excessive bounded repeats."""

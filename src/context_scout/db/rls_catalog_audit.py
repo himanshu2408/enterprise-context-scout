@@ -8,11 +8,20 @@ from collections.abc import Sequence
 
 import psycopg
 
+V2_SUMMARY_ENTITY_GRAPH_TABLES: tuple[str, ...] = (
+    "doc_summaries",
+    "doc_entities",
+    "doc_edges",
+)
+
+V3_WHOLE_DOC_TABLES: tuple[str, ...] = ("doc_documents_v3",)
+
 
 def audit_rls_catalog(
     db_url: str,
     *,
     app_role: str = "scout_app_user",
+    required_tables: Sequence[str] | None = None,
 ) -> tuple[int, list[str]]:
     """Audits public PostgreSQL tables for tenant_id, ENABLE/FORCE RLS, policies, and role."""
     messages: list[str] = []
@@ -28,6 +37,15 @@ def audit_rls_catalog(
             messages.append("[FAIL] No application tables found in schema 'public'.")
             return 1, messages
 
+        present_names = {str(name) for _oid, name, _en, _frc in tables}
+        if required_tables:
+            missing_req = [tbl for tbl in required_tables if tbl not in present_names]
+            if missing_req:
+                messages.append(
+                    "[FAIL] Required tables missing from schema 'public': " + ", ".join(missing_req)
+                )
+                return 1, messages
+
         missing_rls = [(name, en, frc) for _oid, name, en, frc in tables if not (en and frc)]
         if missing_rls:
             messages.append("[FAIL] Tables missing ENABLE + FORCE ROW LEVEL SECURITY:")
@@ -36,6 +54,7 @@ def audit_rls_catalog(
             return 1, messages
 
         missing_tenant_col: list[str] = []
+        missing_acl_col: list[str] = []
         missing_policies: list[str] = []
         for oid, name, _en, _frc in tables:
             col_row = conn.execute(
@@ -47,6 +66,27 @@ def audit_rls_catalog(
             if col_row is None or not col_row[0] or col_row[1] != "uuid":
                 missing_tenant_col.append(f"{name} ({col_row})")
 
+            if str(name) in V2_SUMMARY_ENTITY_GRAPH_TABLES:
+                acl_row = conn.execute(
+                    "SELECT a.attnotnull, format_type(a.atttypid, a.atttypmod) "
+                    "FROM pg_attribute a "
+                    "WHERE a.attrelid = %s AND a.attname = 'acl_allow_principals' "
+                    "AND NOT a.attisdropped;",
+                    (oid,),
+                ).fetchone()
+                if acl_row is None or not acl_row[0] or acl_row[1] != "text[]":
+                    missing_acl_col.append(f"{name} ({acl_row})")
+            elif str(name) in V3_WHOLE_DOC_TABLES:
+                acl_row = conn.execute(
+                    "SELECT a.attnotnull, format_type(a.atttypid, a.atttypmod) "
+                    "FROM pg_attribute a "
+                    "WHERE a.attrelid = %s AND a.attname = 'allowed_scopes' "
+                    "AND NOT a.attisdropped;",
+                    (oid,),
+                ).fetchone()
+                if acl_row is None or not acl_row[0] or acl_row[1] != "text[]":
+                    missing_acl_col.append(f"{name} ({acl_row})")
+
             pol_row = conn.execute(
                 "SELECT COUNT(*) FROM pg_policy WHERE polrelid = %s;",
                 (oid,),
@@ -57,6 +97,12 @@ def audit_rls_catalog(
         if missing_tenant_col:
             messages.append("[FAIL] Tables missing non-null UUID tenant_id column:")
             for item in missing_tenant_col:
+                messages.append(f"  - {item}")
+            return 1, messages
+
+        if missing_acl_col:
+            messages.append("[FAIL] Tables missing non-null TEXT[] ACL column:")
+            for item in missing_acl_col:
                 messages.append(f"  - {item}")
             return 1, messages
 
@@ -104,15 +150,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Runtime application role name (defaults to SCOUT_DB_APP_ROLE or scout_app_user).",
     )
+    parser.add_argument(
+        "--require-v2-graph",
+        action="store_true",
+        help="Require V2 doc_summaries, doc_entities, and doc_edges tables to be present.",
+    )
+    parser.add_argument(
+        "--require-v3-docs",
+        action="store_true",
+        help="Require V3 doc_documents_v3 table to be present.",
+    )
     args = parser.parse_args(argv)
 
     db_url = args.db_url or os.environ.get(
         "SCOUT_DB_ADMIN_URL",
-        "postgresql://postgres@127.0.0.1:5432/context_scout",
+        "postgresql://postgres@127.0.0.1:54329/context_scout",
     )
     app_role = args.app_role or os.environ.get("SCOUT_DB_APP_ROLE", "scout_app_user")
 
-    code, messages = audit_rls_catalog(db_url, app_role=app_role)
+    req: list[str] = []
+    if args.require_v2_graph:
+        req.extend(V2_SUMMARY_ENTITY_GRAPH_TABLES)
+    if args.require_v3_docs:
+        req.extend(V3_WHOLE_DOC_TABLES)
+    code, messages = audit_rls_catalog(
+        db_url,
+        app_role=app_role,
+        required_tables=tuple(req) if req else None,
+    )
     for line in messages:
         print(line)
     return code

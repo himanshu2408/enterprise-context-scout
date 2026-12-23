@@ -94,13 +94,11 @@ def _registry(domain_id: str, model_id: str = "Qwen/Qwen3.8-27B") -> DomainRegis
 
 
 def test_margin_adaptive_single_max_docs_and_fast_loop_export_parity() -> None:
-    """Sharp >=20B dense margin prunes to 5, flat returns 10; compact=5; export never pads."""
+    """V2 M0a: single-doc always hydrates 10 docs (14 multi-doc); verified export never pads."""
     ultra_sharp = {f"d{i:02d}": 0.94 - (0.045 * i if i >= 5 else 0.01 * i) for i in range(12)}
-    # d00=0.94, d05=0.715 -> margin=0.225 >= 0.18 and d00 >= 0.80 -> 5
-    assert resolve_adaptive_single_max_docs(ultra_sharp, model_id="Qwen/Qwen3.8-27B") == 5
+    assert resolve_adaptive_single_max_docs(ultra_sharp, model_id="Qwen/Qwen3.8-27B") == 10
 
     moderate_sharp = {f"d{i:02d}": 0.90 - 0.03 * i for i in range(12)}
-    # d00=0.90, d05=0.75 -> margin=0.15 < 0.18 -> 10 (keeps rank #8 gold like qst_0131)
     assert resolve_adaptive_single_max_docs(moderate_sharp, model_id="Qwen/Qwen3.8-27B") == 10
 
     very_flat = {f"d{i:02d}": 0.85 - 0.008 * i for i in range(12)}
@@ -115,7 +113,7 @@ def test_margin_adaptive_single_max_docs_and_fast_loop_export_parity() -> None:
         resolve_adaptive_single_max_docs(
             very_flat, model_id="mlx-community/gemma-4-26b-a4b-it-4bit"
         )
-        == 5
+        == 10
     )
 
     tid = uuid4()
@@ -134,7 +132,7 @@ def test_margin_adaptive_single_max_docs_and_fast_loop_export_parity() -> None:
     }
     entry = CachedLayerAEntry("q", [c.doc_id for c in chunks], ultra_sharp_tail, chunks, False)
     fed = resolve_prompt_fed_doc_ids(entry, multi_doc_mode=False, model_id="Qwen/Qwen3.8-27B")
-    assert fed == [f"d{i:02d}" for i in range(5)]
+    assert fed == [f"d{i:02d}" for i in range(10)]
     exported = select_export_document_ids(
         abstained=False,
         verified_citation_doc_ids=["d00"],
@@ -145,7 +143,7 @@ def test_margin_adaptive_single_max_docs_and_fast_loop_export_parity() -> None:
     )
     assert "d08" not in exported and "d09" not in exported
 
-    # multi_doc_mode=True caps uncited supplement at 4 and >= max(0.62, top_score - 0.14)
+    # V2 M0a: verified citation stops uncited score-padding even when multi_doc_mode=True
     md_scores = {"d00": 0.90, "d01": 0.80, "d02": 0.77, "d03": 0.70, "d04": 0.65, "d05": 0.50}
     md_export = select_export_document_ids(
         abstained=False,
@@ -154,7 +152,7 @@ def test_margin_adaptive_single_max_docs_and_fast_loop_export_parity() -> None:
         retriever_doc_scores=md_scores,
         multi_doc_mode=True,
     )
-    assert md_export == ["d00", "d01", "d02"]
+    assert md_export == ["d00"]
 
 
 def test_grounding_rules_supersession_qualifiers_and_citation_caps() -> None:
@@ -315,13 +313,13 @@ def test_overflow_only_mapreduce_and_single_shot_dispatch() -> None:
     wf = ScoutWorkflow(registry=_registry("enterprise_docs_scout"), repo=repo, local_client=client)
     with patch.object(LocalGemmaClient, "_call_in_process_mlx", _single_shot_mlx):
         res = wf.run(
-            user_prompt="Summarize all rules across docs",
+            user_prompt="What rule does d00 enforce?",
             principal=principal,
             domain_id="enterprise_docs_scout",
-            pre_retrieved_chunks=chunks,
-            multi_doc_mode=True,
+            pre_retrieved_chunks=chunks[:10],
+            multi_doc_mode=False,
         )
-    assert len(seen_prompts) == 1  # single-shot, zero Map-Reduce calls
+    assert len(seen_prompts) == 1  # single-shot on <=10 docs <=34k chars when multi_doc_mode=False
     assert getattr(res, "synthesis_mode", "") == "live_base_gemma4_json"
 
     # When overflow helper triggers, synthesize_mapreduce_domain_brief is invoked.
@@ -488,3 +486,42 @@ def test_pr4_loc_guards() -> None:
     ):
         loc = len((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines())
         assert loc <= 1200, f"{rel} exceeded 1200 LOC ({loc})"
+
+
+def test_single_doc_hydration_budget_stays_below_mapreduce_overflow_threshold() -> None:
+    """10 V2-sized single-doc chunks stay below MAPREDUCE_HYDRATED_CHAR_THRESHOLD."""
+    from context_scout.agents.workflow_pkg.doc_brief_synthesizer import _single_doc_hydration_budget
+    from context_scout.agents.workflow_pkg.full_doc_mapreduce import (
+        format_reconstructed_full_docs_for_synthesis,
+    )
+    from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
+        MAPREDUCE_HYDRATED_CHAR_THRESHOLD,
+    )
+
+    tid = uuid4()
+    doc_ids = [f"v2doc_{i:02d}" for i in range(10)]
+    scores = {did: 0.90 - i * 0.02 for i, did in enumerate(doc_ids)}
+    chunks = [_chunk(tid, did, ("Detail clause " * 400)[:6000]) for did in doc_ids]
+    max_d, top_c, later_c, total_c = _single_doc_hydration_budget(
+        "Qwen/Qwen3.8-27B", doc_scores=scores
+    )
+    lines = format_reconstructed_full_docs_for_synthesis(
+        chunks,
+        user_prompt="What is the detail clause?",
+        doc_scores=scores,
+        max_docs=max_d,
+        top_doc_count=3,
+        max_chars_top_docs=top_c,
+        max_chars_later_docs=later_c,
+        max_total_chars=total_c,
+        nonce="0123456789abcdef0123456789abcdef",
+    )
+    hydrated_chars = sum(len(x) for x in lines)
+    assert len(lines) == 10
+    assert hydrated_chars <= MAPREDUCE_HYDRATED_CHAR_THRESHOLD
+    assert not should_use_overflow_mapreduce(
+        target_doc_ids=doc_ids,
+        rendered_lines=lines,
+        multi_doc_mode=False,
+        hydrated_chars=hydrated_chars,
+    )

@@ -113,7 +113,14 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-14 22:11Z | `eval_512k_dev_tier2_bm25_dev150_onyx2stage_gemma4` | `direct_run` | `26f8524b*` · Tier-1A+1B+2 · `v1.1.1+` | `tier2_cal_dev150_v2` | `onyx_2stage` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 74.30% | 78.67% | 78.83% | 73.80% | 0.504 | — | — | — | — | `PROMOTED` | End-to-end 512k Dev-150 official onyx_2stage Gemma-4-26B judge (tier2_bm25_dev150_qwen38) |
 | 2026-12-14 22:11Z | `eval_512k_dev_tier2_bm25_dev150_compact_gemma4` | `direct_run` | `26f8524b*` · Tier-1A+1B+2 · `v1.1.1+` | `tier2_cal_dev150_v2` | `compact` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 74.69% | 77.33% | 80.01% | 73.80% | 0.504 | — | — | — | — | `PROMOTED` | End-to-end 512k Dev-150 official compact Gemma-4-26B judge (tier2_bm25_dev150_qwen38) |
 
-## Split: `test350_blind` (`13` runs)
+## Split: `dev150_subset` (`2` runs)
+
+| Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
+|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| 2026-12-15 15:54Z | `v2_m0a_slice27_qwen38` | `direct_run` | `4f5f78b3` · v2-m0a-slice27 · `v1.1.1+` | `tier2_cal_dev150_v2` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 45.40% | 51.85% | 54.32% | — | — | 8,606 | 4.46 | 85.90 | 0 | `—` | V2 M0a evidence-first synthesis + false-abstention guard + B=4 Stage-M/R on 24+3 Dev-150 slice |
+| 2026-12-16 20:45Z | `v2_preflight_10q` | `direct_run` | `70f0c246*` · v2-autonomous-pipeline · `v1.1.1+` | `v2_preflight_10q` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 100.00% | 100.00% | 100.00% | — | — | 7,809 | 4.45 | 57.46 | 0 | `—` | HEAD: perf(mlx,layer-a): fix 256MB Metal cache thrash & run Qwen3-4B Stage-2 once [dirty] |
+
+## Split: `test350_blind` (`16` runs)
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
 |---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -130,3 +137,19 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 | 2026-12-09 03:40Z | `v120_final_qwen38` | `direct_run` | `57b09284` · PR #126/#127 · `v1.1.1+` | `v120_final_qwen38` | `stage0_fact` | `Qwen3.8-27B-4bit / stage0` | 68.51% | 76.86% | 71.78% | — | — | — | — | — | 1 | `SEALED_HOLDOUT` | Frozen 57b09284 post-PR-5 SSE/KV-cache $0 qualification (blind Test-350 / MH) |
 | 2026-12-09 03:52Z | `v120_final_test350_onyx2stage_gemma4` | `direct_run` | `57b09284` · PR #126/#127 · `v1.1.1+` | `v120_final_qwen38` | `onyx_2stage` | `Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 67.24% | 71.14% | 75.24% | 63.98% | 0.869 | — | — | — | — | `SEALED_HOLDOUT` | Frozen 57b09284 post-PR-5 SSE/KV-cache $0 qualification (blind Test-350 / MH) |
 | 2026-12-09 03:57Z | `v120_final_test350_compact_gemma4` | `direct_run` | `57b09284` · PR #126/#127 · `v1.1.1+` | `v120_final_qwen38` | `compact` | `Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 66.02% | 67.43% | 72.13% | 63.98% | 0.869 | — | — | — | — | `SEALED_HOLDOUT` | Frozen 57b09284 post-PR-5 SSE/KV-cache $0 qualification (blind Test-350 / MH) |
+| 2026-12-15 11:47Z | `v131_post138_blind_test350_qwen38` | `direct_run` | `c82b281d*` · PR #138 · `v1.1.1+` | `v131_post138_blind_test350` | `stage0_fact` | `mlx-community/Qwen3.8-27B-4bit / stage0` | 61.33% | 68.29% | 64.12% | — | — | 35,512 | 22.95 | 32.24 | 1 | `SEALED_HOLDOUT` | Post-PR #138 sealed blind 512k Test-350 Layer B qualification (Tier 1A+1B+2 + B=6 compact wire) |
+| 2026-12-15 11:58Z | `eval_512k_test_v131_post138_onyx2stage_gemma4` | `direct_run` | `c82b281d*` · PR #138 · `v1.1.1+` | `v131_post138_blind_test350` | `onyx_2stage` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 65.01% | 68.57% | 69.84% | 60.52% | 0.343 | — | — | — | — | `SEALED_HOLDOUT` | Post-PR #138 sealed blind 512k Test-350 official onyx_2stage Gemma-4-26B judge |
+| 2026-12-15 12:02Z | `eval_512k_test_v131_post138_compact_gemma4` | `direct_run` | `c82b281d*` · PR #138 · `v1.1.1+` | `v131_post138_blind_test350` | `compact` | `mlx-community/Qwen3.8-27B-4bit / mlx-community/gemma-4-26b-a4b-it-4bit` | 62.41% | 64.29% | 67.93% | 60.52% | 0.343 | — | — | — | — | `SEALED_HOLDOUT` | Post-PR #138 sealed blind 512k Test-350 official compact Gemma-4-26B judge |
+
+## Split: `public_all500` (`2` runs)
+
+| Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
+|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| 2026-12-23 15:57Z | `v3_p57c_token_routed_all500_gemma4` | `direct_run` | `edbc6aa0` · feat/v3-whole-doc-retrieval | `v3_b1_deep_logit_all500` | `onyx_2stage` | `Qwen/Qwen3.8-27B-FP8 / google/gemma-4-26B-A4B-it (334 bf16) + mlx-community/gemma-4-26b-a4b-it-4bit (166 4bit)` | 84.37% | 90.60% | 87.08% | 89.09% | — | — | — | — | 0 | `PASS_GATE` | V3 P57c secondary Gemma-4-26B cross-judge (mixed precision 334 bf16 + 166 4bit disclosed, public-500 not blind) |
+| 2026-12-23 15:57Z | `v3_p57c_token_routed_all500_qwen35` | `direct_run` | `edbc6aa0` · feat/v3-whole-doc-retrieval | `v3_b1_deep_logit_all500` | `onyx_2stage` | `Qwen/Qwen3.8-27B-FP8 / Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` | 76.99% | 81.80% | 84.53% | 89.09% | — | — | — | — | 0 | `PROMOTED` | V3 P57c token-routed 54k GPU synthesis (All-500 primary frozen Qwen3.5 ruler, public-500 not blind) |
+
+## Split: `test350_public` (`1` runs)
+
+| Date (UTC) | Run Tag | Kind | Git / PR / Tag | LA Cache | Rubric | Synth / Judge | Overall | Corr | Comp | Doc Rec | Extra | Chars P50 | TTFT s | Synth s | FB | Verdict | What Changed & Why |
+|---|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| 2026-12-23 15:57Z | `v3_p57c_token_routed_test350_qwen35` | `direct_run` | `edbc6aa0` · feat/v3-whole-doc-retrieval | `v3_b1_deep_logit_all500` | `onyx_2stage` | `Qwen/Qwen3.8-27B-FP8 / Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` | 77.23% | 82.00% | 85.26% | 88.63% | — | — | — | — | 0 | `PROMOTED` | V3 P57c Test-350 subset of public-500 under frozen Qwen3.5 ruler (not blind) |

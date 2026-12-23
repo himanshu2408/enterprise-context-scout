@@ -126,7 +126,7 @@ uv run context-scout distill \
   --source-dir /path/to/your/repos \
   --num-samples 200
 
-# 3a. Train locally on Apple Silicon (M5 Pro 48GB) via mlx-lm (freezes all 128 MoE router.proj gates)
+# 3a. Train locally on Apple Silicon (48 GB unified memory) via mlx-lm (freezes all 128 MoE router.proj gates)
 uv run context-scout train \
   --domain-id platform_infra_scout \
   --steps 400 \

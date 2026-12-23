@@ -391,7 +391,11 @@ def test_pr_b_mlx_qwen3_batched_logits_truncation_helper_cache_and_lock(
             return seq
 
         monkeypatch.setattr(provider, "_encode_pair", _cap_encode)
-        cache_calls: dict[str, Any] = {"limit": None, "cleared": 0, "cache_mem": 300 * 1024 * 1024}
+        cache_calls: dict[str, Any] = {
+            "limit": None,
+            "cleared": 0,
+            "cache_mem": 5 * 1024 * 1024 * 1024,
+        }
         fake_mx = sys.modules["mlx.core"]
         monkeypatch.setattr(
             fake_mx, "set_cache_limit", lambda v: cache_calls.__setitem__("limit", v), raising=False
@@ -411,7 +415,7 @@ def test_pr_b_mlx_qwen3_batched_logits_truncation_helper_cache_and_lock(
             docs = [("long " * 80) + str(i) for i in range(10)]
             scores = provider.score_pairs("which timeout?", docs)
         m_load.assert_called_once_with("mlx-community/Qwen3-Reranker-0.6B-4bit")
-        assert cache_calls["limit"] == 256 * 1024 * 1024
+        assert cache_calls["limit"] == 4 * 1024 * 1024 * 1024
         assert cache_calls["cleared"] == 1
         assert int(get_process_mlx_cache().stats()["misses"]) == proc_misses_before
         assert locked == ["enter", "exit"]
@@ -419,7 +423,7 @@ def test_pr_b_mlx_qwen3_batched_logits_truncation_helper_cache_and_lock(
             (8, 160),
             (2, 160),
         ]
-        # Verify 64-token bucketing on short sequences and no clear_cache when <= 256 MiB
+        # Verify 64-token bucketing on short sequences and no clear_cache when <= 4 GiB
         bucket_prov = MLXQwen3CausalRerankerProvider(
             model_id="mlx-community/Qwen3-Reranker-0.6B-4bit",
             max_length=512,
@@ -552,12 +556,12 @@ def test_pr_b_two_stage_cascade_per_query_grouping_and_blend() -> None:
     tail_max = max(r.rerank_score for r in res if int(r.candidate_id.split("_")[1]) >= 36)
     assert tail_max < top_36_min
 
-    # Per-query grouping in score_pair_tuples keeps Hop-2 conditioned query pairs (40 + 10)
+    # Per-query grouping splits Stage-2 budget across groups: max(6, min(12, 36 // 2)) = 12
     seen_s2_tuples.clear()
     mixed_pairs = [("q1", f"d{i}") for i in range(45)] + [("q2_cond", f"d{i}") for i in range(10)]
     mixed_scores = cascade.score_pair_tuples(mixed_pairs)
     assert len(mixed_scores) == 55
-    assert sum(1 for q, _ in seen_s2_tuples if q == "q1") == 36
+    assert sum(1 for q, _ in seen_s2_tuples if q == "q1") == 12
     assert sum(1 for q, _ in seen_s2_tuples if q == "q2_cond") == 10
 
 

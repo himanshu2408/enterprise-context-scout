@@ -661,16 +661,17 @@ def test_pr5_compact_helper_mlx_slot_preserves_primary_weights(
     assert (ACCURATE_MLX_MODEL_ID, "") in get_process_mlx_cache().entries
     assert ("mlx-community/gemma-4-e4b-it-4bit", "") in get_helper_mlx_cache().entries
 
-    # Gap-planner helper path (use_helper_model=True) locks FAST_MLX_MODEL_ID by default (Option A)
+    # V2 M0a: when SCOUT_BENCH_HELPER_MODEL_ID is unset, build_live_mlx_complete_fn keeps
+    # resident ACCURATE_MLX_MODEL_ID pinned (0 evictions); compact override uses helper slot.
     monkeypatch.delenv("SCOUT_BENCH_HELPER_MODEL_ID", raising=False)
     helper_fn = build_live_mlx_complete_fn(domain_id="default", principal=principal)
     out = helper_fn("Plan gap search", 512)
     assert out == '{"sufficient": true}'
-    assert (FAST_MLX_MODEL_ID, "") in get_process_mlx_cache().entries
+    assert (ACCURATE_MLX_MODEL_ID, "") in get_process_mlx_cache().entries
+    assert get_process_mlx_cache().evictions == evictions_before
     assert loaded_models == [
         ACCURATE_MLX_MODEL_ID,
         "mlx-community/gemma-4-e4b-it-4bit",
-        FAST_MLX_MODEL_ID,
     ]
 
     # decompose_query_json must keep using primary/speed-tier model, never use_helper_model=True

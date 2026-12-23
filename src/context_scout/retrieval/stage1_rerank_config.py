@@ -185,3 +185,25 @@ def resolve_stage1_reranker_config(
             resolved_len = int(cfg_len) if cfg_len is not None else DEFAULT_STAGE1_MAX_LENGTH
 
     return resolved_model, max(64, resolved_len)
+
+
+def merge_cascade_group(
+    g_idx: Sequence[int],
+    s1: Sequence[float],
+    s2: dict[int, float],
+    *,
+    stage2_weight: float,
+    eff_n: int,
+) -> dict[int, float]:
+    """Blends Stage-1 and Stage-2 scores for top_n and caps tail strictly below top_n."""
+    w2, w1 = stage2_weight, 1.0 - stage2_weight
+    top_g = sorted(g_idx, key=lambda i: (-s1[i], i))[:eff_n]
+    top_set = set(top_g)
+    out = {i: round(max(0.0, min(1.0, w2 * s2[i] + w1 * float(s1[i]))), 6) for i in top_g}
+    tail = [i for i in g_idx if i not in top_set]
+    if tail and out:
+        tail_cap = max(0.0, min(out.values()) - 1e-4)
+        denom = max(max(float(s1[i]) for i in tail), 1e-6)
+        for i in tail:
+            out[i] = round(min(float(s1[i]), tail_cap * (float(s1[i]) / denom)), 6)
+    return out

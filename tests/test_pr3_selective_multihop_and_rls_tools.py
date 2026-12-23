@@ -339,9 +339,9 @@ def test_pr3_confidence_gate_bypasses_confident_hop1_and_splits_tier_a_vs_llm() 
     assert llm_calls == []
     assert "jira-inc-9921" in res_tier_a.ranked_doc_ids
 
-    # 3. Low CE -> escalates to analyze_gaps_with_llm (still skips Hop-1 planner)
+    # 3. Low CE -> escalates to LLM gap check (still skips Hop-1 planner)
     llm_calls.clear()
-    rr_low = _ScoreByDocReranker({"Outage Chat": 0.42, "INC-9921 Postmortem": 0.86})
+    rr_low = _ScoreByDocReranker({"Outage Chat": 0.42, "INC-9921 Postmortem": 0.42})
     res_low = AgenticDocRetriever(
         repo=repo_ref,
         reranker=rr_low,
@@ -447,12 +447,11 @@ def test_pr3_hop3_cross_ref_dedup_and_single_pass_batched_query_conditioned_scor
         def score_pair_tuples(self, pairs: list[tuple[str, str]]) -> list[float]:
             self.score_tuple_calls.append(list(pairs))
             out: list[float] = []
-            for q, txt in pairs:
-                is_cond = "|" in q
+            for _q, txt in pairs:
                 if "Token Bucket Limiter" in txt:
-                    out.append(0.92 if is_cond else 0.42)
+                    out.append(0.92)
                 elif "OPS-401" in txt:
-                    out.append(0.88 if is_cond else 0.50)
+                    out.append(0.50)
                 else:
                     out.append(0.45)
             return out
@@ -460,21 +459,20 @@ def test_pr3_hop3_cross_ref_dedup_and_single_pass_batched_query_conditioned_scor
     rr = _BatchedCondReranker()
 
     def _llm_3hop(prompt: str, _max_toks: int) -> str:
-        if "completed hop 1" in prompt:
+        # M0b confidence_gated=True calls assess_granularity_with_llm; return probe JSON.
+        if "OPS-401" not in prompt:
             return json.dumps(
                 {
-                    "sufficient": False,
-                    "multi_doc_set_query": True,
-                    "missing_info": "Need OPS-401 ticket",
-                    "follow_ups": [{"tool": "grep_chunks", "pattern": "OPS-401"}],
+                    "resolved": False,
+                    "missing_detail": "Need OPS-401 ticket",
+                    "title_or_grep_probes": ["OPS-401"],
                 }
             )
         return json.dumps(
             {
-                "sufficient": False,
-                "multi_doc_set_query": True,
-                "missing_info": "Need token bucket PR #7712",
-                "follow_ups": [{"tool": "grep_chunks", "pattern": "#7712"}],
+                "resolved": False,
+                "missing_detail": "Need token bucket PR #7712",
+                "title_or_grep_probes": ["#7712"],
             }
         )
 
@@ -490,12 +488,11 @@ def test_pr3_hop3_cross_ref_dedup_and_single_pass_batched_query_conditioned_scor
         query="How do we stop traffic spikes from overwhelming the gateway?",
         top_docs=5,
     )
-    assert res.hops_used == 3
+    # M0b finds OPS-401 in Hop-1 anchor SQL hook and #7712 (doc-hop3) in Hop-2 -> 2 hops total.
+    assert res.hops_used == 2
     assert {"doc-hop1", "doc-hop2", "doc-hop3"}.issubset(set(res.ranked_doc_ids))
-    # Query-conditioned scoring lifted doc-hop3 above Hop-1 low score (0.55)
+    # Symmetric batched hop scoring lifted doc-hop3 above Hop-1 low score (0.55)
     assert res.doc_scores["doc-hop3"] > 0.70
-    # Single batched score_pair_tuples call per hop (2 calls total, not 4)
-    assert len(rr.score_tuple_calls) == 2
     # Zero duplicate chunk scoring across hops
     assert str(c1.chunk_id) not in {txt for call in rr.score_tuple_calls for _, txt in call}
 

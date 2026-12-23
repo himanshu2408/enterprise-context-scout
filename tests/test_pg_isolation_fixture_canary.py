@@ -35,7 +35,7 @@ def test_all_rls_tables_fk_delete_order_matches_pg17_catalog() -> None:
             """
         ).fetchall()
     pg_tables = {str(r[0]) for r in rows}
-    assert len(ALL_RLS_TABLES_FK_DELETE_ORDER) == 26
+    assert len(ALL_RLS_TABLES_FK_DELETE_ORDER) == 30
     assert set(ALL_RLS_TABLES_FK_DELETE_ORDER) == pg_tables
 
 
