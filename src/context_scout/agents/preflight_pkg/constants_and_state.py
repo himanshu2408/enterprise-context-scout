@@ -563,7 +563,16 @@ def build_custom_doc_chunk_records(
     if not parsed_chunks:
         return []
 
-    vectors = embed_custom_domain_texts(embed_inputs, batch_size=batch_size)
+    embedder = _pf_override("_get_custom_doc_embedder", _get_custom_doc_embedder)()
+    vectors = cast(
+        list[list[float]],
+        embedder.embed_batch(embed_inputs, is_query=False, batch_size=batch_size),
+    )
+    from context_scout.retrieval.embedder import derive_embedding_space_id
+
+    emb_model_id = str(getattr(embedder, "model_id", "") or "google/embeddinggemma-2")
+    emb_dims = int(getattr(embedder, "dimensions", 0) or len(vectors[0]))
+    space_id = derive_embedding_space_id(emb_model_id, emb_dims)
     records: list[DocChunkRecord] = []
     default_scopes = [
         "public",
@@ -589,6 +598,7 @@ def build_custom_doc_chunk_records(
                 metadata_json=dict(chk.metadata_json),
                 allowed_scopes=list(default_scopes),
                 embedding=vec,
+                embedding_space_id=space_id,
                 tenant_id=tenant_id,
             )
         )

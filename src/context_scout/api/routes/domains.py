@@ -55,6 +55,11 @@ def _query_rls_domain_counts(principal: PrincipalContext) -> dict[str, dict[str,
                 for domain_id, row_count in rows:
                     entry = counts.setdefault(str(domain_id), {})
                     entry[key] = int(row_count) if isinstance(row_count, (int, str)) else 0
+        from context_scout.retrieval_v3.live_service import query_v3_document_counts
+
+        for domain_id, v3_cnt in query_v3_document_counts(conn_mgr, principal).items():
+            entry = counts.setdefault(str(domain_id), {})
+            entry["v3_documents_count"] = v3_cnt
     except Exception as exc:
         logger.debug("Live domain count query skipped (%s): %s", type(exc).__name__, exc)
     return counts
@@ -66,7 +71,7 @@ def build_domain_details(
 ) -> list[DomainDetail]:
     """Build enriched DomainDetail records combining manifests, adapter health, and PG17 counts."""
     repo_root = get_repo_root()
-    manifests = registry.load_all()
+    manifests = registry.load_all(principal=principal)
     rls_counts = _query_rls_domain_counts(principal)
     domain_details: list[DomainDetail] = []
 
@@ -111,6 +116,7 @@ def build_domain_details(
                 default_scopes=list(manifest.default_scopes),
                 doc_chunks_count=domain_counts.get("doc_chunks_count", 0),
                 documents_count=domain_counts.get("documents_count", 0),
+                v3_documents_count=domain_counts.get("v3_documents_count", 0),
                 code_files_count=domain_counts.get("code_files_count", 0),
                 ast_symbols_count=domain_counts.get("ast_symbols_count", 0),
                 manifest=manifest,

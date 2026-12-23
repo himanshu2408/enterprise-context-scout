@@ -139,7 +139,20 @@ def cmd_seed_demo(
     de_scopes = ["public", "public_eng", "domain:data_engineering", f"domain:{de_domain_id}"]
     poly_scopes = ["public", "public_eng", f"domain:{poly_domain_id}"]
 
-    embedder = get_embedding_provider()
+    from context_scout.retrieval.embedder import resolve_onboarding_embedding_model
+
+    resolved_emb_model, resolved_emb_dims, resolved_emb_space_id = (
+        resolve_onboarding_embedding_model(
+            cfg.embedding_model_id if "embedding_model_id" in cfg.model_fields_set else None,
+            cfg.embedding_dimensions if "embedding_dimensions" in cfg.model_fields_set else None,
+            force_vector_768=True,
+        )
+    )
+    embedder = get_embedding_provider(
+        settings=cfg,
+        model_id=resolved_emb_model,
+        dimensions=resolved_emb_dims,
+    )
 
     # ------------------------------------------------------------------
     # 1. code_architecture_scout (100% of src/context_scout + tf + helm)
@@ -226,6 +239,7 @@ def cmd_seed_demo(
         commit_sha=head_commit_sha,
         tenant_id=resolved_tid,
         embed=True,
+        embedder=embedder,
     )
 
     # Seed 1 real Copy-on-Write MR overlay (ref_snapshots + overlay_file_deltas) on StateReconciler.
@@ -678,6 +692,9 @@ def cmd_seed_demo(
         "quick": quick,
         "tenant_id": str(resolved_tid),
         "commit_sha": head_commit_sha,
+        "embedding_model_id": resolved_emb_model,
+        "embedding_dimensions": resolved_emb_dims,
+        "embedding_space_id": resolved_emb_space_id,
         "domain_packs_registered": sorted(manifests.keys()),
         "code_architecture_scout": {
             "code_files": len(code_file_records),
@@ -726,6 +743,23 @@ def main(argv: list[str] | None = None) -> int:
             tenant_id=args.tenant_id,
             skip_migrations=args.skip_migrations,
             quick=args.quick,
+        )
+        print(json.dumps(out, indent=2))
+        return 0
+    if args.command == "ingest-docs":
+        from context_scout.retrieval_v3.ingest import ingest_docs_to_v3
+
+        out = ingest_docs_to_v3(
+            args.path,
+            domain_id=args.domain_id,
+            tenant_id=args.tenant_id,
+            allowed_scopes=args.allowed_scopes or None,
+            source_type=args.source_type,
+            replace_domain=bool(args.replace),
+            skip_migrations=bool(args.skip_migrations),
+            write_chunks=not bool(args.no_chunks),
+            build_bm25s=bool(args.build_bm25s),
+            domains_dir=args.domains_dir,
         )
         print(json.dumps(out, indent=2))
         return 0

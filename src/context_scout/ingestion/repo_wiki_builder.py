@@ -56,6 +56,7 @@ class RepoWikiBuilder:
         commit_sha: str = "HEAD",
         tenant_id: UUID = DEFAULT_TENANT_ID,
         embed: bool = True,
+        embedder: Any | None = None,
     ) -> list[DocChunkRecord]:
         """Builds living Markdown wiki DocChunkRecords isolated by allowed_scopes enclaves."""
         repo_files = [
@@ -367,12 +368,19 @@ class RepoWikiBuilder:
             headers.append(hdr)
             embed_inputs.append(f"{hdr}\n{content}")
 
+        active_embedder = embedder if embedder is not None else get_embedding_provider()
         if embed and embed_inputs:
-            embeddings = get_embedding_provider().embed_batch(embed_inputs, is_query=False)
+            embeddings = active_embedder.embed_batch(embed_inputs, is_query=False)
         else:
-            dim = get_embedding_provider().dimensions
+            dim = active_embedder.dimensions
             val = 1.0 / (dim**0.5)
             embeddings = [[val] * dim for _ in embed_inputs]
+        from context_scout.retrieval.embedder import derive_embedding_space_id
+
+        emb_space_id = derive_embedding_space_id(
+            str(getattr(active_embedder, "model_id", "google/embeddinggemma-2")),
+            int(getattr(active_embedder, "dimensions", len(embeddings[0]) if embeddings else 768)),
+        )
 
         records: list[DocChunkRecord] = []
         for idx, (
@@ -405,6 +413,7 @@ class RepoWikiBuilder:
                     metadata_json=meta,
                     allowed_scopes=list(scope_key),
                     embedding=embeddings[idx],
+                    embedding_space_id=emb_space_id,
                     source_type="repo_wiki",
                     version_str=ver_str,
                     is_stale=False,

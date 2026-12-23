@@ -38,6 +38,16 @@ from context_scout.retrieval_v3.hydrate import (
     merge_duplicate_rows,
     parse_synthesis_response,
 )
+from context_scout.retrieval_v3.ingest import ingest_docs_to_v3
+from context_scout.retrieval_v3.live_service import (
+    LiveV3DocumentService,
+    V3RetrievalResponse,
+    detect_domain_dense_space,
+    fetch_allowed_doc_ids,
+    has_v3_documents,
+    query_v3_document_counts,
+    verify_v3_doc_quote,
+)
 from context_scout.retrieval_v3.pipeline import RetrievalV3Pipeline
 from context_scout.retrieval_v3.pool import (
     apply_soft_source_boost,
@@ -77,6 +87,7 @@ __all__ = [
     "DenseChunkChannel",
     "HydratedContext",
     "HydratedDocument",
+    "LiveV3DocumentService",
     "LogitCascadeReranker",
     "MLXLLMBackend",
     "MLXQwenRerankBackend",
@@ -92,6 +103,7 @@ __all__ = [
     "RetrievalV3Pipeline",
     "RouterPrior",
     "V3LLMBackend",
+    "V3RetrievalResponse",
     "VerificationRecord",
     "allocate_token_caps",
     "apply_soft_source_boost",
@@ -102,14 +114,20 @@ __all__ = [
     "build_pointwise_verify_prompt",
     "calibrate_q06_bf16_to_4bit_prob",
     "compress_text_head_mid_tail",
+    "detect_domain_dense_space",
     "extract_date_hint",
+    "fetch_allowed_doc_ids",
     "fetch_documents_v3_by_ids",
+    "has_v3_documents",
+    "ingest_docs_to_v3",
     "is_multidoc_query_p57",
     "logit",
     "merge_duplicate_rows",
     "parse_synthesis_response",
+    "query_v3_document_counts",
     "rank_logit_cascade",
     "rrf_fuse",
     "sigmoid",
     "verify_quote_verbatim",
+    "verify_v3_doc_quote",
 ]

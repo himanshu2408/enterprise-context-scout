@@ -675,7 +675,8 @@ def _probe_rbac(mod: types.ModuleType) -> None:
     )
 
     class _FakeRegistry:
-        def get(self, domain_id: str) -> DomainPackManifest:
+        def get(self, domain_id: str, principal: Any = None) -> DomainPackManifest:
+            _ = principal
             if domain_id == "code_architecture_scout":
                 return manifest
             raise KeyError(domain_id)

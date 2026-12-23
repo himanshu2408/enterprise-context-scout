@@ -454,6 +454,7 @@ export interface DomainInfo {
   default_scopes: string[];
   doc_chunks_count: number;
   documents_count: number;
+  v3_documents_count?: number;
   code_files_count: number;
   ast_symbols_count: number;
   base_model_id: string;
@@ -496,6 +497,7 @@ export interface BackendDomainDetail {
   default_scopes?: string[];
   doc_chunks_count?: number;
   documents_count?: number;
+  v3_documents_count?: number;
   code_files_count?: number;
   ast_symbols_count?: number;
   manifest: BackendDomainManifest;

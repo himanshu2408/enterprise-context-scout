@@ -34,9 +34,11 @@
 
 **Prerequisites:** [`uv`](https://docs.astral.sh/uv/), Python `3.11–3.13`, Node.js `20+`, and Docker.
 
-> **Embedding Model Auth Before Step 3 (`seed-demo`):** `seed-demo` computes real neural embeddings (never zero vectors or PRNG hashes).
-> - **Default (`google/embeddinggemma-2`, 768d):** Accept the Gemma license on Hugging Face and run `uv run hf auth login` once (or export `HF_TOKEN`).
-> - **Zero-Token Ungated Option:** Set `SCOUT_EMBEDDING_MODEL_ID=BAAI/bge-m3` and `SCOUT_EMBEDDING_DIMENSIONS=1024` in `.env` right after Step 2.
+> **Zero-Token Default Embeddings (`Qwen/Qwen3-Embedding-0.6B`, 768d MRL, Apache-2.0):** `seed-demo` and `ingest-docs` compute real neural embeddings (never zero vectors or PRNG hashes) with **zero Hugging Face token required**.
+> - `.env.example` sets both `SCOUT_EMBEDDING_MODEL_ID=Qwen/Qwen3-Embedding-0.6B` and `SCOUT_EMBEDDING_DIMENSIONS=768` so `vector(768)` columns and `idx_doc_chunks_halfvec_768` match losslessly.
+> - **Optional `google/embeddinggemma-2` (768d):** Accept its license on Hugging Face, run `uv run hf auth login` once (or export `HF_TOKEN`), and set `SCOUT_EMBEDDING_MODEL_ID=google/embeddinggemma-2`.
+> - **Ingest your own docs into V3 whole-doc hybrid retrieval (`doc_documents_v3`):**
+>   `uv run context-scout ingest-docs ./examples/sample_corpora/data_engineering --domain my_docs_v3`
 
 ```bash
 # 1. Install backend & UI dependencies (add --extra retrieval-v3 for optional SQL-scoped bm25s)
@@ -172,7 +174,7 @@ Detailed walkthroughs for every hardware tier live in the **[GitHub Wiki](https:
 
 | Track | What You Get Running | Minimum Hardware | Model Downloads & Auth | Deep-Dive Guide |
 | :--- | :--- | :--- | :--- | :--- |
-| **Track 1: Retrieval & Control Plane Sandbox** *(Start here)* | PG17 `30/30` `FORCE RLS`, `seed-demo` (4 domains + branch overlay), `:8080` API & MCP, React Workbench `:5173` | macOS / Linux (`8 GB+ RAM`), Docker, Python `3.11–3.13`, Node `20+` | Embedder only: `google/embeddinggemma-2` (~1.2 GB, `hf auth login`) **or** ungated `BAAI/bge-m3` (~2.2 GB, zero token) | [Wiki: Getting Started](https://github.com/himanshu2408/enterprise-context-scout/wiki/Getting-Started) |
+| **Track 1: Retrieval & Control Plane Sandbox** *(Start here)* | PG17 `30/30` `FORCE RLS`, `seed-demo` (4 domains + branch overlay), `ingest-docs` (V3 whole-doc), `:8080` API & MCP, React Workbench `:5173` | macOS / Linux (`8 GB+ RAM`), Docker, Python `3.11–3.13`, Node `20+` | Embedder only: ungated `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL, Apache-2.0, zero token) **or** `google/embeddinggemma-2` (`hf auth login`) | [Wiki: Getting Started](https://github.com/himanshu2408/enterprise-context-scout/wiki/Getting-Started) |
 | **Track 2: Live Local Open-Weights LLM (`mlx-lm` or `vLLM` / `SGLang`)** | Track 1 + `$0` local generation (`Gemma 4` default or BYO `Qwen3`/`Qwen3.8`/`Devstral`/`Llama 4`/`DeepSeek`/`Phi-4`/`Granite`) | Apple Silicon (`32–48 GB` for `26B-A4B-4bit`, `16 GB` for `E4B-4bit`) **or** CUDA GPU (`24 GB+ VRAM`, CUDA `12.8`) | `~14–15 GB` (`26B-4bit`) or `~4–5 GB` (`E4B-4bit`) or BYO `.safetensors` weights | [Wiki: Local Models & BYO Open Weights](https://github.com/himanshu2408/enterprise-context-scout/wiki/Local-Models-and-BYO-Open-Weights) |
 | **Track 3: Custom Repos/Docs & `rsLoRA` Training** | Declarative `DomainPack` onboarding (`init-domain` -> `sync` -> `distill` -> `train`), 3-way SHA-256 split audit, base-model migration | Apple Silicon `32–48 GB` (`--mlx-native`) **or** CUDA GPU (`--extra cu128 --extra gpu-train`) **or** Vertex AI | Base weights + distilled JSONL trajectories (`use_rslora=True`, `0/10` canary gate) | [Wiki: Custom Domains & rsLoRA](https://github.com/himanshu2408/enterprise-context-scout/wiki/Custom-Domains-and-rsLoRA-Training) |
 | **Track 4: Enterprise Compose & Multi-Cloud K8s** | 4-image hardened Compose (`Nginx -> Uvicorn -> Redis 7.4 -> PG17 -> Zoekt -> vLLM`) or GKE/EKS/AKS/On-Prem K8s + DR | Docker Compose `v2` or Kubernetes `1.29+` | Pre-staged offline HF cache (`HF_HUB_OFFLINE=1`) | [Wiki: Operations, Deployment & DR](https://github.com/himanshu2408/enterprise-context-scout/wiki/Operations-Deployment-and-DR) |

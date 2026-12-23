@@ -210,6 +210,13 @@ def _collect_code_domain_records(
         [txt for _, txt in pending_symbols],
         batch_size=batch_size,
     )
+    from context_scout.retrieval.embedder import derive_embedding_space_id
+
+    emb_model_id = str(getattr(embedder, "model_id", "") or "google/embeddinggemma-2")
+    emb_dims = int(
+        getattr(embedder, "dimensions", 0) or (len(embed_vecs[0]) if embed_vecs else 768)
+    )
+    space_id = derive_embedding_space_id(emb_model_id, emb_dims)
     ast_symbol_records: list[ASTSymbolRecord] = [
         ASTSymbolRecord(
             symbol_id=sym_rec.symbol_id,
@@ -223,6 +230,7 @@ def _collect_code_domain_records(
             contextual_summary=sym_rec.contextual_summary,
             allowed_scopes=sym_rec.allowed_scopes,
             embedding=vec,
+            embedding_space_id=space_id,
             repo_id=sym_rec.repo_id,
             repo_qualified_id=sym_rec.repo_qualified_id,
             bare_name=sym_rec.bare_name,
@@ -488,7 +496,12 @@ def _chunk_and_embed_docs(
     if not parsed_chunks:
         return (files_extracted, [])
 
+    from context_scout.retrieval.embedder import derive_embedding_space_id
+
     vecs = _batch_embed_sorted(embedder, embed_inputs, batch_size=batch_size)
+    emb_model_id = str(getattr(embedder, "model_id", "") or "google/embeddinggemma-2")
+    emb_dims = int(getattr(embedder, "dimensions", 0) or (len(vecs[0]) if vecs else 768))
+    space_id = derive_embedding_space_id(emb_model_id, emb_dims)
     records: list[DocChunkRecord] = [
         DocChunkRecord(
             chunk_id=uuid.uuid5(
@@ -514,6 +527,7 @@ def _chunk_and_embed_docs(
             metadata_json=dict(chk.metadata_json),
             allowed_scopes=list(allowed_scopes),
             embedding=vec,
+            embedding_space_id=space_id,
             tenant_id=tenant_id,
         )
         for chk, vec in zip(parsed_chunks, vecs, strict=True)
