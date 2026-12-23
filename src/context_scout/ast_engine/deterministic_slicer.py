@@ -641,6 +641,95 @@ class DeterministicSlicer:
         }
         return any(diff > 0 for diff in counts.values())
 
+    @staticmethod
+    def _kmp_find_subsequence(haystack: list[str], needle: list[str]) -> int:
+        """O(n + m) Knuth-Morris-Pratt subsequence search returning start index or -1."""
+        m = len(needle)
+        if m == 0 or len(haystack) < m:
+            return -1
+        lps = [0] * m
+        j = 0
+        for i in range(1, m):
+            while j > 0 and needle[i] != needle[j]:
+                j = lps[j - 1]
+            if needle[i] == needle[j]:
+                j += 1
+                lps[i] = j
+        j = 0
+        for i, tok in enumerate(haystack):
+            while j > 0 and tok != needle[j]:
+                j = lps[j - 1]
+            if tok == needle[j]:
+                j += 1
+                if j == m:
+                    return i - m + 1
+        return -1
+
+    @staticmethod
+    def _strip_zero_width(text: str) -> str:
+        return re.sub(r"[\u200b-\u200d\ufeff\xad]", "", text)
+
+    def _find_whitespace_normalized_span(
+        self,
+        norm_quote: str,
+        norm_source: str,
+        *,
+        is_doc_prose: bool,
+    ) -> str | None:
+        """O(n) token-span fallback strictly for cross-chunk whitespace/formatting spacing."""
+        clean_q = self._strip_zero_width(norm_quote)
+        clean_s = self._strip_zero_width(norm_source)
+        if clean_q in clean_s:
+            return clean_q
+
+        # 1. Exact full-token KMP (handles spacing differences around punctuation/operators).
+        q_toks = self.tokenize(clean_q)
+        s_matches = list(re.finditer(r"\w+|[^\w\s]", clean_s))
+        s_toks = [m.group(0) for m in s_matches]
+        if len(q_toks) >= 2 and any(any(c.isalnum() for c in t) for t in q_toks):
+            pos = self._kmp_find_subsequence(s_toks, q_toks)
+            if pos != -1:
+                start_ch = s_matches[pos].start()
+                end_ch = s_matches[pos + len(q_toks) - 1].end()
+                return clean_s[start_ch:end_ch]
+
+        # 2. Alphanumeric token-span KMP for cross-chunk whitespace / markdown normalization.
+        if is_doc_prose:
+            q_alnum = [m.group(0) for m in re.finditer(r"[A-Za-z0-9]+", clean_q)]
+            s_alnum_m = list(re.finditer(r"[A-Za-z0-9]+", clean_s))
+            s_alnum = [m.group(0) for m in s_alnum_m]
+            if len(q_alnum) >= 2:
+                pos = self._kmp_find_subsequence(s_alnum, q_alnum)
+                if pos != -1:
+                    start_ch = s_alnum_m[pos].start()
+                    end_ch = s_alnum_m[pos + len(q_alnum) - 1].end()
+                    lead_m = re.match(r"^[^A-Za-z0-9]+", clean_q)
+                    if lead_m and re.sub(r"[\s*_`]+", "", lead_m.group(0)):
+                        while start_ch > 0 and not clean_s[start_ch - 1].isalnum():
+                            if clean_s[start_ch - 1].isspace():
+                                break
+                            start_ch -= 1
+                    trail_m = re.search(r"[^A-Za-z0-9]+$", clean_q)
+                    if trail_m and re.sub(r"[\s*_`]+", "", trail_m.group(0)):
+                        trail_sig_len = len(re.sub(r"[\s*_`]+", "", trail_m.group(0)))
+                        collected = 0
+                        while end_ch < len(clean_s) and not clean_s[end_ch].isalnum():
+                            ch = clean_s[end_ch]
+                            if ch.isspace() and collected >= trail_sig_len:
+                                break
+                            if not ch.isspace() and ch not in "*_`":
+                                collected += 1
+                            end_ch += 1
+                            if collected >= trail_sig_len:
+                                break
+                    candidate_span = clean_s[start_ch:end_ch]
+                    # Reject if non-whitespace / non-markdown-delimiter operators differ.
+                    sig_q = re.sub(r"[\s*_`]+", "", clean_q)
+                    sig_s = re.sub(r"[\s*_`]+", "", candidate_span)
+                    if sig_q == sig_s:
+                        return candidate_span
+        return None
+
     def verify_quote(
         self,
         quote: str,
@@ -683,6 +772,18 @@ class DeterministicSlicer:
                 token_overlap_ratio=1.0,
                 normalized_quote=norm_quote,
                 matched_source_segment=norm_quote,
+            )
+
+        # 2. O(n) normalized token-span fallback strictly for cross-chunk whitespace normalization
+        ws_span = self._find_whitespace_normalized_span(
+            norm_quote, norm_source, is_doc_prose=is_doc_prose
+        )
+        if ws_span is not None:
+            return QuoteVerificationResult(
+                is_valid=True,
+                token_overlap_ratio=1.0,
+                normalized_quote=norm_quote,
+                matched_source_segment=ws_span,
             )
 
         # 2. SequenceMatcher REMOVED (M4 Requirement 3: Zero Tolerance Substring)

@@ -429,3 +429,60 @@ def test_record_multihop_run_maps_full_subset_to_mh160_blind_and_reads_correctne
         assert e.total_queries == 160
         assert e.correctness == pytest.approx(0.7)
         assert e.completeness in (pytest.approx(0.68125), pytest.approx(0.70625))
+
+
+def test_ledger_refuses_to_overwrite_row_from_different_run(tmp_path: Path) -> None:
+    """Regression: same entry_id with another git_sha or timestamp must not replace history."""
+    base = _entry(split_id="dev150", run_tag="run_x").model_copy(update={"git_sha": "aaaaaaaa"})
+    append_ledger_entries("erb_512k_layer_a", [base], ledger_dir=tmp_path)
+    for update in (
+        {"git_sha": "bbbbbbbb"},
+        {"recorded_at_utc": "2026-12-14T10:00:00+00:00"},
+    ):
+        with pytest.raises(ValueError, match="entry_id"):
+            append_ledger_entries(
+                "erb_512k_layer_a", [base.model_copy(update=update)], ledger_dir=tmp_path
+            )
+    loaded = load_ledger_entries(tmp_path / "erb_512k_layer_a.jsonl")
+    assert [(e.git_sha, e.recorded_at_utc) for e in loaded] == [
+        ("aaaaaaaa", "2026-12-13T10:00:00+00:00")
+    ]
+
+
+def test_backfill_preserves_existing_live_row_and_dedups_copied_artifacts(tmp_path: Path) -> None:
+    """Backfill must not raise on or overwrite live-recorded rows, and must dedup copied files."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "benchmark_ledger_script",
+        Path(__file__).resolve().parents[1] / "scripts/benchmark_ledger.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    live = _entry(
+        split_id="dev50",
+        run_tag="tier1b_dev50_dbsf_1024",
+        recorded_at_utc="2026-12-13T22:18:49.471236+00:00",
+    ).model_copy(update={"git_sha": "648e84e7"})
+    append_ledger_entries("erb_512k_layer_a", [live], ledger_dir=tmp_path)
+
+    rederived_live = live.model_copy(
+        update={"git_sha": "3d7a11ed", "recorded_at_utc": "2026-12-13T22:18:49.214981+00:00"}
+    )
+    dup_a = _entry(
+        split_id="dev150",
+        run_tag="prb_dev150_fts_only_v5",
+        recorded_at_utc="2026-12-09T23:44:30.199542+00:00",
+    ).model_copy(update={"git_sha": "def72c29"})
+    dup_b = dup_a.model_copy(update={"recorded_at_utc": "2026-12-09T23:44:45.568750+00:00"})
+
+    mod._append_backfill_entries(
+        "erb_512k_layer_a", [rederived_live, dup_a, dup_b], ledger_dir=tmp_path
+    )
+    loaded = {e.entry_id: e for e in load_ledger_entries(tmp_path / "erb_512k_layer_a.jsonl")}
+    assert len(loaded) == 2
+    assert loaded[live.entry_id].git_sha == "648e84e7"
+    assert loaded[live.entry_id].recorded_at_utc == "2026-12-13T22:18:49.471236+00:00"
+    assert loaded[dup_a.entry_id].recorded_at_utc == "2026-12-09T23:44:45.568750+00:00"

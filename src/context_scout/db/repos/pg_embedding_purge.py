@@ -581,6 +581,10 @@ class _PgEmbeddingAndPurgeMixin:
             "repositories": 0,
             "doc_chunk_lexical": 0,
             "doc_chunks": 0,
+            "doc_summaries": 0,
+            "doc_entities": 0,
+            "doc_edges": 0,
+            "doc_documents_v3": 0,
             "confluence_pages": 0,
             "jira_issues": 0,
         }
@@ -599,6 +603,29 @@ class _PgEmbeddingAndPurgeMixin:
                 (domain_id, target_doc_id),
             )
             counts["doc_chunks"] += max(cur.rowcount or 0, 0)
+            cur_sum = conn.execute(
+                "DELETE FROM doc_summaries WHERE domain_id = %s AND doc_id = %s;",
+                (domain_id, target_doc_id),
+            )
+            counts["doc_summaries"] += max(cur_sum.rowcount or 0, 0)
+            cur_ent = conn.execute(
+                "DELETE FROM doc_entities WHERE domain_id = %s AND doc_id = %s;",
+                (domain_id, target_doc_id),
+            )
+            counts["doc_entities"] += max(cur_ent.rowcount or 0, 0)
+            cur_edg = conn.execute(
+                """
+                DELETE FROM doc_edges
+                WHERE domain_id = %s AND (src_doc_id = %s OR dst_doc_id = %s);
+                """,
+                (domain_id, target_doc_id, target_doc_id),
+            )
+            counts["doc_edges"] += max(cur_edg.rowcount or 0, 0)
+            cur_v3 = conn.execute(
+                "DELETE FROM doc_documents_v3 WHERE domain_id = %s AND doc_id = %s;",
+                (domain_id, target_doc_id),
+            )
+            counts["doc_documents_v3"] += max(cur_v3.rowcount or 0, 0)
 
         if confluence_page_id:
             cur = conn.execute(
@@ -801,5 +828,60 @@ class _PgEmbeddingAndPurgeMixin:
                 ),
             )
             counts["doc_chunks"] += max(cur_wiki.rowcount or 0, 0)
+            wiki_exact_1 = f"repo_wiki:{repo_name}"
+            wiki_like_1 = f"repo_wiki:{repo_name}:%"
+            wiki_exact_2 = f"repo_wiki:{clean_repo}"
+            wiki_like_2 = f"repo_wiki:{clean_repo}:%"
+            cur_ws = conn.execute(
+                """
+                DELETE FROM doc_summaries
+                WHERE domain_id = %s
+                  AND (doc_id = %s OR doc_id LIKE %s OR doc_id = %s OR doc_id LIKE %s);
+                """,
+                (domain_id, wiki_exact_1, wiki_like_1, wiki_exact_2, wiki_like_2),
+            )
+            counts["doc_summaries"] += max(cur_ws.rowcount or 0, 0)
+            cur_we = conn.execute(
+                """
+                DELETE FROM doc_entities
+                WHERE domain_id = %s
+                  AND (doc_id = %s OR doc_id LIKE %s OR doc_id = %s OR doc_id LIKE %s);
+                """,
+                (domain_id, wiki_exact_1, wiki_like_1, wiki_exact_2, wiki_like_2),
+            )
+            counts["doc_entities"] += max(cur_we.rowcount or 0, 0)
+            cur_wed = conn.execute(
+                """
+                DELETE FROM doc_edges
+                WHERE domain_id = %s
+                  AND (
+                      src_doc_id = %s OR src_doc_id LIKE %s
+                      OR src_doc_id = %s OR src_doc_id LIKE %s
+                      OR dst_doc_id = %s OR dst_doc_id LIKE %s
+                      OR dst_doc_id = %s OR dst_doc_id LIKE %s
+                  );
+                """,
+                (
+                    domain_id,
+                    wiki_exact_1,
+                    wiki_like_1,
+                    wiki_exact_2,
+                    wiki_like_2,
+                    wiki_exact_1,
+                    wiki_like_1,
+                    wiki_exact_2,
+                    wiki_like_2,
+                ),
+            )
+            counts["doc_edges"] += max(cur_wed.rowcount or 0, 0)
+            cur_wv3 = conn.execute(
+                """
+                DELETE FROM doc_documents_v3
+                WHERE domain_id = %s
+                  AND (doc_id = %s OR doc_id LIKE %s OR doc_id = %s OR doc_id LIKE %s);
+                """,
+                (domain_id, wiki_exact_1, wiki_like_1, wiki_exact_2, wiki_like_2),
+            )
+            counts["doc_documents_v3"] += max(cur_wv3.rowcount or 0, 0)
 
         return counts

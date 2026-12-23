@@ -219,7 +219,8 @@ def test_ecs_240_mps_oom_retries_smaller_mps_batch_and_restores_model_device() -
         def encode(self, inputs: list[str], **kwargs: Any) -> list[list[float]]:
             self.encode_calls.append(dict(kwargs))
             if "device" not in kwargs:
-                if kwargs.get("batch_size", 32) >= 32:
+                # Gemma-2 MPS clamps initial batch_size to 16 before OOM retry at 8.
+                if kwargs.get("batch_size", 32) >= 16:
                     raise RuntimeError("MPS backend out of memory")
                 if self.fail_small_mps:
                     raise RuntimeError("MPS retry still OOM")
@@ -238,7 +239,7 @@ def test_ecs_240_mps_oom_retries_smaller_mps_batch_and_restores_model_device() -
     assert all("device" not in c for c in m1.encode_calls)
     assert any(c.get("batch_size") == 8 for c in m1.encode_calls)
 
-    # Case 2: CPU fallback restores model back to ("mps", bfloat16) in finally.
+    # Case 2: CPU fallback restores model back to ("mps", float16) for Gemma-2 in finally.
     emb2 = LocalSemanticEmbedder(model_id="google/embeddinggemma-2", device="mps")
     m2 = _FakeModel(fail_small_mps=True)
     emb2._model = cast(Any, m2)
@@ -249,5 +250,5 @@ def test_ecs_240_mps_oom_retries_smaller_mps_batch_and_restores_model_device() -
         out2 = emb2.embed_batch(["hello world 2"], batch_size=32)
     assert len(out2) == 1
     assert ("cpu", torch.float32) in m2.to_calls
-    assert m2.to_calls[-1] == ("mps", torch.bfloat16)
+    assert m2.to_calls[-1] == ("mps", torch.float16)
     assert emb2.device == "mps"

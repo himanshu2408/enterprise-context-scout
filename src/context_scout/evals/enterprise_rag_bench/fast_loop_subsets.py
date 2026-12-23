@@ -393,16 +393,38 @@ def select_export_document_ids(
     max_docs_multi_cited: int = DEFAULT_EXPORT_MULTI_DOC_CITED_MAX,
     max_docs_with_scores: int = DEFAULT_EXPORT_DOC_MAX_WITH_SCORES,
     max_docs_without_scores: int = DEFAULT_EXPORT_DOC_MAX_FALLBACK,
+    doc_evidence: Sequence[Mapping[str, Any]] | None = None,
+    answer_text: str = "",
 ) -> list[str]:
-    """Selects non-abstained export document_ids gated on multi_doc_mode & verified citations."""
+    """Selects non-abstained export document_ids from citations, doc_evidence, and scores."""
     if abstained:
         return []
 
     verified = list(dict.fromkeys(str(d).strip() for d in verified_citation_doc_ids if str(d)))
+    ev_exact: list[str] = []
+    ev_supp: list[str] = []
+    ans_clean = answer_text.strip()
+    if doc_evidence and ans_clean:
+        for item in doc_evidence:
+            rel = str(item.get("relevance") or "").strip().lower()
+            if rel not in {"exact", "supporting"}:
+                continue
+            did = str(item.get("doc_id") or "").strip()
+            if not did or did == "unresolved_alias" or did.startswith("abstention_"):
+                continue
+            facts = [str(f).strip() for f in (item.get("facts") or ()) if str(f).strip()]
+            probe = facts or ([str(item.get("quote") or "").strip()] if item.get("quote") else [])
+            if probe and any(score_fact_grounding(f, ans_clean) for f in probe):
+                (ev_exact if rel == "exact" else ev_supp).append(did)
+    evidence_verified = list(dict.fromkeys([*ev_exact, *ev_supp]))
     supporting = list(dict.fromkeys(str(d).strip() for d in supporting_doc_ids if str(d)))
     prompt_fed = list(dict.fromkeys(str(d).strip() for d in (prompt_fed_doc_ids or ()) if str(d)))
-    out: list[str] = list(verified[:max_docs_with_scores])
+    out: list[str] = list(dict.fromkeys([*verified, *evidence_verified]))[:max_docs_with_scores]
     seen = set(out)
+    has_verified = bool(verified or evidence_verified)
+
+    if has_verified:
+        return out
 
     if retriever_doc_scores:
         allowed_fed = set(supporting) | set(prompt_fed) if prompt_fed else None
@@ -412,15 +434,9 @@ def select_export_document_ids(
             if str(did).strip() and (allowed_fed is None or str(did).strip() in allowed_fed)
         }
         if valid_scores:
-            if verified and not multi_doc_mode:
-                return out
             top_score = max(valid_scores.values())
-            if verified and multi_doc_mode:
-                threshold = max(multi_doc_cited_floor, top_score - 0.14)
-                cap = min(max_docs_with_scores, max(max_docs_multi_cited, len(out)))
-            else:
-                threshold = max(relevance_floor, relative_floor_ratio * top_score)
-                cap = max(max_docs_with_scores, len(out))
+            threshold = max(relevance_floor, relative_floor_ratio * top_score)
+            cap = max(max_docs_with_scores, len(out))
             supporting_set = set(supporting)
             candidate_pool = list(dict.fromkeys([*supporting, *prompt_fed, *valid_scores]))
             ranked_candidates = sorted(
@@ -439,8 +455,6 @@ def select_export_document_ids(
             if out:
                 return out
 
-    if verified and not multi_doc_mode:
-        return out
     cap_fallback = max(max_docs_without_scores, len(out))
     for did in supporting:
         if len(out) >= cap_fallback:
@@ -647,6 +661,7 @@ def build_agentic_doc_retriever(
     embed_fn: Callable[[str], list[float]] | None = None,
     max_hops: int = 3,
     llm_complete_fn: Callable[[str, int], str] | None = None,
+    aux_pool_fn: Callable[..., Sequence[Any]] | None = None,
 ) -> Any:
     """Instantiates AgenticDocRetriever, forwarding llm_complete_fn when supported."""
     from context_scout.agents.workflow_pkg.agentic_doc_retriever import AgenticDocRetriever
@@ -663,6 +678,8 @@ def build_agentic_doc_retriever(
     )
     if accepts_llm and llm_complete_fn is not None:
         kwargs["llm_complete_fn"] = llm_complete_fn
+    if "aux_pool_fn" in sig.parameters and aux_pool_fn is not None:
+        kwargs["aux_pool_fn"] = aux_pool_fn
     return AgenticDocRetriever(**kwargs)
 
 
@@ -825,7 +842,7 @@ def build_live_mlx_complete_fn(
     helper_override = (os.environ.get("SCOUT_BENCH_HELPER_MODEL_ID") or "").strip() or None
 
     def _complete(prompt: str, max_tokens: int = 256) -> str:
-        use_helper = max_tokens <= 512
+        use_helper = bool(helper_override) and max_tokens <= 512
         return str(
             client._call_in_process_mlx(
                 prompt,
@@ -982,6 +999,23 @@ def extract_layer_b_pack_result(
             or (vc.doc_id if vc.doc_id in known_doc_ids else "")
             for vc in brief_obj.verified_citations
         ]
+        parts = [
+            brief_obj.executive_summary,
+            brief_obj.formal_expression_or_rule or "",
+            "\n".join(brief_obj.core_findings_and_rules),
+        ]
+        if include_caveats:
+            parts.append("\n".join(brief_obj.domain_constraints_and_caveats))
+        ans_text = "\n".join(p for p in parts if p and p.strip())
+        doc_ev_items: list[dict[str, Any]] | None = None
+        raw_ev_json = (brief_obj.structured_metadata or {}).get("_doc_evidence_json")
+        if isinstance(raw_ev_json, str) and raw_ev_json.strip():
+            try:
+                loaded_ev = json.loads(raw_ev_json)
+                if isinstance(loaded_ev, list):
+                    doc_ev_items = [x for x in loaded_ev if isinstance(x, dict)]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                doc_ev_items = None
         is_live_llm_brief = synthesis_mode in {"live_base_gemma4_json", "live_qlora_json"}
         doc_ids = select_export_document_ids(
             abstained=False,
@@ -994,15 +1028,9 @@ def extract_layer_b_pack_result(
             retriever_doc_scores=retriever_doc_scores,
             prompt_fed_doc_ids=prompt_fed_doc_ids,
             multi_doc_mode=multi_doc_mode,
+            doc_evidence=doc_ev_items if is_live_llm_brief else None,
+            answer_text=ans_text,
         )
-        parts = [
-            brief_obj.executive_summary,
-            brief_obj.formal_expression_or_rule or "",
-            "\n".join(brief_obj.core_findings_and_rules),
-        ]
-        if include_caveats:
-            parts.append("\n".join(brief_obj.domain_constraints_and_caveats))
-        ans_text = "\n".join(p for p in parts if p and p.strip())
     else:
         synthesis_mode = res.synthesis_mode
         doc_ids = select_export_document_ids(

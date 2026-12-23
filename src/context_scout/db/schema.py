@@ -37,6 +37,10 @@ CANONICAL_PG17_TABLES: Final[frozenset[str]] = frozenset(
         "doc_chunk_lexical",
         "doc_term_stats",
         "doc_corpus_stats",
+        "doc_summaries",
+        "doc_entities",
+        "doc_edges",
+        "doc_documents_v3",
     }
 )
 
@@ -628,6 +632,62 @@ class DocCorpusStatsRecord:
     tenant_id: UUID = DEFAULT_TENANT_ID
 
 
+@dataclass(frozen=True)
+class DocSummaryRecord:
+    domain_id: str
+    doc_id: str
+    summary_text: str
+    acl_allow_principals: list[str]
+    source_type: str = "enterprise_doc"
+    doc_title: str | None = None
+    published_date: datetime | None = None
+    toc_json: list[dict[str, Any]] = field(default_factory=list)
+    metadata_json: dict[str, Any] = field(default_factory=dict)
+    embedding_space_id: str = "embeddinggemma-2-768"
+    embedding_halfvec: list[float] | None = None
+    summary_fts: str | None = None
+    created_at: datetime | None = None
+    id: UUID | None = None
+    tenant_id: UUID = DEFAULT_TENANT_ID
+
+
+@dataclass(frozen=True)
+class DocEntityRecord:
+    domain_id: str
+    doc_id: str
+    entity_norm: str
+    entity_kind: str
+    acl_allow_principals: list[str]
+    mention_count: int = 1
+    tenant_id: UUID = DEFAULT_TENANT_ID
+
+
+@dataclass(frozen=True)
+class DocEdgeRecord:
+    domain_id: str
+    src_doc_id: str
+    dst_doc_id: str
+    edge_kind: str
+    acl_allow_principals: list[str]
+    weight: float = 1.0
+    tenant_id: UUID = DEFAULT_TENANT_ID
+
+
+@dataclass(frozen=True)
+class DocDocumentV3Record:
+    domain_id: str
+    doc_id: str
+    content: str
+    content_sha256: str
+    allowed_scopes: list[str]
+    source_type: str = "enterprise_doc"
+    doc_title: str | None = None
+    date_hint: str | None = None
+    merged_row_count: int = 1
+    doc_len_tokens: int = 0
+    tenant_id: UUID = DEFAULT_TENANT_ID
+
+
 CANONICAL_TABLE_RECORD_CLASSES: Final[dict[str, type[Any]]] = {
     "domain_packs": DomainPackRecord,
     "code_files": CodeFileRecord,
@@ -655,4 +715,8 @@ CANONICAL_TABLE_RECORD_CLASSES: Final[dict[str, type[Any]]] = {
     "doc_chunk_lexical": DocChunkLexicalRecord,
     "doc_term_stats": DocTermStatsRecord,
     "doc_corpus_stats": DocCorpusStatsRecord,
+    "doc_summaries": DocSummaryRecord,
+    "doc_entities": DocEntityRecord,
+    "doc_edges": DocEdgeRecord,
+    "doc_documents_v3": DocDocumentV3Record,
 }

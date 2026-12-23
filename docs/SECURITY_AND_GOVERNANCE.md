@@ -17,12 +17,12 @@
 
 ---
 
-## 2. PostgreSQL 17 `FORCE ROW LEVEL SECURITY` (`src/context_scout/db/migrations/versions/0001..0030`)
+## 2. PostgreSQL 17 `FORCE ROW LEVEL SECURITY` (`src/context_scout/db/migrations/versions/0001..0037`)
 
-Tenant and repository isolation is enforced inside PostgreSQL 17 across all **23 public tables** (Alembic migrations `0001` through `0030`, `29` forward revisions `0002`–`0030`) so that even a compromised application query cannot read unauthorized rows:
+Tenant and repository isolation is enforced inside PostgreSQL 17 across all **30 public tables** (Alembic migrations `0001` through `0037`, including `doc_documents_v3` added in `0036`/`0037` for whole-document retrieval) so that even a compromised application query cannot read unauthorized rows:
 
 ```sql
--- Forced RLS on all 23 tenant-scoped tables (even table owners cannot bypass)
+-- Forced RLS on all 30 tenant-scoped tables (even table owners cannot bypass)
 ALTER TABLE code_files ENABLE ROW LEVEL SECURITY;
 ALTER TABLE code_files FORCE ROW LEVEL SECURITY;
 ALTER TABLE ast_symbols ENABLE ROW LEVEL SECURITY;
@@ -40,6 +40,7 @@ CREATE POLICY rls_code_files_scope ON code_files
     );
 ```
 
+- **SQL-Scoped Optional `BM25sWholeDocChannel` (`retrieval_v3/channels.py`):** When the optional `[retrieval-v3]` extra (`bm25s==0.3.17`, `PyStemmer==2.2.0.3`) is enabled, `BM25sWholeDocChannel` fails closed (`PermissionError`) unless passed the caller's SQL `FORCE RLS` `allowed_doc_ids` set from `doc_documents_v3`, ensuring zero out-of-band ACL bypass even for in-memory lexical scoring.
 - **Least-Privilege Runtime Role (`scout_app_user`):** Application connection pools (`RLSConnectionManager` via `psycopg_pool.ConnectionPool`) connect exclusively as `scout_app_user` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT`); superuser connections are rejected at runtime.
 - **Per-Transaction Scope & HNSW Recall Binding:** Every query executes inside an explicit `async with conn.transaction():` / `with conn_mgr.scoped_transaction(principal):` block that runs:
   ```sql
@@ -67,7 +68,7 @@ CREATE POLICY rls_code_files_scope ON code_files
 ## 3.5 Cross-Store `<60s` Secret Purge SLA, SCIM 2.0 Revocation & Tamper-Evident WORM Audit Chain
 
 - **Under-60-Second Cross-Store Secret Purge SLA (`POST /api/v1/admin/purge`, `ArtifactPurgeCoordinator`):**
-  - Authorized `compliance_officer` / `admin:purge` principals execute coordinated atomic purging across PostgreSQL 17 `FORCE RLS` tables (`code_files`, `ast_symbols`, `ast_edges`, `side_effects`, `doc_chunks`, `overlay_file_deltas`), derived repo-wiki chunks, remote Zoekt shards (strictly scoped as `{tenant_id}::{repo_name}`), GCS/S3 object storage artifacts, and Redis permission caches.
+  - Authorized `compliance_officer` / `admin:purge` principals execute coordinated atomic purging across PostgreSQL 17 `FORCE RLS` tables (`code_files`, `ast_symbols`, `ast_edges`, `side_effects`, `doc_chunks`, `doc_documents_v3`, `overlay_file_deltas`), derived repo-wiki chunks, remote Zoekt shards (strictly scoped as `{tenant_id}::{repo_name}`), GCS/S3 object storage artifacts, and Redis permission caches.
   - Every purge performs a post-delete sweep across all stores, asserts `residue_found == 0` under the `<60s` SLA (`sla_met=True`), and records a tamper-evident entry in `audit_events`.
 - **SCIM 2.0 Immediate Revocation & WORM Hash-Chained Audit Log (`audit_events`):**
   - `PATCH /api/v1/scim/v2/Users/{id}` with `active=false` immediately invalidates permission caches and rejects both OIDC JWKS JWTs and 2-part HMAC Bearer session tokens (`HTTP 403`).

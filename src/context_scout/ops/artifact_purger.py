@@ -555,6 +555,11 @@ class ArtifactPurgeCoordinator:
                 (domain_id, tgt_doc),
             ).fetchone()
             residue += int(str(r[0])) if r else 0
+            r_v3 = conn.execute(
+                "SELECT COUNT(*) FROM doc_documents_v3 WHERE domain_id = %s AND doc_id = %s;",
+                (domain_id, tgt_doc),
+            ).fetchone()
+            residue += int(str(r_v3[0])) if r_v3 else 0
         if confluence_page_id:
             r = conn.execute(
                 "SELECT COUNT(*) FROM confluence_pages "
@@ -654,6 +659,24 @@ class ArtifactPurgeCoordinator:
                     ),
                 ).fetchone()
                 residue += int(str(r_wiki[0])) if r_wiki else 0
+                r_wiki_v3 = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM doc_documents_v3
+                    WHERE domain_id = %s
+                      AND (
+                          doc_id = %s OR starts_with(doc_id, %s)
+                          OR doc_id = %s OR starts_with(doc_id, %s)
+                      );
+                    """,
+                    (
+                        domain_id,
+                        f"repo_wiki:{repo_name}",
+                        f"repo_wiki:{repo_name}:",
+                        f"repo_wiki:{clean_repo}",
+                        f"repo_wiki:{clean_repo}:",
+                    ),
+                ).fetchone()
+                residue += int(str(r_wiki_v3[0])) if r_wiki_v3 else 0
         elif commit_sha:
             r = conn.execute(
                 "SELECT COUNT(*) FROM code_files WHERE domain_id = %s AND git_commit_sha = %s;",

@@ -40,6 +40,25 @@ def _sanitize_pg_text(val: str) -> str:
     return val.replace("\x00", "")
 
 
+def _sanitize_pg_json_obj(val: object) -> object:
+    if isinstance(val, str):
+        return val.replace("\x00", "")
+    if isinstance(val, dict):
+        return {
+            (k.replace("\x00", "") if isinstance(k, str) else k): _sanitize_pg_json_obj(v)
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [_sanitize_pg_json_obj(x) for x in val]
+    if isinstance(val, tuple):
+        return [_sanitize_pg_json_obj(x) for x in val]
+    return val
+
+
+def _dump_pg_json(val: object) -> str:
+    return json.dumps(_sanitize_pg_json_obj(val))
+
+
 @lru_cache(maxsize=1)
 def _default_query_statement_timeout_ms() -> int:
     return ScoutSettings().query_statement_timeout_ms
@@ -104,22 +123,22 @@ class _PgDocChunksSearchMixin:
                 record.chunk_id,
                 record.tenant_id,
                 record.domain_id,
-                record.doc_id,
+                _sanitize_pg_text(record.doc_id),
                 _sanitize_pg_text(record.doc_title),
-                record.source_uri,
+                _sanitize_pg_text(record.source_uri),
                 market_val,
                 record.published_date,
                 record.authority_weight,
                 _sanitize_pg_text(record.section_heading),
                 _sanitize_pg_text(record.contextual_header),
                 _sanitize_pg_text(record.verbatim_content),
-                json.dumps(record.metadata_json),
-                record.allowed_scopes,
+                _dump_pg_json(record.metadata_json),
+                [_sanitize_pg_text(s) for s in record.allowed_scopes],
                 vec_literal,
                 record.embedding_space_id,
                 halfvec_literal,
-                record.source_type,
-                record.version_str,
+                _sanitize_pg_text(record.source_type),
+                _sanitize_pg_text(record.version_str),
                 record.is_stale,
                 _sanitize_pg_text(record.stale_reason) if record.stale_reason is not None else None,
                 record.chunk_ordinal,
@@ -134,7 +153,11 @@ class _PgDocChunksSearchMixin:
         return self.upsert_doc_chunks_copy_batch(conn, records)
 
     def upsert_doc_chunks_copy_batch(
-        self, conn: Connection[tuple[object, ...]], records: list[DocChunkRecord]
+        self,
+        conn: Connection[tuple[object, ...]],
+        records: list[DocChunkRecord],
+        *,
+        defer_lexical_stats: bool = False,
     ) -> int:
         """Bulk-upserts DocChunkRecords via session TEMP staging COPY + RLS-checked INSERT."""
         if not records:
@@ -191,22 +214,22 @@ class _PgDocChunksSearchMixin:
                             record.chunk_id,
                             record.tenant_id,
                             record.domain_id,
-                            record.doc_id,
+                            _sanitize_pg_text(record.doc_id),
                             _sanitize_pg_text(record.doc_title),
-                            record.source_uri,
+                            _sanitize_pg_text(record.source_uri),
                             _serialize_market_scope(record.market_scope),
                             record.published_date,
                             record.authority_weight,
                             _sanitize_pg_text(record.section_heading),
                             _sanitize_pg_text(record.contextual_header),
                             _sanitize_pg_text(record.verbatim_content),
-                            json.dumps(record.metadata_json),
-                            record.allowed_scopes,
+                            _dump_pg_json(record.metadata_json),
+                            [_sanitize_pg_text(s) for s in record.allowed_scopes],
                             vec_lit,
                             record.embedding_space_id,
                             hv_lit,
-                            record.source_type,
-                            record.version_str,
+                            _sanitize_pg_text(record.source_type),
+                            _sanitize_pg_text(record.version_str),
                             record.is_stale,
                             _sanitize_pg_text(record.stale_reason)
                             if record.stale_reason is not None
@@ -258,7 +281,7 @@ class _PgDocChunksSearchMixin:
                     is_low_signal = EXCLUDED.is_low_signal;
                 """
             )
-        sync_lexical_for_chunks(conn, deduped)
+        sync_lexical_for_chunks(conn, deduped, update_stats=not defer_lexical_stats)
         return len(deduped)
 
     def list_visible_doc_chunks(

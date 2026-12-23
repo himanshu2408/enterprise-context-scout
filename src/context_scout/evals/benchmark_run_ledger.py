@@ -33,8 +33,15 @@ LEDGER_FILES: Final[dict[BenchmarkFamily, str]] = {
     "core_and_domain_suites": "core_and_domain_suites",
 }
 SPLIT_DISPLAY_ORDER: Final[dict[BenchmarkFamily, tuple[str, ...]]] = {
-    "erb_512k_layer_a": ("dev50", "dev150", "test350_blind"),
-    "erb_512k_layer_b": ("dev50", "dev50_timing15", "dev150", "test350_blind"),
+    "erb_512k_layer_a": ("dev50", "dev50_subset", "dev150", "dev150_subset", "test350_blind"),
+    "erb_512k_layer_b": (
+        "dev50",
+        "dev50_subset",
+        "dev50_timing15",
+        "dev150",
+        "dev150_subset",
+        "test350_blind",
+    ),
     "multihop_rag": ("mh_dev40", "mh_160_blind"),
     "core_and_domain_suites": (
         "m6_pg17",
@@ -498,6 +505,14 @@ def append_ledger_entries(
     existing = load_ledger_entries(jsonl_path)
     merged: dict[str, BenchmarkLedgerEntry] = {e.entry_id: e for e in existing}
     for entry in new_entries:
+        prior = merged.get(entry.entry_id)
+        if prior is not None and (
+            prior.git_sha != entry.git_sha or prior.recorded_at_utc != entry.recorded_at_utc
+        ):
+            raise ValueError(
+                f"entry_id {entry.entry_id!r} already recorded by a different run "
+                f"(git_sha/recorded_at_utc differ); use a distinct run_tag"
+            )
         merged[entry.entry_id] = entry
 
     ordered = sorted(merged.values(), key=lambda e: (e.recorded_at_utc, e.entry_id))
@@ -739,11 +754,20 @@ def record_erb_layer_a_run(
     subset = str(report.get("subset") or "full")
     if scale != "512k":
         return
-    split_id = "test350_blind" if split == "test" else ("dev50" if subset == "dev50" else "dev150")
+    ov = report.get("overall") or {}
+    total_q = ov.get("total_queries")
+    is_filtered = bool(report.get("is_filtered_subset")) or (
+        total_q is not None and int(total_q) not in {50, 150, 350}
+    )
+    if split == "test":
+        split_id = "test350_blind"
+    elif subset == "dev50":
+        split_id = "dev50_subset" if is_filtered else "dev50"
+    else:
+        split_id = "dev150_subset" if is_filtered else "dev150"
     run_tag = str(report.get("run_tag") or report_path.stem)
     prov = resolve_live_run_provenance()
     now_utc = datetime.now(UTC).isoformat()
-    ov = report.get("overall") or {}
     cats = report.get("by_category") or {}
     fail = report.get("agentic_failure_counts") or {}
     entry = BenchmarkLedgerEntry(
@@ -843,7 +867,16 @@ def record_erb_layer_b_stage0_run(
     subset = str(summary.get("subset") or "full")
     if scale != "512k":
         return
-    split_id = "test350_blind" if split == "test" else ("dev50" if subset == "dev50" else "dev150")
+    q_eval = summary.get("queries_evaluated")
+    is_filtered = bool(summary.get("is_filtered_subset")) or (
+        q_eval is not None and int(q_eval) not in {50, 150, 350}
+    )
+    if split == "test":
+        split_id = "test350_blind"
+    elif subset == "dev50":
+        split_id = "dev50_subset" if is_filtered else "dev50"
+    else:
+        split_id = "dev150_subset" if is_filtered else "dev150"
     tag = run_tag or summary_path.stem
     prov = resolve_live_run_provenance()
     now_utc = datetime.now(UTC).isoformat()
@@ -1106,19 +1139,14 @@ def record_multihop_run(
     la = summary.get("layer_a") or {}
     la_ov = la.get("overall") or {}
     to_write: list[BenchmarkLedgerEntry] = []
-    rubric_pairs: tuple[tuple[RubricKind, str], ...] = (
-        ("onyx_2stage", "official_eval"),
-        ("compact", "official_eval_compact"),
+    rubric_pairs: tuple[tuple[RubricKind, str, str], ...] = (
+        ("onyx_2stage", "official_eval", f"multihop_{run_tag}_official_eval.json"),
+        ("compact", "official_eval_compact", f"multihop_{run_tag}_official_eval_compact.json"),
     )
-    for rubric_key, field_name in rubric_pairs:
+    for rubric_key, field_name, eval_fname in rubric_pairs:
         ov = summary.get(field_name) or {}
         if not ov:
             continue
-        eval_fname = (
-            f"multihop_{run_tag}_official_eval_compact.json"
-            if rubric_key == "compact"
-            else f"multihop_{run_tag}_official_eval.json"
-        )
         to_write.append(
             BenchmarkLedgerEntry(
                 entry_id=make_entry_id(

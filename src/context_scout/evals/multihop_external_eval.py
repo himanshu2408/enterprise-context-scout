@@ -61,6 +61,7 @@ from context_scout.evals.enterprise_rag_bench.official_bench_exporter import (
     evaluate_answers_official_rubric,
     export_onyx_answers_jsonl,
 )
+from context_scout.evals.enterprise_rag_bench.stat_gate import enforce_holdout_fuse
 from context_scout.schemas.contracts import PrincipalContext, RoleType
 
 MULTIHOP_DOMAIN_ID = "bench_multihop_ext"
@@ -393,11 +394,19 @@ def run_multihop_external_eval(
     layer_a_cache_tag: str | None = None,
     run_layer_b: bool = True,
     lora_adapter_path: str | None = DEFAULT_LORA_ADAPTER_PATH,
+    canary_regression_check: bool = False,
 ) -> dict[str, Any]:
     """Runs Layer A + Layer B + cross-family official rubric on unseen MultiHopRAG."""
     from context_scout.evals.enterprise_rag_bench.fast_loop_subsets import build_bench_reranker
     from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
     from context_scout.retrieval.embedder import LocalSemanticEmbedder
+
+    active_fp = enforce_holdout_fuse(
+        target_split=subset,
+        model_id=base_model_id,
+        lora_path=lora_adapter_path,
+        canary_regression_check=canary_regression_check,
+    )
 
     ingest_multihop_rag_corpus(
         bench_admin_url=bench_admin_url,
@@ -697,6 +706,7 @@ def run_multihop_external_eval(
                 queries=pending_specs,
                 principal=eval_p,
                 domain_id=MULTIHOP_DOMAIN_ID,
+                batch_size=int(os.environ.get("SCOUT_LAYER_B_BATCH_SIZE") or "1"),
                 on_result=_on_mh_result,
                 run_query_fn=_run_mh_query,
             )
@@ -732,6 +742,7 @@ def run_multihop_external_eval(
     qlora_count = sum(1 for r in ans_rows if str(r.get("synthesis_mode", "")) == "live_qlora_json")
     summary_out = {
         "subset": subset,
+        "active_config_fingerprint": active_fp,
         "base_model_id": eff_base_model,
         "candidate_model_family": candidate_family,
         "judge_model_id": eff_judge_model,

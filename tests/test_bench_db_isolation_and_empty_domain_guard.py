@@ -63,7 +63,7 @@ def test_resolve_bench_db_url_rejects_main_daily_driver_db_identity_from_setting
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#51: main-DB guard dynamically reads ScoutSettings and blocks targeting the main DB."""
-    settings = ScoutSettings()
+    settings = ScoutSettings(_env_file=None)  # type: ignore[call-arg]
     main_app_url = settings.db_app_url
     main_admin_url = settings.db_admin_url
 

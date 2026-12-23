@@ -135,6 +135,16 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_tier3_25k_embed_bakeoff.py": 8,
     "tests/test_compact_wire_and_frame_budget.py": 6,
     "tests/test_layer_b_microbatch_and_kv_prefix.py": 6,
+    "tests/test_v2_chunker_slicer_and_fast_embed.py": 8,
+    "tests/test_v2_eval_parity_and_stat_gate.py": 8,
+    "tests/test_v2_layer_a_cascade_and_escalation.py": 10,
+    "tests/test_v2_layer_b_evidence_first.py": 8,
+    "tests/test_v2_rls_0035_summaries_and_entities.py": 10,
+    "tests/test_retrieval_v3_contracts.py": 2,
+    "tests/test_retrieval_v3_pool_rerank.py": 2,
+    "tests/test_retrieval_v3_hydrate.py": 2,
+    "tests/test_retrieval_v3_security.py": 2,
+    "tests/test_public_oss_hygiene_guard.py": 2,
 }
 
 # Co-located module groups that share large in-RAM embedding caches (_SYMBOL_EMBEDDING_CACHE

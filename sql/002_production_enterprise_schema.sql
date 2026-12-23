@@ -511,6 +511,154 @@ CREATE TABLE IF NOT EXISTS doc_corpus_stats (
 
 CREATE INDEX IF NOT EXISTS idx_doc_corpus_stats_scopes ON doc_corpus_stats USING GIN (allowed_scopes);
 
+CREATE TABLE IF NOT EXISTS doc_summaries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL DEFAULT COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, '00000000-0000-0000-0000-000000000001'::uuid),
+    domain_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    source_type TEXT NOT NULL DEFAULT 'enterprise_doc',
+    doc_title TEXT,
+    published_date TIMESTAMPTZ,
+    summary_text TEXT NOT NULL,
+    toc_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    embedding_space_id TEXT NOT NULL DEFAULT 'embeddinggemma-2-768',
+    embedding_halfvec halfvec,
+    summary_fts TSVECTOR,
+    acl_allow_principals TEXT[] NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT chk_doc_summaries_tenant_nn CHECK (tenant_id IS NOT NULL),
+    CONSTRAINT chk_doc_summaries_nonzero_hv CHECK (
+        embedding_halfvec IS NULL OR l2_norm(embedding_halfvec) > 0.0
+    ),
+    CONSTRAINT uq_doc_summaries_tenant_domain_doc_space UNIQUE (
+        tenant_id, domain_id, doc_id, embedding_space_id
+    )
+);
+
+CREATE OR REPLACE FUNCTION sync_doc_summaries_fts() RETURNS trigger AS $$
+BEGIN
+    IF NEW.summary_fts IS NULL OR (
+        TG_OP = 'UPDATE'
+        AND (
+            NEW.summary_text IS DISTINCT FROM OLD.summary_text
+            OR NEW.doc_title IS DISTINCT FROM OLD.doc_title
+        )
+        AND NEW.summary_fts IS NOT DISTINCT FROM OLD.summary_fts
+    ) THEN
+        NEW.summary_fts := to_tsvector(
+            'english',
+            COALESCE(NEW.doc_title, '') || ' ' || COALESCE(NEW.summary_text, '')
+        );
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_doc_summaries_sync_fts ON doc_summaries;
+CREATE TRIGGER trg_doc_summaries_sync_fts
+    BEFORE INSERT OR UPDATE OF doc_title, summary_text, summary_fts
+    ON doc_summaries FOR EACH ROW EXECUTE FUNCTION sync_doc_summaries_fts();
+
+CREATE INDEX IF NOT EXISTS idx_doc_summaries_halfvec_768
+    ON doc_summaries USING hnsw ((embedding_halfvec::halfvec(768)) halfvec_cosine_ops)
+    WHERE vector_dims(embedding_halfvec) = 768;
+CREATE INDEX IF NOT EXISTS idx_doc_summaries_halfvec_1024
+    ON doc_summaries USING hnsw ((embedding_halfvec::halfvec(1024)) halfvec_cosine_ops)
+    WHERE vector_dims(embedding_halfvec) = 1024;
+CREATE INDEX IF NOT EXISTS idx_doc_summaries_summary_fts ON doc_summaries USING GIN (summary_fts);
+CREATE INDEX IF NOT EXISTS idx_doc_summaries_acl ON doc_summaries USING GIN (acl_allow_principals);
+CREATE INDEX IF NOT EXISTS idx_doc_summaries_tenant_domain_meta
+    ON doc_summaries (tenant_id, domain_id, source_type, published_date DESC);
+
+CREATE TABLE IF NOT EXISTS doc_entities (
+    tenant_id UUID NOT NULL DEFAULT COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, '00000000-0000-0000-0000-000000000001'::uuid),
+    domain_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    entity_norm TEXT NOT NULL,
+    entity_kind TEXT NOT NULL,
+    mention_count BIGINT NOT NULL DEFAULT 1 CHECK (mention_count >= 1),
+    acl_allow_principals TEXT[] NOT NULL,
+    PRIMARY KEY (tenant_id, domain_id, doc_id, entity_norm),
+    CONSTRAINT chk_doc_entities_tenant_nn CHECK (tenant_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_entities_lookup
+    ON doc_entities (tenant_id, domain_id, entity_norm, entity_kind);
+CREATE INDEX IF NOT EXISTS idx_doc_entities_doc ON doc_entities (tenant_id, domain_id, doc_id);
+CREATE INDEX IF NOT EXISTS idx_doc_entities_acl ON doc_entities USING GIN (acl_allow_principals);
+
+CREATE TABLE IF NOT EXISTS doc_edges (
+    tenant_id UUID NOT NULL DEFAULT COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, '00000000-0000-0000-0000-000000000001'::uuid),
+    domain_id TEXT NOT NULL,
+    src_doc_id TEXT NOT NULL,
+    dst_doc_id TEXT NOT NULL,
+    edge_kind TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    acl_allow_principals TEXT[] NOT NULL,
+    PRIMARY KEY (tenant_id, domain_id, src_doc_id, dst_doc_id, edge_kind),
+    CONSTRAINT chk_doc_edges_tenant_nn CHECK (tenant_id IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_edges_src
+    ON doc_edges (tenant_id, domain_id, src_doc_id, edge_kind);
+CREATE INDEX IF NOT EXISTS idx_doc_edges_dst
+    ON doc_edges (tenant_id, domain_id, dst_doc_id, edge_kind);
+CREATE INDEX IF NOT EXISTS idx_doc_edges_acl ON doc_edges USING GIN (acl_allow_principals);
+
+-- V3 whole-doc table (P0.5-cleaned merged documents, FORCE RLS)
+CREATE TABLE IF NOT EXISTS doc_documents_v3 (
+    tenant_id UUID NOT NULL DEFAULT COALESCE(
+        NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+        '00000000-0000-0000-0000-000000000001'::uuid
+    ),
+    domain_id TEXT NOT NULL,
+    doc_id TEXT NOT NULL,
+    source_type TEXT NOT NULL DEFAULT 'enterprise_doc',
+    doc_title TEXT,
+    date_hint TEXT,
+    content TEXT NOT NULL,
+    merged_row_count BIGINT NOT NULL DEFAULT 1 CHECK (merged_row_count >= 1),
+    content_sha256 TEXT NOT NULL,
+    doc_len_tokens BIGINT NOT NULL DEFAULT 0 CHECK (doc_len_tokens >= 0),
+    body_fts TSVECTOR,
+    allowed_scopes TEXT[] NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, domain_id, doc_id),
+    CONSTRAINT chk_doc_documents_v3_tenant_nn CHECK (tenant_id IS NOT NULL)
+);
+
+CREATE OR REPLACE FUNCTION sync_doc_documents_v3_fts() RETURNS trigger AS $$
+BEGIN
+    IF NEW.body_fts IS NULL OR (
+        TG_OP = 'UPDATE'
+        AND (
+            NEW.content IS DISTINCT FROM OLD.content
+            OR NEW.doc_title IS DISTINCT FROM OLD.doc_title
+        )
+        AND NEW.body_fts IS NOT DISTINCT FROM OLD.body_fts
+    ) THEN
+        NEW.body_fts := to_tsvector(
+            'english',
+            COALESCE(NEW.doc_title, '') || ' ' || COALESCE(NEW.content, '')
+        );
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_doc_documents_v3_sync_fts ON doc_documents_v3;
+CREATE TRIGGER trg_doc_documents_v3_sync_fts
+    BEFORE INSERT OR UPDATE OF doc_title, content, body_fts
+    ON doc_documents_v3 FOR EACH ROW EXECUTE FUNCTION sync_doc_documents_v3_fts();
+
+CREATE INDEX IF NOT EXISTS idx_doc_documents_v3_body_fts
+    ON doc_documents_v3 USING GIN (body_fts);
+CREATE INDEX IF NOT EXISTS idx_doc_documents_v3_scopes
+    ON doc_documents_v3 USING GIN (allowed_scopes);
+CREATE INDEX IF NOT EXISTS idx_doc_documents_v3_tenant_domain_src
+    ON doc_documents_v3 (tenant_id, domain_id, source_type);
+
 -- -----------------------------------------------------------------------------
 -- 13. FORCE Row-Level Security (RLS) on All Enterprise Tables
 -- -----------------------------------------------------------------------------
@@ -748,6 +896,82 @@ CREATE POLICY rls_doc_corpus_stats_scope ON doc_corpus_stats
         )
     );
 
+ALTER TABLE doc_summaries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_summaries FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_doc_summaries_scope ON doc_summaries;
+CREATE POLICY rls_doc_summaries_scope ON doc_summaries
+    USING (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (acl_allow_principals && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    )
+    WITH CHECK (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (acl_allow_principals && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    );
+
+ALTER TABLE doc_entities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_entities FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_doc_entities_scope ON doc_entities;
+CREATE POLICY rls_doc_entities_scope ON doc_entities
+    USING (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (acl_allow_principals && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    )
+    WITH CHECK (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (acl_allow_principals && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    );
+
+ALTER TABLE doc_edges ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_edges FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_doc_edges_scope ON doc_edges;
+CREATE POLICY rls_doc_edges_scope ON doc_edges
+    USING (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (acl_allow_principals && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    )
+    WITH CHECK (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (acl_allow_principals && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    );
+
+ALTER TABLE doc_documents_v3 ENABLE ROW LEVEL SECURITY;
+ALTER TABLE doc_documents_v3 FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_doc_documents_v3_scope ON doc_documents_v3;
+CREATE POLICY rls_doc_documents_v3_scope ON doc_documents_v3
+    USING (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    )
+    WITH CHECK (
+        (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+        AND (
+            (allowed_scopes && string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ','))
+            OR ('system:connector_ingest' = ANY (string_to_array(NULLIF(current_setting('app.principal_scopes', true), ''), ',')))
+        )
+    );
+
 -- -----------------------------------------------------------------------------
 -- 14. Grant Permissions to scout_app_user Role
 -- -----------------------------------------------------------------------------
@@ -769,7 +993,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     scim_groups,
     doc_chunk_lexical,
     doc_term_stats,
-    doc_corpus_stats
+    doc_corpus_stats,
+    doc_summaries,
+    doc_entities,
+    doc_edges,
+    doc_documents_v3
 TO scout_app_user;
 
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_source_type

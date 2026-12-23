@@ -708,3 +708,86 @@ def finalize_layer_b_summary(
                 "Layer B ledger append skipped (%s): %s", type(exc).__name__, exc
             )
     return summary
+
+
+def build_layer_a_report_payload(
+    *,
+    scale: str,
+    split: str,
+    subset: str,
+    is_filtered_subset: bool,
+    active_fp: str,
+    run_tag: str | None,
+    use_agentic_retriever: bool,
+    use_agentic_llm: bool,
+    layer_a_cache_path: Path | None,
+    domain_id: str,
+    manifest_sha256: str,
+    oracle_recall_val: float | None,
+    oracle_queries_val: int,
+    p50_ms: float,
+    p95_ms: float,
+    agentic_latencies_ms: Sequence[float],
+    agentic_hops: Sequence[int],
+    failure_counts: dict[str, Any],
+    overall_rep: Any,
+    cat_reports: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Formats the persisted Layer A JSON report dictionary from evaluator summaries."""
+    by_cat = {
+        cat: {
+            "queries": r.total_queries,
+            "gold_bearing_queries": r.gold_bearing_queries,
+            "doc_recall_at_5": r.doc_recall_at_5,
+            "doc_recall_at_10": r.doc_recall_at_10,
+            "doc_recall_at_20": r.doc_recall_at_20,
+            "completeness_at_10": r.completeness_at_10,
+            "mrr": r.mrr,
+            "ndcg_at_10": r.ndcg_at_10,
+            "abstention_recall": r.abstention_recall,
+            "acl_leaks": r.cross_tenant_or_acl_leaks,
+        }
+        for cat, r in cat_reports.items()
+    }
+    ag_sorted = sorted(agentic_latencies_ms)
+    ag_p50 = round(ag_sorted[len(ag_sorted) // 2], 2) if ag_sorted else 0.0
+    ag_p95 = round(ag_sorted[int(0.95 * (len(ag_sorted) - 1))], 2) if ag_sorted else 0.0
+    return {
+        "scale": scale,
+        "split": split,
+        "subset": subset,
+        "is_filtered_subset": is_filtered_subset,
+        "active_config_fingerprint": active_fp,
+        "run_tag": run_tag,
+        "use_agentic_retriever": use_agentic_retriever,
+        "use_agentic_llm": use_agentic_llm,
+        "layer_a_cache_path": str(layer_a_cache_path) if layer_a_cache_path else None,
+        "domain_id": domain_id,
+        "config_fingerprint": active_fp,
+        "manifest_sha256": manifest_sha256,
+        "oracle_hnsw_recall_at_10": oracle_recall_val,
+        "oracle_queries": oracle_queries_val,
+        "latency_p50_ms": p50_ms,
+        "latency_p95_ms": p95_ms,
+        "agentic_latency_p50_ms": ag_p50,
+        "agentic_latency_p95_ms": ag_p95,
+        "agentic_avg_hops": round(sum(agentic_hops) / max(1, len(agentic_hops)), 3)
+        if agentic_hops
+        else 0.0,
+        "agentic_failure_counts": failure_counts,
+        "overall": {
+            "total_queries": overall_rep.total_queries,
+            "gold_bearing_queries": overall_rep.gold_bearing_queries,
+            "doc_recall_at_5": overall_rep.doc_recall_at_5,
+            "doc_recall_at_10": overall_rep.doc_recall_at_10,
+            "doc_recall_at_20": overall_rep.doc_recall_at_20,
+            "completeness_at_10": overall_rep.completeness_at_10,
+            "mrr": overall_rep.mrr,
+            "ndcg_at_10": overall_rep.ndcg_at_10,
+            "invalid_extra_docs_avg": overall_rep.invalid_extra_docs_avg,
+            "abstention_precision": overall_rep.abstention_precision,
+            "abstention_recall": overall_rep.abstention_recall,
+            "cross_tenant_or_acl_leaks": overall_rep.cross_tenant_or_acl_leaks,
+        },
+        "by_category": by_cat,
+    }

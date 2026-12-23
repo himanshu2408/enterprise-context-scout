@@ -17,6 +17,11 @@ from context_scout.agents.mlx_process_cache import is_compact_helper_mlx_model
 from context_scout.agents.workflow_pkg.mlx_streaming_cache import (
     _encode_tokens,
     get_kv_prefix_store,
+    stream_mlx_with_cache,
+)
+from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
+    get_mlx_synthesis_telemetry,
+    record_mlx_synthesis_telemetry,
 )
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     _STREAM_CONTEXT,
@@ -251,6 +256,26 @@ def _query_peak_metal_mb(stats: Any) -> float:
     return 0.0
 
 
+def _uses_gated_delta_linear_attn(model: Any) -> bool:
+    """Returns True when model uses GatedDeltaNet linear-attention layers.
+
+    mlx_lm's _gated_delta_kernel_impl disables the 8x SIMD-packed Metal kernel whenever
+    ArraysCache emits a non-None padding/length mask in batch_generate, degrading prefill/decode
+    by ~10x. Running unmasked B=1 stream_generate preserves _gated_delta_kernel_packed + KV prefix.
+    """
+    layers = getattr(model, "layers", None) or getattr(
+        getattr(model, "language_model", None), "layers", None
+    )
+    if not isinstance(layers, Sequence):
+        return False
+    return any(
+        bool(getattr(ly, "is_linear", False))
+        or hasattr(ly, "linear_attn")
+        or type(ly).__name__ == "GatedDeltaNet"
+        for ly in layers
+    )
+
+
 def run_mlx_batch_completions(
     client: Any,
     prompts: Sequence[str],
@@ -291,6 +316,61 @@ def run_mlx_batch_completions(
             )
             for p in prompts
         ]
+        if _uses_gated_delta_linear_attn(model) and hasattr(mlx_lm, "stream_generate"):
+            max_kv = int(getattr(client, "max_kv_size", 32768) or 32768)
+            seq_texts: list[str] = []
+            seq_telems: list[dict[str, Any]] = []
+            t_seq_start = time.perf_counter()
+            for idx, fp in enumerate(formatted_prompts):
+                prev_t = get_mlx_synthesis_telemetry()
+                prev_ms = float(prev_t.get("synthesis_total_ms", 0.0) or 0.0)
+                prev_out = int(prev_t.get("output_tokens", 0) or 0)
+                txt = stream_mlx_with_cache(
+                    model=model,
+                    tokenizer=tokenizer,
+                    formatted_prompt=fp,
+                    mlx_model_id=mlx_model_id,
+                    adapter_path=adapter_path,
+                    domain_id=domain_id,
+                    principal=principal,
+                    max_tokens=max_tokens,
+                    max_kv_size=max_kv,
+                    stream_generate_fn=mlx_lm.stream_generate,
+                    sampler=sampler,
+                )
+                cur_t = get_mlx_synthesis_telemetry()
+                call_ms = round(
+                    max(0.0, float(cur_t.get("synthesis_total_ms", 0.0) or 0.0) - prev_ms), 3
+                )
+                call_out = max(0, int(cur_t.get("output_tokens", 0) or 0) - prev_out)
+                seq_texts.append(txt)
+                seq_telems.append(
+                    {
+                        "model_id": mlx_model_id,
+                        "prompt_chars": len(fp),
+                        "prompt_tokens": int(cur_t.get("prompt_tokens", 0) or 0),
+                        "output_tokens": call_out,
+                        "ttft_ms": float(cur_t.get("ttft_ms", 0.0) or 0.0),
+                        "prefill_tps": float(cur_t.get("prefill_tps", 0.0) or 0.0),
+                        "decode_tps": float(cur_t.get("decode_tps", 0.0) or 0.0),
+                        "synthesis_total_ms": call_ms,
+                        "peak_metal_mb": float(cur_t.get("peak_metal_mb", 0.0) or 0.0),
+                        "llm_calls": 1,
+                        "used_overflow_mapreduce": "Map-Reduce Synthesis Rules:" in prompts[idx],
+                        "truncated_max_tokens": int(max_tokens) > 0 and call_out >= int(max_tokens),
+                        "batch_size": 1,
+                        "batch_wall_ms": 0.0,
+                    }
+                )
+            total_seq_wall = round((time.perf_counter() - t_seq_start) * 1000.0, 3)
+            return [
+                BatchSynthesisItem(
+                    text=t,
+                    telemetry={**tm, "batch_wall_ms": total_seq_wall},
+                )
+                for t, tm in zip(seq_texts, seq_telems, strict=True)
+            ]
+
         full_toks_list = [_encode_tokens(tokenizer, fp) for fp in formatted_prompts]
         token_prompts, prompt_caches = _checkout_shared_static_prefix_caches(
             model=model,
@@ -397,6 +477,21 @@ def run_mlx_batch_completions(
             "batch_wall_ms": batch_wall_ms,
         }
         items.append(BatchSynthesisItem(text=cleaned, telemetry=telem))
+    if _BATCH_HOOK_CTX.get() is None and items:
+        record_mlx_synthesis_telemetry(
+            model_id=mlx_model_id,
+            prompt_chars=sum(len(fp) for fp in formatted_prompts),
+            prompt_tokens=sum(len(ft) for ft in full_toks_list),
+            output_tokens=sum(out_counts),
+            ttft_ms=round(total_prompt_ms, 3),
+            prefill_tps=prompt_tps,
+            decode_tps=generation_tps,
+            synthesis_total_ms=batch_wall_ms,
+            peak_metal_mb=peak_metal_mb,
+            llm_calls=n,
+            batch_size=n,
+            batch_wall_ms=batch_wall_ms,
+        )
     return items
 
 

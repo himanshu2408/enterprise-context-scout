@@ -60,7 +60,6 @@ from context_scout.agents.workflow_pkg.models_and_parsing import (
     _resolve_code_pointer_against_candidates,
     _resolve_default_domain,
     _strip_gemma4_thought_blocks,
-    clear_process_mlx_cache,
 )
 from context_scout.config import ModelGovernancePolicy
 from context_scout.schemas.contracts import (
@@ -350,11 +349,6 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             )
             return fallback_plan
 
-    @staticmethod
-    def clear_mlx_cache() -> int:
-        """Evicts cached MLX weights in this process and frees Metal unified memory."""
-        return clear_process_mlx_cache()
-
     def _get_or_load_mlx_model(
         self,
         mlx_model_id: str,
@@ -365,9 +359,10 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         use_helper_slot: bool = False,
     ) -> tuple[Any, Any]:
         """Loads primary (>=10B) and helper (<=4.5B) MLX weights in separate 1-slot caches."""
+        _ = use_helper_slot
         cache = (
             get_helper_mlx_cache()
-            if (use_helper_slot or is_compact_helper_mlx_model(mlx_model_id))
+            if is_compact_helper_mlx_model(mlx_model_id)
             else get_process_mlx_cache()
         )
         return cache.get_or_load(
@@ -651,7 +646,7 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
     ) -> str:
         """Executes in-process Metal inference via mlx_lm with GPUMutualExclusionLock."""
         hook_state = _BATCH_HOOK_CTX.get()
-        if hook_state is not None and not use_helper_model and max_tokens >= 4096:
+        if hook_state is not None and not use_helper_model:
             prompt_sha = compute_prompt_sha256(prompt)
             if hook_state.mode == "capture":
                 raise _SynthesisPromptCaptured(

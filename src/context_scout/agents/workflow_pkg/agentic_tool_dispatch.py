@@ -25,8 +25,12 @@ from context_scout.agents.workflow_pkg.agentic_followup_helpers import (
     build_low_ce_hop3_fallback_actions,
     select_hop_chunks_for_rerank,
 )
+from context_scout.agents.workflow_pkg.evidence_conditioned_escalation import (
+    collect_summary_vec_pool_rows,
+)
 from context_scout.db.repos.pg_doc_agentic_search_tools import validate_grep_pattern
 from context_scout.db.schema import DocChunkRecord
+from context_scout.retrieval.doc_aggregation import format_hop_merged_doc_passage
 from context_scout.schemas.contracts import PrincipalContext
 from context_scout.security.guardrails import (
     PromptInjectionSanitizer,
@@ -38,8 +42,9 @@ logger = logging.getLogger(__name__)
 
 HOP1_LOW_CE_THRESHOLD = 0.74
 HOP1_HIGH_CE_THRESHOLD = 0.90
+HOP1_FLAT_MARGIN_CE_THRESHOLD = 0.86
 HOP1_MARGIN_THRESHOLD = 0.085
-HOP1_TOP2_GAP_THRESHOLD = 0.025
+HOP1_TOP2_GAP_THRESHOLD = 0.08
 
 _COMPOUND_CLAUSE_SPLIT_RE = re.compile(
     r"(?:,\s*(?:and\s+)?|\s*;\s*|\s+and\s+)(?=(?:what|how|when|why|which|where|who)\b|"
@@ -159,8 +164,8 @@ def evaluate_hop_confidence(
     secondary_clause = extract_secondary_clause_query(plan.full_query)
     compound_clause = bool(secondary_clause)
 
-    flat_margin = (top_ce < high_ce_threshold) and (
-        ce_margin < margin_threshold or top2_gap < HOP1_TOP2_GAP_THRESHOLD
+    flat_margin = (top_ce < high_ce_threshold and ce_margin < margin_threshold) or (
+        top_ce < HOP1_FLAT_MARGIN_CE_THRESHOLD and top2_gap < HOP1_TOP2_GAP_THRESHOLD
     )
     low_or_fail = bool(hop1_rr_fail) or (top_ce < low_ce_threshold)
     is_enum = is_enumeration_or_completeness_query(plan.full_query, plan)
@@ -173,9 +178,7 @@ def evaluate_hop_confidence(
         reasons.append("reranker_fail")
     if top_ce < low_ce_threshold:
         reasons.append("low_ce")
-    elif top_ce < high_ce_threshold and (
-        ce_margin < margin_threshold or top2_gap < HOP1_TOP2_GAP_THRESHOLD
-    ):
+    elif flat_margin:
         reasons.append("flat_margin")
     if is_enum:
         reasons.append("enum_det_top40")
@@ -799,6 +802,21 @@ def dispatch_followup_action(
                     )
                     rows = []
             discovered.extend(merge_pool_rows_fn(rows, chunk_pool, cos_by_id, fts_rank_by_id))
+            sum_rows = collect_summary_vec_pool_rows(
+                repo=repo,
+                principal=principal,
+                domain_id=domain_id,
+                query_embedding=sub_vec,
+                source_types=action.source_types or None,
+                published_after=action.published_after,
+                published_before=action.published_before,
+                existing_doc_ids={c.doc_id for c in chunk_pool.values()},
+                top_k=8,
+            )
+            if sum_rows:
+                discovered.extend(
+                    merge_pool_rows_fn(sum_rows, chunk_pool, cos_by_id, fts_rank_by_id)
+                )
             return discovered
 
     if hasattr(repo, "search_doc_chunks_lexical_exact"):
@@ -849,82 +867,67 @@ def dispatch_followup_action(
     return discovered
 
 
-def _blend_query_conditioned_score(
-    ce_full: float,
-    ce_cond: float | None,
-    *,
-    conservative_cap: bool = False,
-) -> float:
-    """Blends full_query + hop-conditioned scores while capping off-topic subquery drift."""
-    base = max(0.0, min(1.0, float(ce_full)))
-    if ce_cond is None:
-        return round(base, 6)
-    cond = max(0.0, min(1.0, float(ce_cond)))
-    if conservative_cap:
-        blended = min(base + 0.08, 0.80 * base + 0.20 * cond)
-        return round(max(base, min(0.96, blended)), 6)
-    if base < 0.08:
-        return round(max(base, min(0.45, 0.30 * base + 0.35 * cond)), 6)
-    blended = 0.35 * base + 0.65 * cond
-    return round(max(base, min(0.96, blended)), 6)
+def extract_calibrated_ce_score(rr: Any, prior_score: float) -> float:
+    """Extracts CE score keeping non-prior deltas without double-counting prior."""
+    rerank_v = max(0.0, min(1.0, float(rr.rerank_score)))
+    raw_cal = getattr(rr, "calibrated_score", None)
+    if raw_cal is None:
+        return round(rerank_v, 6)
+    cal_v = float(raw_cal)
+    prior_clamped = max(0.0, min(1.0, float(prior_score)))
+    # _finalize_rerank_results sets cal = 0.70*rerank + 0.30*prior + non_prior_deltas.
+    # Removing the prior blend prevents double-counting RRF in 0.85*ce + 0.15*rrf.
+    delta = cal_v - (0.70 * rerank_v + 0.30 * prior_clamped)
+    return round(max(0.0, min(1.0, rerank_v + delta)), 6)
 
 
-def score_hop_candidates_query_conditioned(
+def score_hop_candidates_symmetric(
     *,
     reranker: Any | None,
     full_query: str,
     chunks: Sequence[DocChunkRecord],
     prior_by_id: dict[UUID, float],
     hop_context_by_chunk_id: Mapping[UUID, str],
-    conservative_cap_chunk_ids: Collection[UUID] = (),
-) -> tuple[dict[UUID, float], bool]:
-    """Single-pass batched Hop-2/3 reranking conditioned on primary query + hop evidence."""
+    pool_chunks_by_doc: Mapping[str, Sequence[DocChunkRecord]] | None = None,
+) -> tuple[dict[UUID, float], dict[str, dict[UUID, float]], bool]:
+    """Symmetric bare-query Hop-2/3 scoring + separate bare per-aspect lists for xQuAD merge."""
     unique_chunks = list({c.chunk_id: c for c in chunks}.values())
     if not unique_chunks:
-        return {}, False
-    cap_set = set(conservative_cap_chunk_ids)
+        return {}, {}, False
 
     full_norm = " ".join(full_query.split()).strip()
-    cond_queries: dict[UUID, str] = {}
+    aspect_by_cid: dict[UUID, str] = {}
     for ch in unique_chunks:
         raw_ctx = " ".join(str(hop_context_by_chunk_id.get(ch.chunk_id) or "").split()).strip()
         if raw_ctx and raw_ctx.lower() != full_norm.lower():
-            cond_queries[ch.chunk_id] = f"{full_norm} | {raw_ctx}"
+            aspect_by_cid[ch.chunk_id] = raw_ctx
 
     rerank_failed = False
     if reranker is not None and hasattr(reranker, "score_pair_tuples"):
         try:
             doc_texts = [
-                f"{c.doc_title} | {c.section_heading}\n{c.contextual_header}\n"
-                f"{c.verbatim_content[:2800]}".strip()
-                for c in unique_chunks
+                format_hop_merged_doc_passage(c, pool_chunks_by_doc) for c in unique_chunks
             ]
             all_pairs: list[tuple[str, str]] = [(full_norm, dt) for dt in doc_texts]
-            cond_pos_to_cid: list[UUID] = []
+            asp_meta: list[tuple[str, UUID]] = []
             for ch, dt in zip(unique_chunks, doc_texts, strict=True):
-                cq = cond_queries.get(ch.chunk_id)
-                if cq:
-                    all_pairs.append((cq, dt))
-                    cond_pos_to_cid.append(ch.chunk_id)
+                aq = aspect_by_cid.get(ch.chunk_id)
+                if aq:
+                    all_pairs.append((aq, dt))
+                    asp_meta.append((aq, ch.chunk_id))
 
             all_scores = list(reranker.score_pair_tuples(all_pairs))
             n_full = len(unique_chunks)
-            full_probs = {ch.chunk_id: float(all_scores[i]) for i, ch in enumerate(unique_chunks)}
-            cond_probs: dict[UUID, float] = {
-                cid: float(all_scores[n_full + offset])
-                for offset, cid in enumerate(cond_pos_to_cid)
+            bare_probs = {
+                ch.chunk_id: round(max(0.0, min(1.0, float(all_scores[i]))), 6)
+                for i, ch in enumerate(unique_chunks)
             }
-            return (
-                {
-                    ch.chunk_id: _blend_query_conditioned_score(
-                        full_probs[ch.chunk_id],
-                        cond_probs.get(ch.chunk_id),
-                        conservative_cap=(ch.chunk_id in cap_set),
-                    )
-                    for ch in unique_chunks
-                },
-                False,
-            )
+            aspect_scores: dict[str, dict[UUID, float]] = {}
+            for offset, (aq, cid) in enumerate(asp_meta):
+                aspect_scores.setdefault(aq, {})[cid] = round(
+                    max(0.0, min(1.0, float(all_scores[n_full + offset]))), 6
+                )
+            return bare_probs, aspect_scores, False
         except Exception as exc:
             rerank_failed = True
             logger.warning(
@@ -948,30 +951,28 @@ def score_hop_candidates_query_conditioned(
                 )
                 for c in unique_chunks
             ]
-            full_probs = {
-                UUID(rr.candidate_id): max(0.0, min(1.0, float(rr.rerank_score)))
-                for rr in reranker.rerank(full_norm, cands)
-            }
-            cond_probs = {}
-            by_cq: dict[str, list[RerankCandidate]] = {}
+            bare_probs = {}
+            prior_by_cid = {c.candidate_id: c.prior_score for c in cands}
+            for rr in reranker.rerank(full_norm, cands):
+                bare_probs[UUID(rr.candidate_id)] = extract_calibrated_ce_score(
+                    rr, prior_by_cid.get(rr.candidate_id, 0.5)
+                )
+
+            aspect_scores = {}
+            by_aq: dict[str, list[RerankCandidate]] = {}
             for c, cand in zip(unique_chunks, cands, strict=True):
-                cq = cond_queries.get(c.chunk_id)
-                if cq:
-                    by_cq.setdefault(cq, []).append(cand)
-            for cq, sub_cands in list(by_cq.items())[:3]:
-                for rr in reranker.rerank(cq, sub_cands):
-                    cond_probs[UUID(rr.candidate_id)] = max(0.0, min(1.0, float(rr.rerank_score)))
-            return (
-                {
-                    c.chunk_id: _blend_query_conditioned_score(
-                        full_probs.get(c.chunk_id, 0.0),
-                        cond_probs.get(c.chunk_id),
-                        conservative_cap=(c.chunk_id in cap_set),
+                aq = aspect_by_cid.get(c.chunk_id)
+                if aq:
+                    by_aq.setdefault(aq, []).append(cand)
+            for aq, sub_cands in list(by_aq.items())[:3]:
+                asp_map: dict[UUID, float] = {}
+                for rr in reranker.rerank(aq, sub_cands):
+                    asp_map[UUID(rr.candidate_id)] = extract_calibrated_ce_score(
+                        rr, prior_by_cid.get(rr.candidate_id, 0.5)
                     )
-                    for c in unique_chunks
-                },
-                False,
-            )
+                if asp_map:
+                    aspect_scores[aq] = asp_map
+            return bare_probs, aspect_scores, False
         except Exception as exc:
             rerank_failed = True
             logger.warning(
@@ -981,22 +982,42 @@ def score_hop_candidates_query_conditioned(
             )
 
     q_toks = [t.lower() for t in extract_grammatical_content_tokens(full_norm)]
-    out: dict[UUID, float] = {}
+    bare_out: dict[UUID, float] = {}
+    aspect_out: dict[str, dict[UUID, float]] = {}
     for c in unique_chunks:
         txt = f"{c.doc_title} {c.contextual_header} {c.verbatim_content}".lower()
         overlap = sum(1 for t in q_toks if t in txt) / float(len(q_toks)) if q_toks else 0.0
         prior_v = max(0.0, min(1.0, prior_by_id.get(c.chunk_id, 0.0)))
-        ce_full = min(1.0, 0.65 * overlap + 0.35 * prior_v)
-        cq = cond_queries.get(c.chunk_id)
-        ce_cond: float | None = None
-        if cq:
-            c_toks = [t.lower() for t in extract_grammatical_content_tokens(cq)]
-            c_ov = sum(1 for t in c_toks if t in txt) / float(len(c_toks)) if c_toks else 0.0
-            ce_cond = min(1.0, 0.65 * c_ov + 0.35 * prior_v)
-        out[c.chunk_id] = _blend_query_conditioned_score(
-            ce_full, ce_cond, conservative_cap=(c.chunk_id in cap_set)
-        )
-    return out, rerank_failed
+        bare_out[c.chunk_id] = round(min(1.0, 0.65 * overlap + 0.35 * prior_v), 6)
+        aq = aspect_by_cid.get(c.chunk_id)
+        if aq:
+            a_toks = [t.lower() for t in extract_grammatical_content_tokens(aq)]
+            a_ov = sum(1 for t in a_toks if t in txt) / float(len(a_toks)) if a_toks else 0.0
+            aspect_out.setdefault(aq, {})[c.chunk_id] = round(
+                min(1.0, 0.65 * a_ov + 0.35 * prior_v), 6
+            )
+    return bare_out, aspect_out, rerank_failed
+
+
+def score_hop_candidates_query_conditioned(
+    *,
+    reranker: Any | None,
+    full_query: str,
+    chunks: Sequence[DocChunkRecord],
+    prior_by_id: dict[UUID, float],
+    hop_context_by_chunk_id: Mapping[UUID, str],
+    conservative_cap_chunk_ids: Collection[UUID] = (),
+) -> tuple[dict[UUID, float], bool]:
+    """Symmetric bare-query wrapper preserving legacy signature (zero asymmetric boost)."""
+    _ = conservative_cap_chunk_ids
+    bare_scores, _aspect_scores, failed = score_hop_candidates_symmetric(
+        reranker=reranker,
+        full_query=full_query,
+        chunks=chunks,
+        prior_by_id=prior_by_id,
+        hop_context_by_chunk_id=hop_context_by_chunk_id,
+    )
+    return bare_scores, failed
 
 
 @dataclass(frozen=True)
@@ -1132,6 +1153,7 @@ def build_1shot_followup_actions(
 
 __all__ = [
     "FOLLOWUP_RERANK_POOL_CAP",
+    "HOP1_FLAT_MARGIN_CE_THRESHOLD",
     "HOP1_HIGH_CE_THRESHOLD",
     "HOP1_LOW_CE_THRESHOLD",
     "HOP1_MARGIN_THRESHOLD",
@@ -1148,10 +1170,12 @@ __all__ = [
     "call_repo_read_doc_section",
     "dispatch_followup_action",
     "evaluate_hop_confidence",
+    "extract_calibrated_ce_score",
     "extract_secondary_clause_query",
     "find_dangling_cross_refs",
     "generate_1shot_hyde_lexical_expansion",
     "is_enumeration_or_completeness_query",
     "score_hop_candidates_query_conditioned",
+    "score_hop_candidates_symmetric",
     "select_hop_chunks_for_rerank",
 ]

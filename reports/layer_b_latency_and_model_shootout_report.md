@@ -2,7 +2,7 @@
 
 **Date:** `2026-12-13` (Europe/Berlin)  
 **Branch:** `feat/layer-b-latency-and-shootout`  
-**Hardware & Runtime:** Apple Mac M5 Pro (`51.5 GB` unified memory, `40.2 GB` Metal working-set limit), `mlx 0.32.4`, `mlx-lm 0.32.2`  
+**Hardware & Runtime:** Apple Silicon (`48–51.5 GB` unified memory, `40.2 GB` Metal working-set limit), `mlx 0.32.4`, `mlx-lm 0.32.2`  
 **Cost & Blindness Policy:** `$0.00` cloud spend (`paid_tokens_spent == 0`), `0` external API egress, strict holdout blindness (`Test-350` and `MH-160` untouched).  
 **Layer A Retrieval Input (Identical Across All Arms):** `layer_a_chunks_512k_dev_dev50_pipeshub_v1.jsonl` (`layer_a_512k_dev_dev50_pipeshub_v1.json`: non-agentic `p50 = 665.44 ms`, `p95 = 1,032.58 ms`; agentic `p50 = 17,808.18 ms`, `p95 = 22,758.36 ms`).
 

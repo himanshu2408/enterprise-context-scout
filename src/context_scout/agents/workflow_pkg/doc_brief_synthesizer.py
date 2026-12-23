@@ -26,10 +26,18 @@ from context_scout.agents.llm_backend import (
 from context_scout.agents.preflight_gate import (
     BoundGraphRepository,
 )
+from context_scout.agents.workflow_pkg import full_doc_mapreduce
 from context_scout.agents.workflow_pkg.compact_wire_brief import (
     build_synthesis_prompt_for_mode,
     make_synthesis_brief_parser,
 )
+from context_scout.agents.workflow_pkg.evidence_first_mapreduce import (
+    _anchor_quotes_to_chunks,
+    apply_false_abstention_guard,
+    is_noisy_citation_line,
+    resolve_mr_batch_fn,
+)
+from context_scout.agents.workflow_pkg.mlx_batch_inference import _BATCH_HOOK_CTX
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     _parse_gemma4_domain_knowledge_brief,
     _resolve_default_domain,
@@ -45,7 +53,6 @@ from context_scout.agents.workflow_pkg.synthesis_prompt_repair import (
     MULTI_DOC_SINGLE_SHOT_MAX_CHARS,
     build_json_suffix_repair_prompt,
     is_compact_active_model,
-    is_sharp_single_doc_posterior,
     parse_suffix_repaired_brief,
     should_use_overflow_mapreduce,
 )
@@ -74,20 +81,27 @@ SYNTHESIS_MAX_TOTAL_CHARS: int = 36_000
 # Measured: a long brief hit the old 2,560 cap on both attempts (2,559/2,558 tokens), truncating the
 # JSON; generation stops at EOS, so a higher cap only costs latency on long outputs.
 BRIEF_SYNTHESIS_MAX_TOKENS: int = 4096
+MULTI_DOC_BRIEF_SYNTHESIS_MAX_TOKENS: int = 6144
+
+
+def resolve_brief_synthesis_max_tokens(multi_doc_mode: bool | None) -> int:
+    """Returns 6144 for multi_doc_mode=True Stage-R synthesis else BRIEF_SYNTHESIS_MAX_TOKENS."""
+    return (
+        MULTI_DOC_BRIEF_SYNTHESIS_MAX_TOKENS
+        if multi_doc_mode is True
+        else BRIEF_SYNTHESIS_MAX_TOKENS
+    )
 
 
 def _single_doc_hydration_budget(
     model_id: str,
     doc_scores: Mapping[str, float] | None = None,
 ) -> tuple[int, int, int, int]:
-    """Returns (max_docs, max_chars_top, max_chars_later, max_total_chars) for single-doc mode."""
-    if is_compact_active_model(model_id):
-        return (5, 9_500, 6_000, 42_000)
+    """Returns (max_docs>=10, max_chars_top, max_chars_later, max_total_chars) for single-doc."""
+    _ = model_id
     if doc_scores is None:
         return (10, 9_000, 4_500, 62_000)
-    if is_sharp_single_doc_posterior(doc_scores):
-        return (5, 7_500, 3_200, 26_000)
-    return (10, 7_000, 1_600, 38_000)
+    return (10, 5_400, 1_300, 30_500)
 
 
 class DocBriefSynthesizerMixin:
@@ -124,6 +138,7 @@ class DocBriefSynthesizerMixin:
         def is_online(self) -> bool: ...
         def _call_in_process_mlx(self, *args: Any, **kwargs: Any) -> str: ...
         def _call_mlx_raw(self, *args: Any, **kwargs: Any) -> str: ...
+        def complete_in_process_mlx_batch(self, *args: Any, **kwargs: Any) -> list[Any]: ...
 
     @staticmethod
     def _format_full_chunks_for_synthesis(
@@ -248,6 +263,7 @@ class DocBriefSynthesizerMixin:
         principal: PrincipalContext | None = None,
         priority: GPUPriorityClass = GPUPriorityClass.P0,
         parse_fn: Callable[..., DomainKnowledgeBrief | None] | None = None,
+        max_tokens: int = BRIEF_SYNTHESIS_MAX_TOKENS,
     ) -> DomainKnowledgeBrief | None:
         """Calls OpenAI-compatible /v1/chat/completions to synthesize a DomainKnowledgeBrief."""
         brief_parser = parse_fn or _parse_gemma4_domain_knowledge_brief
@@ -267,7 +283,7 @@ class DocBriefSynthesizerMixin:
                 prompt=user_prompt,
                 domain_id=domain_id,
                 system_instruction=sys_msg,
-                max_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
+                max_tokens=max_tokens,
                 principal=principal,
                 priority=priority,
             )
@@ -277,7 +293,7 @@ class DocBriefSynthesizerMixin:
                     prompt=f"{user_prompt}{repair_suffix}",
                     domain_id=domain_id,
                     system_instruction=sys_msg,
-                    max_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
+                    max_tokens=max_tokens,
                     principal=principal,
                     priority=priority,
                 )
@@ -299,7 +315,7 @@ class DocBriefSynthesizerMixin:
                     {"role": "user", "content": prompt_text},
                 ],
                 "temperature": 0.0,
-                "max_tokens": BRIEF_SYNTHESIS_MAX_TOKENS,
+                "max_tokens": max_tokens,
             }
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
@@ -332,61 +348,6 @@ class DocBriefSynthesizerMixin:
         all_chunks: list[DocChunkRecord] | None = None,
     ) -> list[DocCitationSpan]:
         """Extracts verbatim-verified DocCitationSpans from non-stale document chunks."""
-
-        def _is_noisy_line(line: str) -> bool:
-            s = line.strip()
-            if len(s) < 25:
-                return True
-            noisy_prefixes = (
-                "#",
-                "\\begin{table",
-                "\\end{table",
-                "\\maketitle",
-                "\\label{",
-                "\\paragraph{}",
-                "\\sys",
-                "%",
-                "```",
-                "---",
-                "|",
-                "<<",
-                "//",
-                "<td",
-                "<tr",
-                "<span",
-                "<table",
-                "<div",
-                "</",
-            )
-            if any(s.startswith(p) for p in noisy_prefixes):
-                return True
-            if s.startswith("$") and s.endswith("$"):
-                return True
-            if re.match(
-                r"^(?:---|title:\s*|layout:\s*|permalink:\s*|-\s+/docs/|category:\s*)", s, re.I
-            ):
-                return True
-            low = s.lower()
-            boilerplate_markers = (
-                "apache license",
-                "licensed to the apache software foundation",
-                "spdx-license-identifier",
-                "unless required by applicable law",
-                'distributed on an "as is" basis',
-                "the rest of this paper",
-                "see also",
-                "declaration on generative ai",
-                "{prodname}",
-                "// category:",
-                "\\label{",
-                "\\sys",
-                "<td",
-                "<tr",
-                "<span",
-                "### author",
-            )
-            return any(m in low for m in boilerplate_markers)
-
         slicer = DeterministicSlicer()
         ordered_chunks = list(fresh_chunks)
         if diversify_docs and len(ordered_chunks) > 1:
@@ -412,10 +373,12 @@ class DocBriefSynthesizerMixin:
                 blk.strip()
                 for blk in re.split(r"\n\s*\n", snippet)
                 if len(blk.strip()) >= 40
-                and not _is_noisy_line(blk.strip().splitlines()[0])
+                and not is_noisy_citation_line(blk.strip().splitlines()[0])
                 and re.search(r"[.!?](?:\s|$)", blk.strip())
             ]
-            clean_lines = [ln.strip() for ln in snippet.splitlines() if not _is_noisy_line(ln)]
+            clean_lines = [
+                ln.strip() for ln in snippet.splitlines() if not is_noisy_citation_line(ln)
+            ]
             lead_sentence = snippet.split(".")[0] + "." if "." in snippet else snippet[:400]
             candidates = [
                 *para_blocks,
@@ -857,9 +820,7 @@ class DocBriefSynthesizerMixin:
                 "live_qlora_json" if uses_lora else "live_base_gemma4_json"
             )
             from context_scout.agents.workflow_pkg.full_doc_mapreduce import (
-                _anchor_quotes_to_chunks,
                 format_reconstructed_full_docs_for_synthesis,
-                synthesize_mapreduce_domain_brief,
             )
 
             request_nonce = generate_untrusted_nonce()
@@ -922,7 +883,10 @@ class DocBriefSynthesizerMixin:
                     for c in verified_citations[:6]
                 ]
             use_overflow_mr = should_use_overflow_mapreduce(
-                target_doc_ids=target_doc_ids, rendered_lines=chunk_lines
+                target_doc_ids=target_doc_ids,
+                rendered_lines=chunk_lines,
+                multi_doc_mode=effective_multi_doc_mode,
+                hydrated_chars=sum(len(line) for line in chunk_lines),
             )
             self._last_chunks_fed = len(chunk_lines)
             rag_prompt = build_synthesis_prompt_for_mode(
@@ -938,27 +902,33 @@ class DocBriefSynthesizerMixin:
             )
             try:
                 rag_kb: DomainKnowledgeBrief | None = None
+                stage_r_max_tokens = resolve_brief_synthesis_max_tokens(effective_multi_doc_mode)
 
                 def _run_mr_complete(prompt_txt: str, max_tokens: int = 2048) -> str:
+                    eff_tokens = (
+                        stage_r_max_tokens
+                        if (effective_multi_doc_mode is True and max_tokens >= 2048)
+                        else max_tokens
+                    )
                     if self.use_live_mlx:
                         return self._call_in_process_mlx(
                             prompt_txt,
                             domain_id=domain_id,
-                            max_tokens=max_tokens,
+                            max_tokens=eff_tokens,
                             principal=active_principal,
                         )
                     if self.llm_backend is not None and self.llm_backend is not cast(Any, self):
                         return self.llm_backend.complete(
                             prompt=prompt_txt,
                             domain_id=domain_id,
-                            max_tokens=max_tokens,
+                            max_tokens=eff_tokens,
                             principal=active_principal,
                             priority=priority,
                         )
                     return self._call_mlx_raw(
                         prompt_txt,
                         domain_id=domain_id,
-                        max_tokens=max_tokens,
+                        max_tokens=eff_tokens,
                         principal=active_principal,
                     )
 
@@ -966,7 +936,7 @@ class DocBriefSynthesizerMixin:
                     raw_mlx = self._call_in_process_mlx(
                         rag_prompt,
                         domain_id=domain_id,
-                        max_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
+                        max_tokens=stage_r_max_tokens,
                         principal=active_principal,
                     )
                     parsed_kb = brief_parser(
@@ -996,20 +966,30 @@ class DocBriefSynthesizerMixin:
 
                 def _dispatch_live_brief() -> tuple[DomainKnowledgeBrief | None, bool]:
                     if use_overflow_mr:
-                        mr_kb, mr_fed, mr_scores = synthesize_mapreduce_domain_brief(
-                            user_prompt=user_prompt,
-                            domain_id=domain_id,
-                            chunks=fresh_chunks,
-                            doc_scores=local_doc_scores,
-                            multi_doc_mode=effective_multi_doc_mode,
-                            llm_complete_fn=_run_mr_complete,
-                            slicer=slicer,
-                            extract_verified_citations_fn=self._extract_verified_doc_citations,
-                            live_mode=live_mode,
-                            parse_brief_fn=_parse_gemma4_domain_knowledge_brief,
-                            anchor_snippets_by_doc=anchor_snippets_by_doc,
-                            single_max_docs=min(10, max(6, len(target_doc_ids))),
-                        )
+                        hook_tok = _BATCH_HOOK_CTX.set(None)
+                        try:
+                            batch_fn = resolve_mr_batch_fn(
+                                self, domain_id=domain_id, principal=active_principal
+                            )
+                            mr_fn = full_doc_mapreduce.synthesize_mapreduce_domain_brief
+                            mr_kb, mr_fed, mr_scores = mr_fn(
+                                user_prompt=user_prompt,
+                                domain_id=domain_id,
+                                chunks=fresh_chunks,
+                                doc_scores=local_doc_scores,
+                                multi_doc_mode=effective_multi_doc_mode,
+                                llm_complete_fn=_run_mr_complete,
+                                slicer=slicer,
+                                extract_verified_citations_fn=self._extract_verified_doc_citations,
+                                live_mode=live_mode,
+                                parse_brief_fn=brief_parser,
+                                anchor_snippets_by_doc=anchor_snippets_by_doc,
+                                single_max_docs=min(14, max(10, len(target_doc_ids))),
+                                llm_batch_complete_fn=batch_fn,
+                                use_compact_wire=not uses_lora,
+                            )
+                        finally:
+                            _BATCH_HOOK_CTX.reset(hook_tok)
                         if mr_kb is not None:
                             self._last_chunks_fed = mr_fed
                             self._last_doc_scores = dict(mr_scores)
@@ -1023,6 +1003,7 @@ class DocBriefSynthesizerMixin:
                             principal=active_principal,
                             priority=priority,
                             parse_fn=None if uses_lora else brief_parser,
+                            max_tokens=stage_r_max_tokens,
                         ),
                         False,
                     )
@@ -1032,7 +1013,7 @@ class DocBriefSynthesizerMixin:
                     with self.gpu_quota_manager.lease(
                         active_principal,
                         priority=priority,
-                        estimated_tokens=BRIEF_SYNTHESIS_MAX_TOKENS,
+                        estimated_tokens=stage_r_max_tokens,
                     ):
                         rag_kb, mr_succeeded = _dispatch_live_brief()
                 else:
@@ -1041,18 +1022,25 @@ class DocBriefSynthesizerMixin:
                     if self._last_doc_scores:
                         local_doc_scores = dict(self._last_doc_scores)
                     if not mr_succeeded:
-                        rag_kb.verified_citations = _anchor_quotes_to_chunks(
+                        anchored = _anchor_quotes_to_chunks(
                             kb=rag_kb,
                             all_chunks=fresh_chunks,
                             slicer=slicer,
                             extract_verified_citations_fn=self._extract_verified_doc_citations,
                             chunk_alias_map=alias_map,
                         )
-                    if (
-                        rag_kb.sufficiency_verdict != "insufficient"
-                        and not rag_kb.verified_citations
-                    ):
-                        rag_kb.sufficiency_verdict = "insufficient"
+                        apply_false_abstention_guard(rag_kb, anchored)
+                    else:
+                        from context_scout.agents.workflow_pkg.mlx_synthesis_telemetry import (
+                            get_mlx_synthesis_telemetry,
+                            set_mlx_synthesis_telemetry,
+                        )
+
+                        cur_telem = get_mlx_synthesis_telemetry()
+                        if int(cur_telem.get("llm_calls", 0) or 0) > 0:
+                            set_mlx_synthesis_telemetry(
+                                {**cur_telem, "used_overflow_mapreduce": True}
+                            )
                     return _finalize_kb(rag_kb, mode=live_mode)
             except GPUOverloadError as exc:
                 self._gpu_degraded_reason = f"gpu_quota_overload:{exc.scope}"

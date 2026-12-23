@@ -541,7 +541,8 @@ def test_cold_vs_cached_multi_doc_mode_parity_seam() -> None:
         multi_doc_mode=resolve_multi_doc_mode(pack, cached_entry=cached_entry),
     )
     assert cold_out[2] == warm_out[2]
-    assert len(cold_out[2]) == 5
+    # V2 strict citation export returns only verified/evidence-grounded docs (no padding).
+    assert cold_out[2] == ["proj-0"]
 
 
 def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) -> None:
@@ -608,9 +609,10 @@ def test_v6_layer_a_cache_tag_reuse_and_prompt_fed_doc_bounds(tmp_path: Path) ->
     assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=False) == [
         f"d{i:02d}" for i in range(10)
     ]
+    # V2 removed the 10->5 Gemma clamp; single-doc always hydrates >= 10 docs.
     assert resolve_prompt_fed_doc_ids(
         entry, multi_doc_mode=False, model_id="mlx-community/gemma-4-26b-a4b-it-4bit"
-    ) == [f"d{i:02d}" for i in range(5)]
+    ) == [f"d{i:02d}" for i in range(10)]
     assert resolve_prompt_fed_doc_ids(entry, multi_doc_mode=True) == [
         f"d{i:02d}" for i in range(14)
     ]

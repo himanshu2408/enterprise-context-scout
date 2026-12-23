@@ -17,7 +17,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal, Protocol, runtime_checkable
+from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
 
 import httpx
 import yaml
@@ -877,7 +877,8 @@ class SentenceTransformersRerankerProvider:
             return [float(p) for p in list(preds)]
 
         sorted_preds: list[float] = []
-        chunk_size = 32
+        is_mps = str(model_device or "").strip().lower().startswith("mps")
+        chunk_size = 16 if is_mps else 32
         if single_lock:
             with gpu_lock_for_device(model_device):
                 for start in range(0, len(sorted_pairs), chunk_size):
@@ -1081,6 +1082,8 @@ def get_reranker_provider(
                 model_id=resolved_model, max_length=cfg.reranker_stage2_max_length
             )
         if resolved_mode == "mlx-cascade":
+            from context_scout.retrieval.doc_aggregation import build_merged_cascade_provider
+
             s1 = SentenceTransformersRerankerProvider(
                 model_id=resolved_model, max_length=stage1_max_len
             )
@@ -1088,8 +1091,11 @@ def get_reranker_provider(
             s2_p = mq.MLXQwen3CausalRerankerProvider(
                 model_id=s2_m, max_length=cfg.reranker_stage2_max_length
             )
-            return mq.TwoStageCascadeRerankerProvider(
-                stage1=s1, stage2=s2_p, stage2_top_n=cfg.reranker_stage2_top_n
+            return cast(
+                RerankerProviderSPI,
+                build_merged_cascade_provider(
+                    stage1=s1, stage2=s2_p, stage2_top_n=cfg.reranker_stage2_top_n
+                ),
             )
 
     if resolved_mode == "auto":

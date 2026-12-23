@@ -2,13 +2,13 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%E2%80%933.13-3776AB.svg)](pyproject.toml)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL%2017-23%2F23%20FORCE%20RLS-336791.svg)](docs/SECURITY_AND_GOVERNANCE.md)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL%2017-30%2F30%20FORCE%20RLS-336791.svg)](docs/SECURITY_AND_GOVERNANCE.md)
 [![MCP](https://img.shields.io/badge/MCP-Stateless%20HTTP%202026--07--28-6B4FBB.svg)](https://github.com/himanshu2408/enterprise-context-scout/wiki/MCP-and-API-Integration)
 [![OWASP](https://img.shields.io/badge/OWASP%20Agentic-ASI01%E2%80%93ASI10%20Verified-2E8540.svg)](reports/v1_ga_release_scorecard.md)
 
 **Enterprise Context Scout** is a 100% self-hosted, permission-aware **Context & Knowledge Control Plane** for coding agents, IDE MCP clients, and internal engineering assistants across polyglot codebases and enterprise knowledge sources (Slack, Gmail, Confluence, Jira, GitHub, GitLab, Linear, and Google Drive). Built for private VPCs and air-gapped Kubernetes clusters (`v1.1.1 GA` + post-GA scale & agentic hardening), it runs retrieval, AST call-graph closure, and local open-weights synthesis at `$0` inference API cost—cutting 80–92% of multi-turn frontier grep-loop token burn while preventing broken code call-graphs and cross-tenant RAG leaks, and abstaining at `$0.00` when indexed evidence is insufficient.
 
-- **Kernel-Level Tenant & ACL Isolation:** Every PostgreSQL 17 table (`23/23`) enforces `FORCE ROW LEVEL SECURITY` under a non-bypassable database role—permissions live in the storage kernel, never in LLM prompts.
+- **Kernel-Level Tenant & ACL Isolation:** Every PostgreSQL 17 table (`30/30`) enforces `FORCE ROW LEVEL SECURITY` under a non-bypassable database role—permissions live in the storage kernel, never in LLM prompts.
 - **Polyglot Code Graph + Hybrid Document Retrieval:** Combines trigram search and uncommitted branch overlays, 15 Tree-sitter/SCIP language plugins, `pgvector` semantic search, and `LEAKPROOF` full-text search across millions of chunks.
 - **Zero-Cost Local Models + BYO Open-Weights:** Defaults to Apache-2.0 `Gemma 4` and `EmbeddingGemma-2` on Apple Silicon (`mlx-lm`) or `vLLM`/`SGLang`, with policy-governed BYO support for `Qwen3`/`Qwen3.8`, `Devstral`, `DeepSeek`, `Llama 4`, `Phi-4`, `IBM Granite`, and `BAAI/bge-m3`.
 - **Deterministic Citation & Abstention Gate:** Verifies every AST symbol, line slice, and verbatim document quote before emitting context—and fails closed with `$0.00` external API spend when evidence is missing or stale.
@@ -21,7 +21,7 @@
 | :--- | :--- | :--- |
 | **Multi-repo code refactor** | Burns 5–10 search turns (`~26.5K` input tokens/PR median) and misses 2-hop callers, SQL schemas, or uncommitted diffs | Resolves exact AST call graphs, contract edges, and byte-exact slices in 1 shot (`81.96%` median input token savings, `30/30` File & Symbol `Recall@5` on `N=30` unseen PRs) |
 | **Cross-source Slack / Jira / Confluence** | Vector top-K splits tables and returns stale drafts or single-hop noise | Multi-hop retrieval + metadata timestamps + conflict detection (`10/10` conflicts and `27/27` freshness supersession on `10K`-page wiki, `N=71`) |
-| **Restricted repos & tenant docs** | Prompt-level filtering or shared vector indexes risk leaking restricted workspaces | PostgreSQL 17 `23/23` `FORCE RLS` + `<60s` transitive ACL sync & purge (`0` cross-tenant leaks across all security & `512k` ACL evaluations) |
+| **Restricted repos & tenant docs** | Prompt-level filtering or shared vector indexes risk leaking restricted workspaces | PostgreSQL 17 `30/30` `FORCE RLS` + `<60s` transitive ACL sync & purge (`0` cross-tenant leaks across all security & `512k` ACL evaluations) |
 | **Unanswerable or out-of-domain query** | Bills full frontier input/output tokens and guesses from stale pretraining weights | Fails closed at `$0.00` external API spend with structured missing-facet diagnostics |
 
 **Example Queries Resolved End-to-End:**
@@ -39,13 +39,13 @@
 > - **Zero-Token Ungated Option:** Set `SCOUT_EMBEDDING_MODEL_ID=BAAI/bge-m3` and `SCOUT_EMBEDDING_DIMENSIONS=1024` in `.env` right after Step 2.
 
 ```bash
-# 1. Install backend & UI dependencies (macOS Apple Silicon; see Setup Tracks for Linux CPU/CUDA)
-uv sync --extra dev && npm --prefix web-ui ci
+# 1. Install backend & UI dependencies (add --extra retrieval-v3 for optional SQL-scoped bm25s)
+uv sync --extra dev --extra retrieval-v3 && npm --prefix web-ui ci
 
 # 2. Configure local environment and start PostgreSQL 17 (:54329)
 cp .env.example .env && docker compose up -d postgres
 
-# 3. Apply Alembic migrations (0001–0030) and seed 4 demo corpora + branch overlay under FORCE RLS
+# 3. Apply Alembic migrations (0001–0037) and seed 4 demo corpora + branch overlay under FORCE RLS
 uv run context-scout seed-demo
 
 # 4. Start the FastAPI + Stateless HTTP MCP server (:8080)
@@ -108,7 +108,7 @@ flowchart TD
   Clients["Clients: IDE MCP (/mcp/code/mcp, /mcp/docs/mcp) · REST/SSE · Air-Gapped React UI"] --> Security
   Security["Zero-Trust Auth, Prompt-Injection Guardrails & Audit\n(Cloud IAP/OIDC + SCIM 2.0 · Nonce Framing · Secret Redaction · WORM Audit)"] --> Orchestrator
   Orchestrator["3-Graph Context Orchestrator\n(Session & Commit-Drift -> Multi-Hop Retrieval & Rerank -> Citation Gate)"]
-  Orchestrator <--> Retrieval["5-Pillar Code & PG17 23/23 FORCE RLS Retrieval\n(Zoekt Trigram + Overlays · 15 AST/SCIP Plugins · halfvec HNSW + LEAKPROOF FTS)"]
+  Orchestrator <--> Retrieval["5-Pillar Code & PG17 30/30 FORCE RLS Retrieval\n(Zoekt Trigram + Overlays · 15 AST/SCIP Plugins · V3 Whole-Doc Hybrid + 4-Model Logit Cascade + Token-Routed Packing)"]
   Sync["3-Tier Connectors & <60s Purge\n(GitLab · GitHub · Confluence · Jira · Air-Gap Bundle)"] --> Retrieval
   Orchestrator <--> Models["$0 Local or BYO Model Plane\n(Gemma 4 / Qwen3.8 via mlx-lm or vLLM/SGLang · ACL-Safe Code rsLoRA)"]
   Orchestrator --> Gate{"Deterministic Citation Verifier & $0 Abstention"}
@@ -122,10 +122,11 @@ flowchart TD
 
 Full per-category JSON breakdowns, 95% Wilson confidence intervals, historical progression logs, and reproduction commands live in **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)** and **[`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md)**.
 
-### Table A — Enterprise Document & Multi-Hop RAG (`$0` Zero-GPU Apple M5 Pro, `48 GiB`, `0` Overlap)
+### Table A — Enterprise Document & Multi-Hop RAG
 
-| Evaluation Split | $N$ & Corpus Scale | Synthesis / Judge (`$0` Offline) | Retrieval-Only (`R@10` / `R@20` / Latency) | End-to-End Score & Grounding | ACL Leaks / Failures |
+| Evaluation Split | $N$ & Corpus Scale | Synthesis / Judge | Retrieval-Only (`R@10` / `R@20` / Latency) | End-to-End Score & Grounding | ACL Leaks / Failures |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **V3 Whole-Doc Hybrid + Token-Routed Reader** *(`EnterpriseRAG-Bench` `500`)* | `N=500` All-500 (`Test-350` subset `N=350`) across `511,958` merged PG17 docs (`doc_documents_v3`) | `Qwen/Qwen3.8-27B-FP8` (NVIDIA A100 GPU, `vLLM`) / frozen `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` primary + `Gemma-4-26B` secondary (`334` `bf16` + `166` MLX `4bit` disclosed) | `B1_deep_logit`: **`aR@10 = 90.32%`**, **`aR@15 = 91.09%`**, **`aR@25 = 91.59%`**, `sR@3 = 88.89%`; PG17 `250q` Option B parity: `A0 R@100 = 83.20%` / `R@250 = 86.00%` (**`0.00 pp`** delta) | **All-500: `76.99%` raw / `75.18%` bias-adjusted** (`+/- 3.54 pp` LOSO RMSE; `Gemma-4` secondary **`84.37%`**, `91.20%` agree; `89.09%` macro cited recall, `79.89%` micro, `2.70` mean cited). **`Test-350`: `77.23%` raw / `75.42%` adj** (`+23.28 pp` vs `v131`) | **`0` live ACL leaks**, `0/500` parse errors |
 | **Pre-Hardening `512k` Dev Baseline** | `N=50` `Dev-50` E2E / `N=150` `Dev-150` FTS across `2,105,629` chunks (`0` overlap) | `Gemma-4-26B-A4B-4bit` (`3.8B` active) / `Qwen3-8B-4bit` | `R@10 = 83.01%` (`Dev-50`; `77.17%` `Dev-150`), `p95 = 61.09s` (unindexed FTS) | **`54.56%`** (`2-stage rubric` on `Dev-50`, `1.82` avg extra docs) | **`0/25` ACL leaks**, `0/100` agentic failures |
 | **Blind `512k` `Test-350`** *(frozen holdout)* | `N=350` (`375` w/ ACL traps) across `511,957` PG17 docs / `2,105,629` chunks (`0` overlap) | `Qwen3.8-27B-4bit` / `Gemma-4-26B` | `R@10 = 72.42%`, `R@20 = 75.77%`, `p50 = 5.97s` | **`67.24%`** (`2-stage rubric`) / `66.02%` (`compact`); `corr = 71.14%`, `comp = 75.24%`, `doc_recall = 63.98%`, `info_not_found = 92.86%`, `0.869` avg extra docs | **`0/25` ACL leaks**, `0` agentic failures, `1/350` fallback |
 | **`512k` `Dev-150` (Retrieval-Only Quorum FTS)** | `N=150` gold-bearing (`175` total) across `2,105,629` chunks (`0` overlap) | PG17 Quorum FTS + `LEAKPROOF RLS` + Title GIN | **`R@10 = 80.50%`**, **`R@20 = 83.52%`**, `semantic R@10 = 68.42%`, **`p50 = 4.71s`**, **`p95 = 17.31s`** | **`3.53x` faster `p95`** (`61.09s -> 17.31s`) vs. pre-hardening unindexed FTS | **`0` `QueryCanceled`**, **`0/25` ACL leaks** |
@@ -141,9 +142,9 @@ Full per-category JSON breakdowns, 95% Wilson confidence intervals, historical p
 | **Senior-Engineer Live `Gemini 3.8 Flash` A/B** | **`91.35%` median input savings** (`1,949` vs `17,473` tokens); **`0` vs `111`** search turns; `27/30` initial blind -> **`30/30` post-fix** (`vs 29/30` multi-turn) | $N=30$ tasks across 28 repos & 7 languages; live two-arm A/B; `30/30` re-measured on same 30 tasks after 3 context-shape fixes | [`reports/senior_eng_30_e2e_ab_report.md`](reports/senior_eng_30_e2e_ab_report.md) |
 | **Live PG17 E2E Harness & Verbatim Grounding** | **`91.89%` token savings** (`91.58%` initial PG17); **`7/7`** sufficiency; **`5/5`** Recall@5; **`100.0%`** verbatim faithfulness (`0` missing `chunk_id`) | Live PostgreSQL 17 `FORCE RLS` harness (`CODE-01..05`, `FED-01..02`); own-repo corpus (`6/6` harness gates pass) | [`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) |
 | **10,000-Page Enterprise Wiki Lifecycle** | **`10/10`** 2026-vs-2023 conflicts; **`27/27`** v3 freshness supersession; **`0/51`** wrongful refusals; **`12/12`** noise rejection; **`12/12`** RBAC zero-leak (`541.16 ms` p50) | $N=71$ queries across 4 roles over `10,000` PG17 pages (`67,270` real sections, `76` tables, `google/embeddinggemma-2`) | [`reports/enterprise_wiki_10k_qualification.md`](reports/enterprise_wiki_10k_qualification.md) |
-| **Kernel `FORCE RLS` & Alembic Migrations** | **`23/23`** public tables enforce `tenant_id` + `ENABLE`/`FORCE RLS` (`NOBYPASSRLS`); **`0`** cross-tenant leaks (`22/22` RBAC, `50/50` concurrent SSE+MCP) | Live PG17 `pg_class`/`pg_roles` catalog audit + `squawk` across Alembic `0001..0030` (`29` forward revisions, `0` lock violations) | [`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md) |
+| **Kernel `FORCE RLS` & Alembic Migrations** | **`30/30`** public tables enforce `tenant_id` + `ENABLE`/`FORCE RLS` (`NOBYPASSRLS`); **`0`** cross-tenant leaks (`22/22` RBAC, `50/50` concurrent SSE+MCP) | Live PG17 `pg_class`/`pg_roles` catalog audit + `squawk` across Alembic `0001..0037` (`0` lock violations) | [`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md) |
 | **Polyglot AST/SCIP & Anti-ReDoS** | **`15/15`** built-in `LanguagePlugin`s (`6` Tree-sitter + `9` structural/contract/SCIP); **`24.74 ms`** on `100 KB` HCL (`< 250 ms` bound); fail-closed syntax abstention | Verified across Python, TS/TSX, JS, C#, HCL, Go, Rust, Java, SQL, YAML, OpenAPI/Protobuf & SCIP | [`docs/ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md) |
-| **Zero-Skip Test, Fuzz & Mutation Suites** | **`1,307/1,307`** `pytest` (`109` modules, `0` failed, `0` skipped); **`83/83`** `vitest` (`11` suites); **`21/21`** OWASP `ASI01`–`ASI10`; **`62/62`** Schemathesis (`0` 5xx); **`430/486` (`88.48%`)** AST mutation kill (`529/529` isolated `mutmut`) | Full sharded `pytest` + live PG17 + `web-ui` + OpenAPI fuzz + mutation suites (run via `run_compact_gates.sh --scope all`) | [`TEST_INFRA.md`](TEST_INFRA.md) |
+| **Zero-Skip Test, Fuzz & Mutation Suites** | **`1,307/1,307`** `pytest` (`109` modules, `0` failed, `0` skipped); **`84/84`** `vitest` (`11` suites); **`21/21`** OWASP `ASI01`–`ASI10`; **`62/62`** Schemathesis (`0` 5xx); **`430/486` (`88.48%`)** AST mutation kill (`529/529` isolated `mutmut`) | Full sharded `pytest` + live PG17 + `web-ui` + OpenAPI fuzz + mutation suites (run via `run_compact_gates.sh --scope all`) | [`TEST_INFRA.md`](TEST_INFRA.md) |
 
 ### Table C — Frontier Model Cost Savings Comparison (per 1,000 Code-Resolution Tasks)
 
@@ -171,7 +172,7 @@ Detailed walkthroughs for every hardware tier live in the **[GitHub Wiki](https:
 
 | Track | What You Get Running | Minimum Hardware | Model Downloads & Auth | Deep-Dive Guide |
 | :--- | :--- | :--- | :--- | :--- |
-| **Track 1: Retrieval & Control Plane Sandbox** *(Start here)* | PG17 `23/23` `FORCE RLS`, `seed-demo` (4 domains + branch overlay), `:8080` API & MCP, React Workbench `:5173` | macOS / Linux (`8 GB+ RAM`), Docker, Python `3.11–3.13`, Node `20+` | Embedder only: `google/embeddinggemma-2` (~1.2 GB, `hf auth login`) **or** ungated `BAAI/bge-m3` (~2.2 GB, zero token) | [Wiki: Getting Started](https://github.com/himanshu2408/enterprise-context-scout/wiki/Getting-Started) |
+| **Track 1: Retrieval & Control Plane Sandbox** *(Start here)* | PG17 `30/30` `FORCE RLS`, `seed-demo` (4 domains + branch overlay), `:8080` API & MCP, React Workbench `:5173` | macOS / Linux (`8 GB+ RAM`), Docker, Python `3.11–3.13`, Node `20+` | Embedder only: `google/embeddinggemma-2` (~1.2 GB, `hf auth login`) **or** ungated `BAAI/bge-m3` (~2.2 GB, zero token) | [Wiki: Getting Started](https://github.com/himanshu2408/enterprise-context-scout/wiki/Getting-Started) |
 | **Track 2: Live Local Open-Weights LLM (`mlx-lm` or `vLLM` / `SGLang`)** | Track 1 + `$0` local generation (`Gemma 4` default or BYO `Qwen3`/`Qwen3.8`/`Devstral`/`Llama 4`/`DeepSeek`/`Phi-4`/`Granite`) | Apple Silicon (`32–48 GB` for `26B-A4B-4bit`, `16 GB` for `E4B-4bit`) **or** CUDA GPU (`24 GB+ VRAM`, CUDA `12.8`) | `~14–15 GB` (`26B-4bit`) or `~4–5 GB` (`E4B-4bit`) or BYO `.safetensors` weights | [Wiki: Local Models & BYO Open Weights](https://github.com/himanshu2408/enterprise-context-scout/wiki/Local-Models-and-BYO-Open-Weights) |
 | **Track 3: Custom Repos/Docs & `rsLoRA` Training** | Declarative `DomainPack` onboarding (`init-domain` -> `sync` -> `distill` -> `train`), 3-way SHA-256 split audit, base-model migration | Apple Silicon `32–48 GB` (`--mlx-native`) **or** CUDA GPU (`--extra cu128 --extra gpu-train`) **or** Vertex AI | Base weights + distilled JSONL trajectories (`use_rslora=True`, `0/10` canary gate) | [Wiki: Custom Domains & rsLoRA](https://github.com/himanshu2408/enterprise-context-scout/wiki/Custom-Domains-and-rsLoRA-Training) |
 | **Track 4: Enterprise Compose & Multi-Cloud K8s** | 4-image hardened Compose (`Nginx -> Uvicorn -> Redis 7.4 -> PG17 -> Zoekt -> vLLM`) or GKE/EKS/AKS/On-Prem K8s + DR | Docker Compose `v2` or Kubernetes `1.29+` | Pre-staged offline HF cache (`HF_HUB_OFFLINE=1`) | [Wiki: Operations, Deployment & DR](https://github.com/himanshu2408/enterprise-context-scout/wiki/Operations-Deployment-and-DR) |
@@ -207,7 +208,7 @@ make baseline-compare
 
 ## Known Limitations & Trade-Offs
 
-1. **Zero-GPU Apple Silicon Latency vs. GPU `vLLM`:** Running dense 4-bit `27B` synthesis (`Qwen3.8-27B-4bit`) alongside `2.1M` chunks on a zero-GPU Apple M5 Pro (`48–51.5 GB`) yields `p50 = 5.97s` / `p95 = 64.27s` on blind `512k` retrieval (`p95 = 17.31s` on tuned `Dev-150` Retrieval-Only) and `76.90 s` synthesis `p50` (`471.4` prefill / `16.0` decode `tok/s`) on `Dev-50`. Fast `3B–4B`-active MoEs cut synthesis `p50` by `3.15x–5.09x`, but hit an `~8.6–13.7 pp` multi-doc synthesis ceiling (`NO-GO` on `Dev-50` Funnel Gate; `Qwen3.8-27B-4bit` remains default and blind `Test-350` / `MH-160` remain untouched—see [`reports/layer_b_latency_and_model_shootout_report.md`](reports/layer_b_latency_and_model_shootout_report.md)). Production concurrency targets GPU `vLLM`/`SGLang` nodes.
+1. **Apple Silicon Latency vs. GPU `vLLM`:** Running dense 4-bit `27B` synthesis (`Qwen3.8-27B-4bit`) alongside `2.1M` chunks on Apple Silicon (`48–51.5 GB` unified memory, `mlx-lm`) yields `p50 = 5.97s` / `p95 = 64.27s` on `512k` retrieval (`p95 = 17.31s` on tuned `Dev-150` Retrieval-Only) and `76.90 s` synthesis `p50` (`471.4` prefill / `16.0` decode `tok/s`) on `Dev-50`. Fast `3B–4B`-active MoEs cut synthesis `p50` by `3.15x–5.09x`, but hit an `~8.6–13.7 pp` multi-doc synthesis ceiling (`NO-GO` on `Dev-50` Funnel Gate; `Qwen3.8-27B-4bit` remains default—see [`reports/layer_b_latency_and_model_shootout_report.md`](reports/layer_b_latency_and_model_shootout_report.md)). V3 whole-doc retrieval & reranking parity runs locally on PG17 (`30/30 FORCE RLS`), while long-context V3 synthesis (`Qwen/Qwen3.8-27B-FP8`, `54k` doc budget) targets NVIDIA A100 GPU (`vLLM`).
 2. **Prose `rsLoRA` OOD Quarantine vs. Code `rsLoRA`:** Structured code-pointer `rsLoRA` adapters lift zero-shot schema validity from `0% -> 100%` (`96.67%–98.33%` on unseen repos), whereas our experimental 54-row prose `rsLoRA`+DPO cartridge regressed out-of-domain `MultiHopRAG` by `-10.00 pp` (`80.63% -> 70.63%`) and remains quarantined (`lora_enabled: false` / frozen base open-weights default on prose domains).
 3. **768d Embedding Lexical-Gap Ceiling:** `google/embeddinggemma-2` (`768d`) paired with `PG17` FTS achieves strong constrained (`77.17%`), conflict (`81.60%`), and intra-doc (`85.42%`) `Test-350` scores, but lags on zero-lexical-overlap `semantic` (`42.34%`) and broad multi-doc `completeness` (`42.65%`) queries, as well as `Gemma-4-26B` `temporal_query` abstentions on `MultiHopRAG`.
 4. **Local Cross-Family Judge Variance:** All `$0` offline `512k` scores use a local `Gemma-4-26B` cross-family judge rather than `GPT-5.4` (a standalone external DeepSeek cross-judge calibration run is staged on the saved `350` blind answers).
@@ -232,11 +233,11 @@ make baseline-compare
 
 | Document | Contents |
 | :--- | :--- |
-| **[`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md)** | Full architecture, 23-table Alembic PG17 schema (`0001`–`0030`), Pydantic v2 contracts, 5-pillar retrieval, 3-graph ADK & BYO-LLM/rsLoRA design |
+| **[`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md)** | Full architecture, 30-table Alembic PG17 schema (`0001`–`0037`), Pydantic v2 contracts, 5-pillar retrieval, V3 whole-doc hybrid cascade, 3-graph ADK & BYO-LLM/rsLoRA design |
 | **[`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md)** | Zero-trust Cloud IAP/OIDC/SCIM 2.0 auth, PG17 `FORCE RLS`, `OWASP ASI01`–`ASI10` controls, `<60s` secret purge, WORM audit chain, deployment topology |
 | **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)** | Authoritative verification scorecard (`L1`–`L12`) with Wilson CIs, `512k` & `MultiHopRAG` holdouts, empirical Metal GPU M7 metrics, and environment disclosures |
-| **[`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md)** | Full A/B benchmark ledger, run-tag provenance, confidence intervals, and Stage 1–10 engineering progression log |
-| **[`reports/layer_b_latency_and_model_shootout_report.md`](reports/layer_b_latency_and_model_shootout_report.md)** | `$0` Mac M5 Pro Layer B timing telemetry (`TTFT`, `tok/s`, Peak Metal) and 6-arm `Dev-50` MoE/cascade comparison (`NO-GO` gate) |
+| **[`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md)** | Full A/B benchmark ledger, run-tag provenance, confidence intervals, and Stage 1–11 engineering progression log |
+| **[`reports/layer_b_latency_and_model_shootout_report.md`](reports/layer_b_latency_and_model_shootout_report.md)** | Apple Silicon (`48 GB`, `mlx-lm`) Layer B timing telemetry (`TTFT`, `tok/s`, Peak Metal) and 6-arm `Dev-50` MoE/cascade comparison (`NO-GO` gate) |
 | **[`reports/gcp_gke_live_deployment_qualification.md`](reports/gcp_gke_live_deployment_qualification.md)** | Live ephemeral GKE + Cloud SQL PG17 (`23/23 FORCE RLS`, `--auto-iam-authn --psc`) + Memorystore TLS `:6378` & `0`-orphan teardown proof |
 | **[`reports/baselines/LATEST_BASELINE_COMPARISON.md`](reports/baselines/LATEST_BASELINE_COMPARISON.md)** | 10-dimension longitudinal baseline comparison & hard SLA gate ledger |
 | **[`docs/ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md)** | Deep dive into internal pipeline stages, AST closure, multi-hop document retrieval, and SSE streaming |

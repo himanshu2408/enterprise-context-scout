@@ -14,6 +14,7 @@ JSON_SUFFIX_REPAIR_MAX_TOKENS: int = 384
 JSON_FULL_FALLBACK_REPAIR_MAX_TOKENS: int = 1536
 MULTI_DOC_SINGLE_SHOT_MAX_CHARS: int = 46_000
 OVERFLOW_MAPREDUCE_DOC_THRESHOLD: int = 14
+MAPREDUCE_HYDRATED_CHAR_THRESHOLD: int = 34_000
 _COMPACT_RE = re.compile(r"(?:^|[-_/])(?:a[1-9]b|e[1-9]b|[1-9]b|1[0-9]b)(?:$|[-_/])", re.I)
 _THOUGHT_RE = re.compile(r"<\|channel>thought[\s\S]*?<channel\|>|<thought>[\s\S]*?</thought>", re.I)
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*", re.I)
@@ -46,12 +47,6 @@ def is_compact_active_model(model_id: str) -> bool:
     return bool(_COMPACT_RE.search(str(model_id or "")))
 
 
-def is_sharp_single_doc_posterior(doc_scores: Mapping[str, float] | None) -> bool:
-    """Returns True when top-1 score >= 0.80 with >= 0.18 drop to rank #6."""
-    scores = sorted((float(v) for v in doc_scores.values()), reverse=True) if doc_scores else []
-    return len(scores) >= 6 and scores[0] >= 0.80 and (scores[0] - scores[5]) >= 0.18
-
-
 def resolve_adaptive_single_max_docs(
     doc_scores: Mapping[str, float] | None,
     *,
@@ -59,36 +54,25 @@ def resolve_adaptive_single_max_docs(
     multi_doc_mode: bool = False,
     default_unscored: int = 10,
 ) -> int:
-    """Returns 5 on sharp >=20B single-doc posterior, 10 flat/unscored; 5 compact; 14 multi-doc."""
+    """Always hydrates >=10 docs (14 when multi_doc_mode=True); removes 10->5 clamp."""
+    _ = (doc_scores, model_id)
     if multi_doc_mode:
         return OVERFLOW_MAPREDUCE_DOC_THRESHOLD
-    if is_compact_active_model(model_id):
-        return 5
-    if not doc_scores:
-        return max(1, int(default_unscored))
-    return 5 if is_sharp_single_doc_posterior(doc_scores) else 10
+    return max(10, int(default_unscored))
 
 
 def should_promote_post_retrieval_multi_doc(
-    doc_scores: Mapping[str, float] | None, chunks: Sequence[Any] | None = None
+    doc_scores: Mapping[str, float] | None,
+    chunks: Sequence[Any] | None = None,
+    *,
+    user_prompt: str = "",
 ) -> bool:
-    """Promotes multi_doc_mode when >=3 strong docs carry >=2 distinct published_at timestamps."""
-    if not doc_scores or not chunks:
-        return False
-    floor = max(0.68, max(float(v) for v in doc_scores.values()) - 0.08)
-    qual = {str(d).strip() for d, s in doc_scores.items() if str(d).strip() and float(s) >= floor}
-    if len(qual) < 3:
-        return False
-    pub_docs: set[str] = set()
-    pub_timestamps: set[str] = set()
-    for ch in chunks:
-        if (did := str(getattr(ch, "doc_id", "") or "").strip()) not in qual:
-            continue
-        mmap = meta if isinstance((meta := getattr(ch, "metadata_json", None)), Mapping) else {}
-        if pub_at := str(mmap.get("published_at") or "").strip():
-            pub_docs.add(did)
-            pub_timestamps.add(pub_at)
-    return len(pub_docs) >= 3 and len(pub_timestamps) >= 2
+    """Promotes multi_doc_mode on cues, flat top-5, >=2 source types, or date diversity."""
+    from context_scout.agents.workflow_pkg.evidence_first_mapreduce import (
+        evaluate_post_retrieval_multi_doc,
+    )
+
+    return evaluate_post_retrieval_multi_doc(doc_scores, chunks, user_prompt=user_prompt)
 
 
 def build_synthesis_grounding_rules(*, multi_doc_mode: bool | None) -> str:
@@ -111,11 +95,22 @@ def build_synthesis_grounding_rules(*, multi_doc_mode: bool | None) -> str:
 
 
 def should_use_overflow_mapreduce(
-    *, target_doc_ids: Sequence[str], rendered_lines: Sequence[str], doc_limit: int = 14
+    *,
+    target_doc_ids: Sequence[str],
+    rendered_lines: Sequence[str],
+    doc_limit: int = 14,
+    multi_doc_mode: bool | None = None,
+    hydrated_chars: int = 0,
+    max_single_shot_chars: int = MAPREDUCE_HYDRATED_CHAR_THRESHOLD,
 ) -> bool:
-    """Triggers Map-Reduce strictly when proportional single-shot drops docs or exceeds 14 docs."""
+    """Triggers Map-Reduce on multi_doc_mode=True, >34k hydrated context, or doc overflow."""
     n_docs = len(target_doc_ids)
-    return bool(n_docs) and (n_docs > doc_limit or len(rendered_lines) < n_docs)
+    return bool(n_docs) and (
+        multi_doc_mode is True
+        or hydrated_chars > max_single_shot_chars
+        or n_docs > doc_limit
+        or len(rendered_lines) < n_docs
+    )
 
 
 def build_json_suffix_repair_prompt(rag_prompt: str, raw_text: str) -> tuple[str, str | None, int]:

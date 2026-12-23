@@ -15,3 +15,12 @@ description: "Enforces benchmark integrity, zero silent fallbacks, zero skipped 
    `reports/v1_ga_release_scorecard.md`.
 4. **Compact Verification:** Prefer `bash .agents/skills/gate-verify/scripts/run_compact_gates.sh`
    so test output stays under 80 lines.
+5. **Reactive Command Checks (No Polling):** Never continuously poll running terminal
+   commands or background tasks in a loop (or with `sleep`/timers) to avoid wasting
+   tokens. Set `NotificationTimeoutSeconds` if needed, end the turn, and wait for the
+   reactive completion notification before checking results.
+6. **Context & Quota Hygiene:** Batch independent tool calls in parallel, filter shell
+   output at the source (`-q`, `--quiet`, `head`/`tail`, `grep`), cap subagent returns to
+   summaries with `filepath:line` refs, run targeted tests while iterating (full gate once
+   before commit), skip lockfiles/generated artifacts unless debugging them, and recommend
+   `/compact` or a fresh session once a milestone closes.

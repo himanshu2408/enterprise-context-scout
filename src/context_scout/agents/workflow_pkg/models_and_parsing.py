@@ -24,7 +24,6 @@ from context_scout.agents.mlx_process_cache import (
 from context_scout.agents.mlx_process_cache import (
     clear_all_process_mlx_caches,
     get_process_mlx_cache,
-    release_metal_memory_cache,
 )
 from context_scout.agents.preflight_gate import (
     PROMPT_STOPWORDS,
@@ -344,11 +343,6 @@ ModelUnavailableException = ModelUnavailableError
 _SHARED_MLX_CACHE = get_process_mlx_cache()
 _PROCESS_MLX_CACHE: OrderedDict[tuple[str, str], tuple[Any, Any]] = _SHARED_MLX_CACHE.entries
 _PROCESS_MLX_CACHE_LOCK = _SHARED_MLX_CACHE.lock
-
-
-def _release_metal_cache() -> None:
-    """Runs GC and clears Metal buffer cache after evicting an MLX model slot."""
-    release_metal_memory_cache(reset_peak=True)
 
 
 def clear_process_mlx_cache() -> int:

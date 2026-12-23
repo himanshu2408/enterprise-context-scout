@@ -666,13 +666,16 @@ def _sanitize_pg(val: str) -> str:
 def sync_lexical_for_chunks(
     conn: Connection[tuple[object, ...]],
     records: Sequence[DocChunkRecord],
+    *,
+    update_stats: bool = True,
 ) -> int:
-    """Upserts doc_chunk_lexical & updates scope-partitioned BM25 stats inside caller tx."""
+    """Upserts doc_chunk_lexical & optionally updates scope-partitioned BM25 stats."""
     if not records:
         return 0
     deduped = list({r.chunk_id: r for r in records}.values())
     chunk_ids = [r.chunk_id for r in deduped]
-    _apply_stats_delta_python_sig(conn, chunk_ids, sign=-1)
+    if update_stats:
+        _apply_stats_delta_python_sig(conn, chunk_ids, sign=-1)
 
     with conn.cursor() as cur:
         cur.execute(
@@ -705,12 +708,30 @@ def sync_lexical_for_chunks(
             """
         ) as copy:
             for r in deduped:
-                title_src = f"{_sanitize_pg(r.doc_title)} {_sanitize_pg(r.section_heading)}".strip()
-                body_src = (
-                    f"{_sanitize_pg(r.contextual_header)} "
-                    f"{_sanitize_pg(r.section_heading)} "
-                    f"{_sanitize_pg(r.verbatim_content)}"
-                ).strip()
+                clean_doc_title = _sanitize_pg(r.doc_title).strip()
+                clean_sec = _sanitize_pg(r.section_heading).strip()
+                raw_hpath = (
+                    r.metadata_json.get("heading_path")
+                    if isinstance(r.metadata_json, dict)
+                    else None
+                )
+                clean_hpath = (
+                    _sanitize_pg(" ".join(str(h) for h in raw_hpath if str(h).strip()))
+                    if isinstance(raw_hpath, list)
+                    else ""
+                )
+                heading_ctx = clean_hpath if clean_hpath else clean_sec
+                title_src = f"{clean_doc_title} {heading_ctx}".strip()
+                body_prefix_parts: list[str] = []
+                if clean_doc_title:
+                    body_prefix_parts.append(clean_doc_title)
+                if heading_ctx and heading_ctx.lower() != clean_doc_title.lower():
+                    body_prefix_parts.append(heading_ctx)
+                clean_ctx_hdr = _sanitize_pg(r.contextual_header).strip()
+                if clean_ctx_hdr:
+                    body_prefix_parts.append(clean_ctx_hdr)
+                body_prefix_parts.append(_sanitize_pg(r.verbatim_content).strip())
+                body_src = " ".join(p for p in body_prefix_parts if p).strip()
                 title_exp, title_cnt = expand_text_for_tsvector(title_src)
                 body_exp, body_cnt = expand_text_for_tsvector(body_src)
                 copy.write_row(
@@ -757,8 +778,106 @@ def sync_lexical_for_chunks(
                 body_token_count = EXCLUDED.body_token_count;
             """
         )
-    _apply_stats_delta_python_sig(conn, chunk_ids, sign=1)
+    if update_stats:
+        _apply_stats_delta_python_sig(conn, chunk_ids, sign=1)
     return len(deduped)
+
+
+def rebuild_domain_lexical_stats(
+    conn: Connection[tuple[object, ...]],
+    *,
+    tenant_id: UUID,
+    domain_id: str,
+) -> dict[str, int]:
+    """Rebuilds doc_corpus_stats and doc_term_stats for one domain via C-level ts_stat."""
+    from psycopg import sql as pgsql
+
+    conn.execute("SET LOCAL statement_timeout = 0;")
+    conn.execute("SET LOCAL work_mem = '256MB';")
+    conn.execute(
+        "DELETE FROM doc_term_stats WHERE tenant_id = %s AND domain_id = %s;",
+        (tenant_id, domain_id),
+    )
+    conn.execute(
+        "DELETE FROM doc_corpus_stats WHERE tenant_id = %s AND domain_id = %s;",
+        (tenant_id, domain_id),
+    )
+    scope_rows = conn.execute(
+        """
+        INSERT INTO doc_corpus_stats (
+            tenant_id, domain_id, scope_signature, allowed_scopes,
+            chunk_count, total_title_tokens, total_body_tokens
+        )
+        SELECT
+            tenant_id,
+            domain_id,
+            array_to_string(
+                ARRAY(SELECT DISTINCT s FROM unnest(allowed_scopes) AS s ORDER BY s),
+                '|'
+            ) AS scope_signature,
+            ARRAY(SELECT DISTINCT s FROM unnest(allowed_scopes) AS s ORDER BY s) AS canon_scopes,
+            COUNT(*)::BIGINT,
+            COALESCE(SUM(title_token_count), 0)::BIGINT,
+            COALESCE(SUM(body_token_count), 0)::BIGINT
+        FROM doc_chunk_lexical
+        WHERE tenant_id = %s
+          AND domain_id = %s
+          AND NOT is_stale
+        GROUP BY tenant_id, domain_id, scope_signature, canon_scopes
+        RETURNING scope_signature, allowed_scopes;
+        """,
+        (tenant_id, domain_id),
+    ).fetchall()
+    for scope_sig, canon_scopes in scope_rows:
+        if len(scope_rows) == 1:
+            inner_sql = (
+                pgsql.SQL(
+                    "SELECT setweight(title_fts, 'A') || body_fts "
+                    "FROM doc_chunk_lexical "
+                    "WHERE tenant_id = {} AND domain_id = {} AND NOT is_stale"
+                )
+                .format(pgsql.Literal(str(tenant_id)), pgsql.Literal(domain_id))
+                .as_string(conn if hasattr(conn, "info") else None)
+            )
+        else:
+            inner_sql = (
+                pgsql.SQL(
+                    "SELECT setweight(title_fts, 'A') || body_fts "
+                    "FROM doc_chunk_lexical "
+                    "WHERE tenant_id = {} AND domain_id = {} AND NOT is_stale "
+                    "AND array_to_string("
+                    "ARRAY(SELECT DISTINCT s FROM unnest(allowed_scopes) AS s ORDER BY s), '|'"
+                    ") = {}"
+                )
+                .format(
+                    pgsql.Literal(str(tenant_id)),
+                    pgsql.Literal(domain_id),
+                    pgsql.Literal(str(scope_sig)),
+                )
+                .as_string(conn if hasattr(conn, "info") else None)
+            )
+        conn.execute(
+            """
+            INSERT INTO doc_term_stats (
+                tenant_id, domain_id, scope_signature, allowed_scopes, term, doc_freq
+            )
+            SELECT %s, %s, %s, %s, word, ndoc::BIGINT
+            FROM ts_stat(%s);
+            """,
+            (tenant_id, domain_id, scope_sig, canon_scopes, inner_sql),
+        )
+    c_row = conn.execute(
+        "SELECT COUNT(*) FROM doc_corpus_stats WHERE tenant_id = %s AND domain_id = %s;",
+        (tenant_id, domain_id),
+    ).fetchone()
+    t_row = conn.execute(
+        "SELECT COUNT(*) FROM doc_term_stats WHERE tenant_id = %s AND domain_id = %s;",
+        (tenant_id, domain_id),
+    ).fetchone()
+    return {
+        "corpus_rows": int(str(c_row[0])) if c_row else 0,
+        "term_rows": int(str(t_row[0])) if t_row else 0,
+    }
 
 
 def sync_lexical_stale_for_doc_ids(

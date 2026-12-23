@@ -13,6 +13,7 @@ from typing import Any
 
 from context_scout.evals.benchmark_run_ledger import (
     LEDGER_FILES,
+    BenchmarkFamily,
     BenchmarkLedgerEntry,
     append_ledger_entries,
     load_ledger_entries,
@@ -31,6 +32,32 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _mtime_utc(path: Path) -> str:
     return datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).isoformat()
+
+
+def _append_backfill_entries(
+    family: BenchmarkFamily,
+    entries: list[BenchmarkLedgerEntry],
+    *,
+    ledger_dir: Path,
+) -> None:
+    """Appends only unseen entry_ids so backfill preserves live-recorded provenance."""
+    if not entries:
+        return
+    existing_ids = {e.entry_id for e in load_ledger_entries(ledger_dir / f"{family}.jsonl")}
+    deduped: dict[str, BenchmarkLedgerEntry] = {}
+    for entry in entries:
+        if entry.entry_id in existing_ids:
+            continue
+        prior = deduped.get(entry.entry_id)
+        if prior is not None and prior.git_sha != entry.git_sha:
+            raise ValueError(
+                f"backfill batch has conflicting git_sha for {entry.entry_id!r}: "
+                f"{prior.git_sha!r} vs {entry.git_sha!r}"
+            )
+        if prior is None or entry.recorded_at_utc >= prior.recorded_at_utc:
+            deduped[entry.entry_id] = entry
+    if deduped:
+        append_ledger_entries(family, list(deduped.values()), ledger_dir=ledger_dir)
 
 
 def _pct(vals: list[float], q: float) -> float | None:
@@ -650,8 +677,7 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                 repo_root=REPO_ROOT,
             ):
                 la_entries.append(proj)
-    if la_entries:
-        append_ledger_entries("erb_512k_layer_a", la_entries, ledger_dir=ledger_dir)
+    _append_backfill_entries("erb_512k_layer_a", la_entries, ledger_dir=ledger_dir)
 
     lb_entries: list[BenchmarkLedgerEntry] = []
     for p in sorted(rep_dir.glob("layer_b_512k_*.json")):
@@ -894,8 +920,7 @@ def _backfill_erb(cache_dir: Path, ledger_dir: Path) -> None:
                         notes=f"Matched Dev-50 ({n50}q) sliced from Dev-150 {tag}",
                     )
                 )
-    if lb_entries:
-        append_ledger_entries("erb_512k_layer_b", lb_entries, ledger_dir=ledger_dir)
+    _append_backfill_entries("erb_512k_layer_b", lb_entries, ledger_dir=ledger_dir)
 
 
 def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir: Path) -> None:
@@ -979,8 +1004,7 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
                 fallbacks=ov.get("extractive_fallbacks"),
             )
         )
-    if mh_entries:
-        append_ledger_entries("multihop_rag", mh_entries, ledger_dir=ledger_dir)
+    _append_backfill_entries("multihop_rag", mh_entries, ledger_dir=ledger_dir)
 
     suite_specs = (
         (
@@ -1047,8 +1071,7 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
                     notes=notes,
                 )
             )
-    if suite_entries:
-        append_ledger_entries("core_and_domain_suites", suite_entries, ledger_dir=ledger_dir)
+    _append_backfill_entries("core_and_domain_suites", suite_entries, ledger_dir=ledger_dir)
 
 
 def main(argv: list[str] | None = None) -> int:

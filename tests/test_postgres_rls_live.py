@@ -41,7 +41,7 @@ def test_live_postgres_version_and_extensions(settings: ScoutSettings) -> None:
 
 
 def test_live_forced_row_level_security_catalog(settings: ScoutSettings) -> None:
-    """Verifies ENABLE + FORCE RLS, tenant_id NOT NULL on all 26 tables, and NOBYPASSRLS role."""
+    """Verifies ENABLE + FORCE RLS, tenant_id NOT NULL on all 29 tables, and NOBYPASSRLS role."""
     expected_tables = {
         "domain_packs",
         "domain_sync_manifests",
@@ -59,6 +59,10 @@ def test_live_forced_row_level_security_catalog(settings: ScoutSettings) -> None
         "doc_chunk_lexical",
         "doc_term_stats",
         "doc_corpus_stats",
+        "doc_summaries",
+        "doc_entities",
+        "doc_edges",
+        "doc_documents_v3",
         "confluence_pages",
         "jira_issues",
         "execution_telemetry",

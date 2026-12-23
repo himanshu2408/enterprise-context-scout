@@ -114,6 +114,11 @@ class EmbeddingModelSpec:
     query_prompt_name: str | None = None
 
 
+_QWEN3_WORKPLACE_QUERY_INSTRUCTION: Final[str] = (
+    "Instruct: Given an enterprise workplace question across emails, chats, tickets, wikis, "
+    "and documents, retrieve relevant passages that answer the question\nQuery: "
+)
+
 EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
     EmbeddingModelSpec(
         pattern="google/embeddinggemma-2*",
@@ -129,10 +134,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=1024,
         max_dimensions=1024,
         supports_matryoshka=True,
-        query_instruction_prefix=(
-            "Instruct: Given a technical search query, retrieve relevant code symbols "
-            "and documentation passages\nQuery: "
-        ),
+        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
         query_prompt_name="query",
     ),
     EmbeddingModelSpec(
@@ -165,10 +167,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=2560,
         max_dimensions=2560,
         supports_matryoshka=True,
-        query_instruction_prefix=(
-            "Instruct: Given a technical search query, retrieve relevant code symbols "
-            "and documentation passages\nQuery: "
-        ),
+        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
     ),
     EmbeddingModelSpec(
         pattern="Qwen/Qwen3-Embedding-8B*",
@@ -176,10 +175,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=4096,
         max_dimensions=4096,
         supports_matryoshka=True,
-        query_instruction_prefix=(
-            "Instruct: Given a technical search query, retrieve relevant code symbols "
-            "and documentation passages\nQuery: "
-        ),
+        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
     ),
     EmbeddingModelSpec(
         pattern="Qwen/Qwen3-Embedding-*",
@@ -187,10 +183,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=1024,
         max_dimensions=4096,
         supports_matryoshka=True,
-        query_instruction_prefix=(
-            "Instruct: Given a technical search query, retrieve relevant code symbols "
-            "and documentation passages\nQuery: "
-        ),
+        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
     ),
     EmbeddingModelSpec(
         pattern="BAAI/bge-m3*",
@@ -423,6 +416,13 @@ class LocalSemanticEmbedder:
     def supports_matryoshka(self) -> bool:
         return self._spec.supports_matryoshka
 
+    def _preferred_torch_dtype(self, torch_mod: Any) -> Any:
+        if self.device == "mps" and self._spec.family == "embeddinggemma-2":
+            return torch_mod.float16
+        if self.device in ("mps", "cuda"):
+            return torch_mod.bfloat16
+        return torch_mod.float32
+
     def _load_model(self) -> SentenceTransformer:
         """Lazy-loads SentenceTransformer model onto designated device under lock."""
         with self._lock:
@@ -438,7 +438,7 @@ class LocalSemanticEmbedder:
                 import torch
                 from sentence_transformers import SentenceTransformer
 
-                torch_dtype = torch.bfloat16 if self.device in ("mps", "cuda") else torch.float32
+                torch_dtype = self._preferred_torch_dtype(torch)
                 logger.info(
                     "Loading semantic embedding model '%s' (%dd) on device '%s'...",
                     self._model_id,
@@ -535,7 +535,14 @@ class LocalSemanticEmbedder:
                     for t, title in zip(texts, doc_titles, strict=True)
                 ]
             else:
-                cleaned = [t.strip()[:6000] or " " for t in texts]
+                cleaned = [
+                    (
+                        f"Title: {' '.join(str(title).split())}\n{t.strip()[:5800] or ' '}"[:6000]
+                        if (not is_query and title and not t.strip().startswith("Title: "))
+                        else (t.strip()[:6000] or " ")
+                    )
+                    for t, title in zip(texts, doc_titles, strict=True)
+                ]
         else:
             cleaned = [t.strip()[:6000] or " " for t in texts]
         results: list[list[float] | None] = [None] * len(cleaned)
@@ -573,9 +580,12 @@ class LocalSemanticEmbedder:
                 for t in encode_inputs
             ]
 
+        is_gemma_mps = self.device == "mps" and self._spec.family == "embeddinggemma-2"
+        eff_batch_size = max(1, min(batch_size, 16)) if is_gemma_mps else max(1, batch_size)
+
         with gpu_lock_for_device(self.device), self._lock:
             kwargs: dict[str, Any] = {
-                "batch_size": batch_size,
+                "batch_size": eff_batch_size,
                 "normalize_embeddings": True,
                 "show_progress_bar": False,
             }
@@ -585,7 +595,15 @@ class LocalSemanticEmbedder:
             elif has_prompts and model.prompts:
                 if is_query:
                     preferred_q_prompt = self._spec.query_prompt_name or "query"
-                    if preferred_q_prompt in model.prompts:
+                    if (
+                        self._spec.family == "Qwen3-Embedding"
+                        and self._spec.query_instruction_prefix
+                    ):
+                        encode_inputs = [
+                            f"{self._spec.query_instruction_prefix}{t}" for t in encode_inputs
+                        ]
+                        kwargs["prompt"] = ""
+                    elif preferred_q_prompt in model.prompts:
                         kwargs["prompt_name"] = preferred_q_prompt
                     elif "query" in model.prompts:
                         kwargs["prompt_name"] = "query"
@@ -599,19 +617,36 @@ class LocalSemanticEmbedder:
             elif is_query and self._spec.query_instruction_prefix:
                 encode_inputs = [f"{self._spec.query_instruction_prefix}{t}" for t in encode_inputs]
 
+            def _encode_slice(inputs_slice: list[str], enc_kwargs: dict[str, Any]) -> list[Any]:
+                if not is_gemma_mps or len(inputs_slice) <= 1:
+                    return list(model.encode(inputs_slice, **enc_kwargs))
+                macro_bs = 2048
+                out_vecs: list[Any] = [None] * len(inputs_slice)
+                for m_start in range(0, len(inputs_slice), macro_bs):
+                    m_end = min(len(inputs_slice), m_start + macro_bs)
+                    sub = inputs_slice[m_start:m_end]
+                    order = sorted(range(len(sub)), key=lambda i: len(sub[i]))
+                    sorted_sub = [sub[i] for i in order]
+                    sub_vecs = list(model.encode(sorted_sub, **enc_kwargs))
+                    for pos, vec in zip(order, sub_vecs, strict=True):
+                        out_vecs[m_start + pos] = vec
+                    if torch.backends.mps.is_available():
+                        torch.mps.empty_cache()
+                return out_vecs
+
             try:
-                raw_embeddings = model.encode(encode_inputs, **kwargs)
+                raw_embeddings = _encode_slice(encode_inputs, kwargs)
             except Exception as err:
                 last_err: Exception = err
                 retry_succeeded = False
                 if self.device == "mps" and torch.backends.mps.is_available():
                     torch.mps.empty_cache()
-                    smaller_bs = max(1, min(batch_size // 4, 8))
-                    if smaller_bs < batch_size:
+                    smaller_bs = max(1, min(eff_batch_size // 2, 8))
+                    if smaller_bs < eff_batch_size:
                         retry_kwargs = dict(kwargs)
                         retry_kwargs["batch_size"] = smaller_bs
                         try:
-                            raw_embeddings = model.encode(encode_inputs, **retry_kwargs)
+                            raw_embeddings = _encode_slice(encode_inputs, retry_kwargs)
                         except Exception as retry_err:
                             logger.debug(
                                 "MPS reduced-batch encode retry failed (%s): %s",
@@ -633,11 +668,11 @@ class LocalSemanticEmbedder:
                             model.to("cpu", dtype=torch.float32)
                         cpu_kwargs = dict(kwargs)
                         cpu_kwargs["device"] = "cpu"
-                        cpu_kwargs["batch_size"] = min(batch_size, 8)
-                        raw_embeddings = model.encode(encode_inputs, **cpu_kwargs)
+                        cpu_kwargs["batch_size"] = min(eff_batch_size, 8)
+                        raw_embeddings = list(model.encode(encode_inputs, **cpu_kwargs))
                     finally:
                         if orig_device in ("mps", "cuda") and hasattr(model, "to"):
-                            model.to(orig_device, dtype=torch.bfloat16)
+                            model.to(orig_device, dtype=self._preferred_torch_dtype(torch))
                         if orig_device == "mps" and torch.backends.mps.is_available():
                             torch.mps.empty_cache()
 
@@ -989,6 +1024,16 @@ def get_embedding_provider(
         resolved_dim = cfg.embedding_dimensions
     else:
         _, resolved_dim = resolve_embedding_model_spec(resolved_model, requested_dimensions=None)
+
+    if backend in {"mlx", "mlx_fast"}:
+        from context_scout.retrieval.mlx_fast_embedder import MLXFastEmbedder
+
+        return MLXFastEmbedder(
+            model_id=resolved_model,
+            dimensions=resolved_dim,
+            settings=cfg,
+            policy=policy,
+        )
 
     if backend in {"sentence-transformers", "local", "st"}:
         resolved_device = device or resolve_torch_device()

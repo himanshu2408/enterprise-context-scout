@@ -441,53 +441,79 @@ class _PgDocAgenticToolsMixin:
         include_stale: bool = False,
         anchor_ordinals_by_doc: Mapping[str, Sequence[int]] | None = None,
     ) -> dict[str, list[DocChunkRecord]]:
-        """Fetches head [0..15] + ±3 hit-ordinal sibling chunks (cap 28 when anchored)."""
+        """Fetches 100% whole records (<=8 chunks), else ch0 + section + anchors±2 + tail."""
         clean_ids = [s for s in dict.fromkeys(str(d or "").strip() for d in doc_ids) if s]
         if not clean_ids:
             return {}
         cap = max(1, min(int(max_chunks_per_doc), 64))
-        a_docs, a_ords, deep_ids = [], [], []
+        seen_pairs: dict[tuple[str, int], None] = {}
+        deep_ids: list[str] = []
         for did in clean_ids:
             ords = [int(o) for o in ((anchor_ordinals_by_doc or {}).get(did) or ())]
             for o in ords:
-                a_docs.append(did)
-                a_ords.append(o)
+                seen_pairs[(did, o)] = None
             if any(o >= 13 for o in ords):
                 deep_ids.append(did)
-        cte = (
-            "WITH anchors AS ("
-            "SELECT a_doc, a_ord FROM UNNEST(%s::text[], %s::int[]) AS a(a_doc, a_ord)) "
-            if a_docs
-            else ""
-        )
-        prio = (
-            "(CASE WHEN dc.chunk_ordinal < 16 THEN 0 "
-            "WHEN EXISTS (SELECT 1 FROM anchors WHERE a_doc = dc.doc_id "
-            "AND a_ord = dc.chunk_ordinal) THEN 1 "
-            "WHEN EXISTS (SELECT 1 FROM anchors WHERE a_doc = dc.doc_id "
-            "AND ABS(dc.chunk_ordinal - a_ord) <= 3) THEN 2 ELSE 3 END) ASC, "
-            if a_docs
-            else ""
-        )
+        a_docs = [p[0] for p in seen_pairs]
+        a_ords = [p[1] for p in seen_pairs]
         rn_lim = (
             "CASE WHEN dc.doc_id = ANY(%s::text[]) THEN LEAST(64, GREATEST(%s, 28)) ELSE %s END"
             if deep_ids
             else "%s"
         )
-        sql = f"""
-            {cte}SELECT {_DOC_CHUNK_SELECT_COLS}
-            FROM (
+        if a_docs:
+            ctes = """WITH anchors AS (
+                SELECT a_doc, a_ord FROM UNNEST(%s::text[], %s::int[]) AS a(a_doc, a_ord)
+            ),
+            scored AS (
                 SELECT dc.*,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY dc.doc_id
-                           ORDER BY {prio}dc.chunk_ordinal ASC, dc.chunk_id ASC
-                       ) AS _doc_rn
+                       COUNT(*) OVER (PARTITION BY dc.doc_id) AS _cnt,
+                       MAX(dc.chunk_ordinal) OVER (PARTITION BY dc.doc_id) AS _max_ord,
+                       (a.a_ord IS NOT NULL) AS _is_anchor,
+                       BOOL_OR(
+                           a.a_ord IS NOT NULL
+                           AND LOWER(BTRIM(COALESCE(dc.section_heading, 'Main'))) <> 'main'
+                       ) OVER (
+                           PARTITION BY dc.doc_id, LOWER(BTRIM(COALESCE(dc.section_heading, '')))
+                       ) AS _match_sec
                 FROM doc_chunks dc
-                WHERE dc.domain_id = %s
-                  AND dc.doc_id = ANY(%s::text[])
-                  AND (%s OR NOT dc.is_stale)
-            ) dc
-            WHERE dc._doc_rn <= {rn_lim}
+                LEFT JOIN anchors a ON a.a_doc = dc.doc_id AND a.a_ord = dc.chunk_ordinal
+                WHERE dc.domain_id = %s AND dc.doc_id = ANY(%s::text[]) AND (%s OR NOT dc.is_stale)
+            ),"""
+            order_expr = (
+                "(CASE WHEN s.chunk_ordinal = 0 THEN 0 WHEN s._is_anchor THEN 1 "
+                "WHEN EXISTS (SELECT 1 FROM anchors ax WHERE ax.a_doc = s.doc_id "
+                "AND ABS(s.chunk_ordinal - ax.a_ord) <= 2) THEN 2 "
+                "WHEN s._match_sec THEN 3 WHEN s.chunk_ordinal = s._max_ord THEN 4 "
+                "WHEN s.chunk_ordinal < 16 THEN 5 "
+                "WHEN EXISTS (SELECT 1 FROM anchors ax WHERE ax.a_doc = s.doc_id "
+                "AND ABS(s.chunk_ordinal - ax.a_ord) <= 3) THEN 6 ELSE 7 END) ASC, "
+            )
+        else:
+            ctes = """WITH scored AS (
+                SELECT dc.*,
+                       COUNT(*) OVER (PARTITION BY dc.doc_id) AS _cnt,
+                       MAX(dc.chunk_ordinal) OVER (PARTITION BY dc.doc_id) AS _max_ord
+                FROM doc_chunks dc
+                WHERE dc.domain_id = %s AND dc.doc_id = ANY(%s::text[]) AND (%s OR NOT dc.is_stale)
+            ),"""
+            order_expr = (
+                "(CASE WHEN s.chunk_ordinal = 0 THEN 0 "
+                "WHEN s.chunk_ordinal = s._max_ord THEN 1 ELSE 2 END) ASC, "
+            )
+        sql = f"""
+            {ctes}
+            ranked AS (
+                SELECT s.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY s.doc_id
+                           ORDER BY {order_expr}s.chunk_ordinal ASC, s.chunk_id ASC
+                       ) AS _doc_rn
+                FROM scored s
+            )
+            SELECT {_DOC_CHUNK_SELECT_COLS}
+            FROM ranked dc
+            WHERE dc._cnt <= 8 OR dc._doc_rn <= {rn_lim}
             ORDER BY dc.doc_id ASC, dc.chunk_ordinal ASC, dc.chunk_id ASC;
         """
         base_params: list[Any] = [domain_id, clean_ids, bool(include_stale)]
