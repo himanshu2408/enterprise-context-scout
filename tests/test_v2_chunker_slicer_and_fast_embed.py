@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import math
 import struct
+import sys
 from datetime import date
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -330,9 +332,83 @@ def test_embedder_qwen3_instruction_and_gemma_mps_optimization() -> None:
     clear_local_embedder_caches()
 
 
+def _verify_mlx_fast_embedder_non_apple_contract_and_pooling() -> None:
+    """Verifies fail-closed non-Apple error and right-padded last_pos pooling via numpy MLX stub."""
+    import context_scout.retrieval.mlx_fast_embedder as mfe_mod
+
+    clear_mlx_fast_embedder_caches()
+    with (
+        patch.object(mfe_mod, "is_apple_silicon_mlx_embedding_available", return_value=False),
+        pytest.raises(RuntimeError, match="requires Apple Silicon macOS"),
+    ):
+        MLXFastEmbedder(model_id="Qwen/Qwen3-Embedding-0.6B", dimensions=1024).embed_query("test")
+
+    fake_mx = ModuleType("mlx.core")
+    fake_mx.int32 = np.int32  # type: ignore[attr-defined]
+    fake_mx.float32 = np.float32  # type: ignore[attr-defined]
+    fake_mx.array = lambda data, dtype=None: np.asarray(data, dtype=dtype)  # type: ignore[attr-defined]
+    fake_mx.arange = lambda n, dtype=None: np.arange(n, dtype=dtype)  # type: ignore[attr-defined]
+    fake_mx.maximum = np.maximum  # type: ignore[attr-defined]
+    fake_mx.eval = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+    fake_mx.clear_cache = lambda: None  # type: ignore[attr-defined]
+    fake_mx.set_cache_limit = lambda _n: None  # type: ignore[attr-defined]
+    fake_mx.linalg = SimpleNamespace(  # type: ignore[attr-defined]
+        norm=lambda x, axis=-1, keepdims=False: np.linalg.norm(x, axis=axis, keepdims=keepdims)
+    )
+    fake_mlx_pkg = ModuleType("mlx")
+    fake_mlx_pkg.core = fake_mx  # type: ignore[attr-defined]
+
+    dim = 1024
+    rng = np.random.default_rng(7)
+    vocab_table = rng.standard_normal((128, dim)).astype(np.float32)
+
+    class _FakeTok:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def __call__(self, texts: list[str], **_kw: Any) -> dict[str, list[list[int]]]:
+            return {"input_ids": [[(ord(ch) % 126) + 2 for ch in t[:64]] or [1] for t in texts]}
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.model = lambda inp: vocab_table[np.asarray(inp, dtype=np.int32)]
+
+    fake_tok = _FakeTok()
+    fake_model = _FakeModel()
+    docs = ["Long document text " * 3, "Hi", "Medium length PG17 RLS text."]
+    titles = ["Title A", "T", "PG17"]
+    query = "Which document covers RLS?"
+    mlx_emb = MLXFastEmbedder(model_id="Qwen/Qwen3-Embedding-0.6B", dimensions=dim, batch_size=2)
+    try:
+        with patch.dict(sys.modules, {"mlx": fake_mlx_pkg, "mlx.core": fake_mx}):
+            mfe_mod._MLX_MODEL_CACHE["Qwen/Qwen3-Embedding-0.6B"] = (fake_model, fake_tok)
+            got_docs = mlx_emb.embed_documents(docs, doc_titles=titles)
+            got_q = mlx_emb.embed_query(query)
+    finally:
+        mfe_mod._MLX_MODEL_CACHE.clear()
+
+    prepared_docs = [
+        f"Title: {title}\n{doc.strip()}" for title, doc in zip(titles, docs, strict=True)
+    ]
+    spec, _ = resolve_embedding_model_spec("Qwen/Qwen3-Embedding-0.6B", requested_dimensions=dim)
+    expected_vecs: list[np.ndarray[Any, Any]] = []
+    for text in [*prepared_docs, f"{spec.query_instruction_prefix or ''}{query}"]:
+        ids = fake_tok([text])["input_ids"][0]
+        v = vocab_table[ids[-1]].astype(np.float64)
+        expected_vecs.append(v / max(float(np.linalg.norm(v)), 1e-12))
+
+    for got, exp in zip([*got_docs, got_q], expected_vecs, strict=True):
+        got_arr = np.asarray(got, dtype=np.float64)
+        cos = float(np.dot(got_arr, exp) / (np.linalg.norm(got_arr) * np.linalg.norm(exp)))
+        assert cos >= 0.999999, f"Expected exact right-padded last_pos pooling, got cos={cos:.6f}"
+
+
 def test_mlx_fast_embedder_parity_vs_pytorch() -> None:
     """Native MLX bf16 Qwen3-Embedding-0.6B matches PyTorch SentenceTransformer (cos >= 0.999)."""
-    assert is_apple_silicon_mlx_embedding_available()
+    if not is_apple_silicon_mlx_embedding_available():
+        _verify_mlx_fast_embedder_non_apple_contract_and_pooling()
+        return
+
     clear_local_embedder_caches()
     clear_mlx_fast_embedder_caches()
 
@@ -361,6 +437,7 @@ def test_mlx_fast_embedder_parity_vs_pytorch() -> None:
 
     clear_local_embedder_caches()
     clear_mlx_fast_embedder_caches()
+    _verify_mlx_fast_embedder_non_apple_contract_and_pooling()
 
 
 def test_sharded_npy_sqlite_cache_legacy_compat_and_checkpoints(tmp_path: Path) -> None:

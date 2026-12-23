@@ -306,10 +306,10 @@ class BM25sWholeDocChannel:
             return
         import json
 
-        import bm25s  # type: ignore[import-not-found]
+        import bm25s
 
         if self._use_stemming:
-            import Stemmer  # type: ignore[import-not-found]
+            import Stemmer
 
             self._stemmer = Stemmer.Stemmer("english")
         self._doc_ids = json.loads((self._index_dir / "doc_ids.json").read_text(encoding="utf-8"))

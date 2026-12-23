@@ -87,8 +87,9 @@ def _load_mlx_qwen3_embedding_model(model_id: str) -> tuple[Any, Any]:
     from mlx_lm.models import qwen3
     from transformers import AutoTokenizer
 
-    args = qwen3.ModelArgs.from_dict(cfg)  # type: ignore[no-untyped-call]
-    model = qwen3.Model(args)
+    qwen3_mod: Any = qwen3
+    args = qwen3_mod.ModelArgs.from_dict(cfg)
+    model = qwen3_mod.Model(args)
     raw_weights: dict[str, Any] = {}
     for wf in weight_files:
         loaded = mx.load(str(wf))
