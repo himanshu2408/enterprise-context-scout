@@ -1,4 +1,4 @@
-# Enterprise Context Scout — Roadmap & Known Limits (`v1.1.1` + V3)
+# Enterprise Context Scout — Roadmap & Known Limits (`v1.2.0`)
 
 > Concise roadmap and operational boundaries for **Enterprise Context Scout**.
 
@@ -17,7 +17,7 @@ Non-engineering suites (Slack, Google Drive, SharePoint) are intentionally out o
 5. **Prose `rsLoRA` OOD Trade-Off & Synthesis Scope:** Code `rsLoRA` hits `98.3%–100%` schema validity, whereas the 54-row prose `rsLoRA`+DPO adapter regressed `MultiHopRAG` `-10.00 pp` (`80.63% -> 70.63%`) and stays quarantined (`lora=none`). Long-context V3 synthesis (`Qwen/Qwen3.8-27B-FP8`, `54k` doc budget) stays **GPU-only**; local Apple Silicon (`mlx-lm`) verifies retrieval, reranking, verification, and hydration parity only.
 
 ## 3. Post-GA Engineering Roadmap
-- **V3 Whole-Doc Hybrid Retrieval & Token-Routed Reader (`feat/v3-whole-doc-retrieval`):** Productionized `src/context_scout/retrieval_v3/`, generic Alembic `0036`/`0037` (`30/30` `FORCE RLS`), optional `[retrieval-v3]` SQL-scoped `bm25s`, `COALESCE` `m=24` V1 HNSW planner guard (`0.985` overlap), 4-model equal-weight `LOGIT` cascade (`B1_deep_logit`: `aR@10=90.32%`, `aR@15=91.09%`, `aR@25=91.59%`, `sR@3=88.89%`), and token-routed `54k` GPU reader. **Public-500 (not blind):** All-500 **`76.99%` raw / `75.18%` adj**, `Test-350` **`77.23%` raw / `75.42%` adj** (`+23.28 pp` vs `v131`), secondary `Gemma-4-26B` `84.37%` (`334` `bf16` + `166` MLX `4bit` disclosed), `89.09%` macro cited recall, `0` live ACL leaks; PG17 `250q` Option B parity `0.00 pp` delta.
+- **V3 Whole-Doc Hybrid Retrieval & Token-Routed Reader (`v1.2.0`, `PR #141`):** Productionized `src/context_scout/retrieval_v3/`, generic Alembic `0036`/`0037` (`30/30` `FORCE RLS`), optional `[retrieval-v3]` SQL-scoped `bm25s`, `COALESCE` `m=24` V1 HNSW planner guard (`0.985` overlap), 4-model equal-weight `LOGIT` cascade (`B1_deep_logit`: `aR@10=90.32%`, `aR@15=91.09%`, `aR@25=91.59%`, `sR@3=88.89%`), and token-routed `54k` GPU reader. **Public-500:** All-500 **`76.99%` raw / `75.18%` adj**, `Test-350` **`77.23%` raw / `75.42%` adj** (`+23.28 pp` vs `v131`), secondary `Gemma-4-26B` `84.37%` (`334` `bf16` + `166` MLX `4bit` disclosed), `89.09%` macro cited recall, `0` live ACL leaks; PG17 `250q` Option B parity `0.00 pp` delta.
 - **Earlier `v1.1.1` Milestones (`PR #122`–`#130`):** Shipped Pool-200 + `0030` `LEAKPROOF` Quorum FTS (`Dev-150` `R@10=80.50%`, `p95=17.31s` `3.53x` faster), Option-1 multi-doc promotion (`MH-dev-40` `82.50%`), hit-ordinal hydration, and `Test-350` `v120` (`67.24%` cached local judge) / `MH-160` (`73.75%`).
 - **External Benchmark & CI Expansion:** Expand `unseen_ab_benchmark.py` across Rust/Go/monorepos and add container-backed `S3` + `Zoekt` CI tests.
 - **Supply Chain & Release Hardening:** Maintain CycloneDX AI-BOM (`scripts/generate_aibom.py`), Trivy/kubeconform gates, zero-CVE distroless base (`v1.2.0`), and SLSA provenance (`release-supply-chain.yml`).

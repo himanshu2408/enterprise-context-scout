@@ -1,7 +1,7 @@
-# Dual-Track E2E Test Infrastructure & Statistical Evaluation Specification (`v1.1.1`)
+# Dual-Track E2E Test Infrastructure & Statistical Evaluation Specification (`v1.2.0`)
 
-> **Document Version:** `1.1.1` (`v1.1.1 GA` + post-GA hardening)  
-> **Target System:** Enterprise Context Scout (`v1.1.1`)  
+> **Document Version:** `1.2.0` (`v1.2.0 GA` + V3 whole-doc retrieval hardening)  
+> **Target System:** Enterprise Context Scout (`v1.2.0`)  
 > **Last Updated:** 2026-12-23  
 > **Standard:** Zero-skip verification (`0 failed, 0 skipped`) with exact Wilson / Clopper-Pearson confidence bounds and zero synthetic-as-production misrepresentation
 
@@ -22,7 +22,7 @@ Enterprise Context Scout enforces a zero-skip, multi-layer verification pyramid 
 
 ---
 
-## 2. Verification Pyramid & Suite Layout (`v1.1.1`)
+## 2. Verification Pyramid & Suite Layout (`v1.2.0`)
 
 ```text
 enterprise-context-scout/
@@ -57,7 +57,7 @@ enterprise-context-scout/
 │   ├── test_m6_02_pitr_reconciler_and_chaos_dr.py # Redis quota failover, vLLM outage fallback, PITR DR
 │   ├── test_enterprise_baseline_ledger.py         # 10-dimension EnterpriseBaselineSnapshot schema, diff & SLA checks
 │   ├── test_property_invariants_fuzz.py           # Hypothesis property-based invariants (RRF, HTML5 guard, slicer, pricing)
-│   └── test_release_readiness_and_seed_demo.py    # 1.1.1 version alignment, seed-demo, doc parity & tracked-file hygiene
+│   └── test_release_readiness_and_seed_demo.py    # 1.2.0 version alignment, seed-demo, doc parity & tracked-file hygiene
 └── web-ui/src/__tests__/                          # 11 Vitest suites (84 tests, incl. WCAG 2.2 AA axe audit)
 ```
 
