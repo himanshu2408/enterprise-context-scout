@@ -5,7 +5,7 @@
 **Release Version:** `1.2.0` (`v1.2.0 GA` + V3 whole-doc hybrid retrieval & scale hardening, Apache-2.0)  
 **Last Updated:** 2026-12-23  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
-**Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `google/embeddinggemma-2`, `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
+**Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL, zero-key default; `google/embeddinggemma-2` optional with `HF_TOKEN`), `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
 **Core Runtime Stack:** Python `3.12+`, FastAPI + SSE, `google-adk`, stateless Streamable HTTP MCP (`2026-07-28`), PostgreSQL 17 (`30/30` tables `FORCE ROW LEVEL SECURITY` + `pgvector` `halfvec(D)` + `pg_trgm` + FTS), Zoekt RE2, Redis, Air-Gapped React/TypeScript Workbench (`web-ui/`).
 
 ---
@@ -26,7 +26,7 @@ Enterprise Context Scout decouples **local `$0` context discovery, ACL enforceme
 | Architectural Layer | Default Stack (`$0` Self-Hosted) | Governed BYO / Enterprise Alternatives |
 |---|---|---|
 | **Local / VPC Scout Inference** | `google/gemma-4-26B-A4B-it` (MoE, `3.8B` active) via `vLLM`/`SGLang` or 4-bit `mlx-lm` | `Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite` (`config/model_registry.yaml`) |
-| **Embeddings (Blue/Green `halfvec(D)`)** | `google/embeddinggemma-2` (`768d`) | `BAAI/bge-m3` (`1024d`), `Qwen3-Embedding` (`1024d`/`2560d`), Vertex AI embeddings via zero-downtime `embedding_spaces` |
+| **Embeddings (Blue/Green `halfvec(D)`)** | `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL, zero-key default) | `google/embeddinggemma-2` (`768d`, `HF_TOKEN`), `BAAI/bge-m3` (`1024d`), `Qwen3-Embedding` (`1024d`/`2560d`), Vertex AI embeddings via zero-downtime `embedding_spaces` |
 | **Input & Content Guardrails** | Deterministic WHATWG HTML5 $O(n)$ + `SecretRedactor` + `google/shieldgemma-2-2b-it` | Google Cloud Model Armor, `Prompt-Guard-2`, `Qwen3Guard`, `Granite-Guardian` via `GuardrailProviderSPI` |
 | **Storage Kernel & ACL Isolation** | PostgreSQL 17 (`30/30` `FORCE RLS`, `NOBYPASSRLS`) + Zoekt RE2 + Redis | Cloud SQL PG17 (Private Service Connect + IAM Auth) / AlloyDB + Memorystore + CMEK GCS (`gs://`) or S3 (`s3://`) |
 | **Zero-Trust Edge & Health** | Nginx air-gapped SPA proxy (`proxy_pass $scout_api_upstream;` for `/api/`, `/mcp/`, `/.well-known/*`) | Split `/api/v1/health/live` + `/api/v1/health/ready`, Cloud IAP (`ES256`), Cloud Armor WAF |
@@ -255,7 +255,7 @@ enterprise-context-scout/
 ├── examples/quant_dogfood/             # Isolated finance dogfooding example (zero core coupling)
 ├── reports/
 │   ├── baselines/                      # Versioned 10-dimension EnterpriseBaselineSnapshot ledger & comparisons
-│   └── v1_ga_release_scorecard.md      # Authoritative v1.1.1 L1–L12 release verification scorecard
+│   └── v1_ga_release_scorecard.md      # Authoritative L1–L12 release verification scorecard (frozen v1.1.1 snapshot + v1.2.0 notes)
 ├── scripts/enterprise_baseline.py      # 10-dimension baseline capture, diff & SLA enforcement CLI
 ├── scripts/generate_aibom.py           # Signed CycloneDX 1.6 AI-BOM + Sigstore Cosign verification
 ├── scripts/smoke_e2e_live_stack.py     # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 & CDP browser smoke

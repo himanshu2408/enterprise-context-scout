@@ -81,7 +81,7 @@ CREATE POLICY rls_code_files_scope ON code_files
 | Layer | Local Development Stack (This Repo) | Enterprise GCP / VPC Production Equivalent |
 |---|---|---|
 | **Scout Inference & Multi-LoRA** | `mlx-lm` (`gemma-4-26B-A4B-it` 4-bit or BYO open-weights) + `AdapterPool` (`MAX_LOADED_MLX_MODELS = 1`) | **GKE / Vertex AI Custom Prediction** running `vLLM`/`SGLang` with `--enable-lora` on NVIDIA L4 / A100 / H100 GPUs (Gemma 4, `Qwen3-Coder`, `Devstral`, `DeepSeek-V3/R1`, `Llama-4`, `Phi-4`, `IBM Granite`) |
-| **Embeddings (`768-dim` / `1024-dim`)** | Local `google/embeddinggemma-2` or BYO (`Qwen3-Embedding`, `BAAI/bge-m3`) | **Vertex AI `gemini-embedding-001`** or self-hosted `embeddinggemma-2` / `BAAI/bge-m3` on GKE |
+| **Embeddings (`768-dim` / `1024-dim`)** | Local `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL zero-key default), optional `google/embeddinggemma-2`, or BYO (`BAAI/bge-m3`) | **Vertex AI `gemini-embedding-001`** or self-hosted `Qwen3-Embedding` / `embeddinggemma-2` / `BAAI/bge-m3` on GKE |
 | **Multi-Tenant Storage & RLS** | Docker / Homebrew PostgreSQL 17 (`pgvector`, `pg_trgm`, `FORCE RLS`, `scout_app_user`) | **Cloud SQL for PostgreSQL 17** or **AlloyDB** with `FORCE RLS` + keyless IAM database authentication |
 
 > **PostgreSQL 17 `LEAKPROOF` FTS/Scope Pushdown & Major Upgrade Runbook (Alembic `0025`, `0028` & `0030`):**
