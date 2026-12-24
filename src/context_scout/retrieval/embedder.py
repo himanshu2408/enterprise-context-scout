@@ -28,6 +28,24 @@ from context_scout.config import (
     ScoutSettings,
     validate_vertex_location,
 )
+from context_scout.retrieval.onboarding_embedder import (
+    DEFAULT_UNGATED_EMBEDDING_DIM as DEFAULT_UNGATED_EMBEDDING_DIM,
+)
+from context_scout.retrieval.onboarding_embedder import (
+    DEFAULT_UNGATED_EMBEDDING_MODEL as DEFAULT_UNGATED_EMBEDDING_MODEL,
+)
+from context_scout.retrieval.onboarding_embedder import (
+    derive_embedding_space_id as derive_embedding_space_id,
+)
+from context_scout.retrieval.onboarding_embedder import (
+    has_huggingface_token as has_huggingface_token,
+)
+from context_scout.retrieval.onboarding_embedder import (
+    is_model_cached_locally as is_model_cached_locally,
+)
+from context_scout.retrieval.onboarding_embedder import (
+    resolve_onboarding_embedding_model as resolve_onboarding_embedding_model,
+)
 from context_scout.retrieval.rerank_utils import gpu_lock_for_device
 
 if TYPE_CHECKING:
@@ -38,6 +56,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_GOOGLE_EMBEDDING_MODEL: Final[str] = "google/embeddinggemma-2"
 DEFAULT_EMBEDDING_SPACE_ID: Final[str] = "embeddinggemma-2-768"
 EXPECTED_EMBEDDING_DIM: Final[int] = 768
+
+
 _ZERO_NORM_EPSILON: Final[float] = 1e-9
 FORBIDDEN_TEST_HASH_ENVS: Final[frozenset[str]] = frozenset({"production", "prod", "staging", "qa"})
 
@@ -478,9 +498,18 @@ class LocalSemanticEmbedder:
                 _EMBEDDER_MODEL_CACHE[cache_key] = self._model
                 return self._model
             except Exception as err:
+                hint = ""
+                if self._model_id == DEFAULT_GOOGLE_EMBEDDING_MODEL and not has_huggingface_token():
+                    hint = (
+                        f" Hint: '{self._model_id}' is license-gated on Hugging Face. "
+                        f"Either run `hf auth login` / set HF_TOKEN, or switch to the ungated "
+                        f"Apache-2.0 default by setting "
+                        f"SCOUT_EMBEDDING_MODEL_ID={DEFAULT_UNGATED_EMBEDDING_MODEL} and "
+                        f"SCOUT_EMBEDDING_DIMENSIONS={DEFAULT_UNGATED_EMBEDDING_DIM}."
+                    )
                 raise RuntimeError(
                     f"Unable to initialize embedding model '{self._model_id}' "
-                    f"on {self.device}: {err}"
+                    f"on {self.device}: {err}.{hint}"
                 ) from err
 
     def embed_text(self, text: str, is_query: bool = False) -> list[float]:

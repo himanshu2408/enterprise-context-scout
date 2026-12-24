@@ -257,12 +257,19 @@ export const DomainSelector: React.FC<DomainSelectorProps> = ({
                     <span>{mod}</span>
                   </span>
                 ))}
-                {(domain.doc_chunks_count > 0 || domain.ast_symbols_count > 0) && (
+                {(domain.doc_chunks_count > 0 ||
+                  (domain.v3_documents_count ?? 0) > 0 ||
+                  domain.ast_symbols_count > 0) && (
                   <span
                     className="pg-count-pill tabular-num"
                     data-testid={`domain-counts-${domain.domain_id}`}
                   >
                     <Database size={10} />
+                    {(domain.v3_documents_count ?? 0) > 0 &&
+                      `V3 · ${(domain.v3_documents_count ?? 0).toLocaleString()} docs`}
+                    {(domain.v3_documents_count ?? 0) > 0 &&
+                      (domain.doc_chunks_count > 0 || domain.ast_symbols_count > 0) &&
+                      " · "}
                     {domain.doc_chunks_count > 0 &&
                       `${domain.doc_chunks_count.toLocaleString()} chunks`}
                     {domain.doc_chunks_count > 0 &&

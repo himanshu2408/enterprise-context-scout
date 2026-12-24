@@ -252,6 +252,7 @@ export function mapDomainDetailToInfo(detail: BackendDomainDetail): DomainInfo {
     default_scopes: defaultScopes,
     doc_chunks_count: detail.doc_chunks_count ?? 0,
     documents_count: detail.documents_count ?? 0,
+    v3_documents_count: detail.v3_documents_count ?? 0,
     code_files_count: detail.code_files_count ?? 0,
     ast_symbols_count: detail.ast_symbols_count ?? 0,
     base_model_id: manifest.base_model_id,

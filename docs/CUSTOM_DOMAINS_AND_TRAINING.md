@@ -6,6 +6,24 @@ For custom language parsers (`LanguagePlugin`) or upstream SaaS connectors (`Sou
 
 ---
 
+## 0. Fast Path: V3 Whole-Document Ingestion (`doc_documents_v3`)
+
+To ingest a local folder of Markdown, PDF, HTML, DOCX, PPTX, or text files directly into PostgreSQL 17 `FORCE RLS` whole-document hybrid retrieval (`doc_documents_v3` + linked dense `doc_chunks`) with **zero Hugging Face token**:
+
+```bash
+# Ingest into PG17 under NOBYPASSRLS scout_app_user (add --build-bm25s if retrieval-v3 extra is installed)
+uv run context-scout ingest-docs ./examples/sample_corpora/data_engineering --domain my_docs_v3
+
+# Start API (:8080) and React Workbench (:5173)
+uv run uvicorn context_scout.api.main:app --env-file .env --host 127.0.0.1 --port 8080
+```
+
+- **Auto-routing:** `/api/v1/scout/query`, `/api/v1/scout/stream`, and `/mcp/docs/mcp` (`search_hybrid_rrf` with `mode="auto"|"v2"|"v3"`) automatically detect `doc_documents_v3`-populated domains under the caller's `FORCE RLS` scopes.
+- **Offline synthesis transparency:** When no local LLM (`CONTEXT_SCOUT_USE_LIVE_MLX=1` or vLLM/SGLang endpoint) is online, `/api/v1/scout/query` fails closed (`is_abstention=true`, `paid_tokens_spent=0`, `failure_check="MODEL_UNAVAILABLE"`) and lists the retrieved `doc_id`s rather than fabricating an answer. `/mcp/docs/mcp` works end-to-end without any synthesis LLM.
+- **Lexical safety:** `PGWholeDocLexicalChannel` always runs fused alongside optional `BM25sWholeDocChannel(require_acl_filter=True)` so restricted-scope callers never suffer post-filter starvation on large corpora.
+
+---
+
 ## 1. Declarative `domains/<domain_id>/domain.yaml` Schema
 
 Create a directory `domains/<your_domain>/` containing `domain.yaml`. On startup or request, `DomainRegistry` (`src/context_scout/agents/domain_registry.py`) validates it against `DomainPackManifest` (`src/context_scout/schemas/contracts.py`), and `GET /api/v1/workspace-config` + `federated_all` automatically expose it to the API and React workbench.
@@ -20,7 +38,7 @@ description: "Kubernetes manifests, Terraform modules, Helm charts, and SRE runb
 # Model governance enforced by ModelGovernancePolicy (config/model_registry.yaml: $0 Gemma 4 defaults + BYO open-weights)
 base_model_id: "google/gemma-4-26B-A4B-it"
 contextualizer_model_id: "google/gemma-4-E4B-it"
-embedding_model_id: "google/embeddinggemma-2"
+embedding_model_id: "Qwen/Qwen3-Embedding-0.6B" # ungated Apache-2.0, 768d MRL (or google/embeddinggemma-2 with HF_TOKEN)
 embedding_dimensions: 768
 
 # Set lora_enabled: true for structured CodeSlicePointer JSON domains;

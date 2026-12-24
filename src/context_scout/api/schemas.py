@@ -144,6 +144,7 @@ class DomainDetail(BaseModel):
     default_scopes: list[str] = Field(default_factory=list)
     doc_chunks_count: int = 0
     documents_count: int = 0
+    v3_documents_count: int = 0
     code_files_count: int = 0
     ast_symbols_count: int = 0
     manifest: DomainPackManifest

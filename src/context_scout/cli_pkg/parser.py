@@ -42,6 +42,57 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Index a bounded subset strictly for fast unit-test fixtures",
     )
 
+    p_ingest_docs = sub.add_parser(
+        "ingest-docs",
+        help="Ingest a folder or file of docs into FORCE-RLS doc_documents_v3 (+ dense doc_chunks)",
+    )
+    p_ingest_docs.add_argument(
+        "path",
+        type=Path,
+        help="Directory or file containing supported documents (.md, .pdf, .html, .txt, ...)",
+    )
+    p_ingest_docs.add_argument(
+        "--domain",
+        "--domain-id",
+        dest="domain_id",
+        required=True,
+        help="Target domain ID (created automatically if missing)",
+    )
+    p_ingest_docs.add_argument(
+        "--source-type",
+        default="enterprise_doc",
+        help="Document source_type label stored in doc_documents_v3 (default: enterprise_doc)",
+    )
+    p_ingest_docs.add_argument(
+        "--scope",
+        action="append",
+        default=[],
+        dest="allowed_scopes",
+        help="Allowed ACL scope (repeatable; defaults to public, public_docs, domain:<id>)",
+    )
+    p_ingest_docs.add_argument("--tenant-id", default=None, help="Optional tenant UUID override")
+    p_ingest_docs.add_argument("--domains-dir", type=Path, default=None)
+    p_ingest_docs.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace existing V3 docs and chunks for this tenant/domain before loading",
+    )
+    p_ingest_docs.add_argument(
+        "--skip-migrations",
+        action="store_true",
+        help="Skip running Alembic migrations prior to ingestion",
+    )
+    p_ingest_docs.add_argument(
+        "--no-chunks",
+        action="store_true",
+        help="Load only doc_documents_v3 without embedding dense doc_chunks",
+    )
+    p_ingest_docs.add_argument(
+        "--build-bm25s",
+        action="store_true",
+        help="Build optional mmap bm25s index (requires extra `retrieval-v3`)",
+    )
+
     p_verify_be = sub.add_parser(
         "verify-backend",
         help="Run the 48-case headless backend, chatbot, and Stateless HTTP MCP authenticity suite",

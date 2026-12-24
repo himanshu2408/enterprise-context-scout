@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from context_scout.agents.domain_registry import DomainRegistry
+    from context_scout.schemas.contracts import DomainPackManifest
 
 
 class SecurityError(Exception):
@@ -174,7 +175,21 @@ class DomainAuthorizationGate:
         """Registers domain-specific tool aliases dynamically from domain plugins."""
         cls.TOOL_ALIASES.setdefault(domain_id, {}).update(aliases)
 
-    def canonicalize_tool_name(self, domain_id: str, tool_name: str) -> str:
+    def _get_manifest(
+        self,
+        domain_id: str,
+        principal: PrincipalContext | None = None,
+    ) -> DomainPackManifest:
+        if principal is not None:
+            return self._registry.get(domain_id, principal=principal)
+        return self._registry.get(domain_id)
+
+    def canonicalize_tool_name(
+        self,
+        domain_id: str,
+        tool_name: str,
+        principal: PrincipalContext | None = None,
+    ) -> str:
         """Resolves tool aliases and qualified prefixes to canonical manifest tool names."""
         domain_aliases = self.TOOL_ALIASES.get(domain_id, {})
         if tool_name in domain_aliases:
@@ -182,7 +197,7 @@ class DomainAuthorizationGate:
 
         if ":" not in tool_name:
             try:
-                manifest = self._registry.get(domain_id)
+                manifest = self._get_manifest(domain_id, principal)
                 for declared in manifest.mcp_read_tools_allowed:
                     if declared.split(":")[-1] == tool_name:
                         return declared
@@ -201,10 +216,15 @@ class DomainAuthorizationGate:
 
         return tool_name
 
-    def is_tool_allowed(self, domain_id: str, tool_name: str) -> bool:
+    def is_tool_allowed(
+        self,
+        domain_id: str,
+        tool_name: str,
+        principal: PrincipalContext | None = None,
+    ) -> bool:
         """Checks if a tool is permitted for the given domain."""
         try:
-            manifest = self._registry.get(domain_id)
+            manifest = self._get_manifest(domain_id, principal)
         except KeyError as exc:
             logger.debug(
                 "Denying tool %r: domain %r not registered (%s)",
@@ -214,7 +234,7 @@ class DomainAuthorizationGate:
             )
             return False
 
-        canonical = self.canonicalize_tool_name(domain_id, tool_name)
+        canonical = self.canonicalize_tool_name(domain_id, tool_name, principal=principal)
         if canonical in manifest.mcp_read_tools_allowed:
             return True
         if tool_name in manifest.mcp_read_tools_allowed:
@@ -240,9 +260,9 @@ class DomainAuthorizationGate:
         else:
             resolved_principal = principal
 
-        if not self.is_tool_allowed(domain_id, tool_name):
+        if not self.is_tool_allowed(domain_id, tool_name, principal=resolved_principal):
             try:
-                allowed = self._registry.get(domain_id).mcp_read_tools_allowed
+                allowed = self._get_manifest(domain_id, resolved_principal).mcp_read_tools_allowed
             except KeyError as exc:
                 logger.debug(
                     "No tool allow-list registered for domain %r (%s)",

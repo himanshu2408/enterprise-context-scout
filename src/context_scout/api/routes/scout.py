@@ -298,6 +298,80 @@ def _record_scout_metrics_and_audit(
         )
 
 
+def _resolve_v3_llm_backend(local_client: Any) -> Any | None:
+    """Returns a live V3 synthesis backend or None (fail-closed, never fabricates)."""
+    if local_client is None or getattr(local_client, "offline_mode", False):
+        return None
+    if hasattr(local_client, "generate") and callable(local_client.generate):
+        return local_client
+    endpoint = str(getattr(local_client, "endpoint_url", "") or "").rstrip("/")
+    if endpoint.endswith("/v1"):
+        endpoint = endpoint[:-3]
+    if endpoint and hasattr(local_client, "is_online"):
+        try:
+            if bool(local_client.is_online()):
+                from context_scout.retrieval_v3.verify import OpenAICompatibleLLMBackend
+
+                model_id = str(getattr(local_client, "model_id", "") or "google/gemma-4-26B-A4B-it")
+                return OpenAICompatibleLLMBackend(base_url=endpoint, model_id=model_id)
+        except Exception as exc:
+            logger.debug("V3 LLM backend online probe failed (%s): %s", type(exc).__name__, exc)
+    return None
+
+
+def _try_run_v3_document_query(
+    *,
+    repo: Any,
+    principal: PrincipalContext,
+    domain_id: str,
+    query: str,
+    trace_id: str,
+    source_filter: SourceFilter,
+    local_client: Any,
+) -> tuple[ImplementationContextPack | InsufficientContextDiagnostic, dict[str, Any]] | None:
+    """Routes doc_documents_v3-populated domains through LiveV3DocumentService under FORCE RLS."""
+    if domain_id == "federated_all" or source_filter not in {"all", "wiki"}:
+        return None
+    conn_mgr = getattr(repo, "connection_manager", None)
+    if conn_mgr is None:
+        return None
+    from context_scout.retrieval_v3.live_service import (
+        LiveV3DocumentService,
+        has_v3_documents,
+    )
+
+    if not has_v3_documents(conn_mgr, principal, domain_id):
+        return None
+    svc = LiveV3DocumentService(conn_mgr)
+    llm_backend = _resolve_v3_llm_backend(local_client)
+    res, v3_ret = svc.run_query_pack(
+        query,
+        principal=principal,
+        domain_id=domain_id,
+        trace_id=trace_id,
+        llm_backend=llm_backend,
+    )
+    meta: dict[str, Any] = {
+        "context_scout.retrieval_engine": "v3_whole_doc",
+        "context_scout.v3_route": v3_ret.hydrated.route,
+        "context_scout.v3_channels": v3_ret.channels_used,
+        "context_scout.v3_docs_retrieved": len(v3_ret.hydrated.documents),
+    }
+    return res, meta
+
+
+def _resolve_domain_manifest(
+    registry: DomainRegistry,
+    domain_id: str,
+    principal: PrincipalContext,
+) -> Any:
+    """Resolves tenant-scoped domain manifests first, then global default manifests."""
+    try:
+        return registry.get(domain_id, principal=principal)
+    except KeyError:
+        return registry.get(domain_id)
+
+
 @router.post("/scout/query", response_model=ScoutQueryResponse)
 def query_scout(
     request: ScoutStreamRequest,
@@ -340,7 +414,7 @@ def query_scout(
     # Step 2: Validate domain registration
     if request.domain_id != "federated_all":
         try:
-            _ = registry.get(request.domain_id)
+            _ = _resolve_domain_manifest(registry, request.domain_id, principal)
         except KeyError:
             raise HTTPException(
                 status_code=404,
@@ -364,6 +438,7 @@ def query_scout(
                 request.normalized_rrf_score,
                 active_trace_id,
             )
+        v3_trace_meta: dict[str, Any] = {}
         try:
             with stream_execution_context(
                 on_token_delta=None,
@@ -394,25 +469,37 @@ def query_scout(
                         graph_mode=request.graph_mode,
                     )
                 else:
-                    workflow = get_workflow_singleton(
-                        ScoutWorkflow,
-                        http_request=http_request,
-                        registry=registry,
+                    v3_out = _try_run_v3_document_query(
                         repo=repo,
-                        local_client=local_client,
-                    )
-                    result = workflow.run(
-                        user_prompt=request.query,
                         principal=principal,
                         domain_id=request.domain_id,
+                        query=request.query,
                         trace_id=active_trace_id,
-                        normalized_rrf_score=None,
-                        max_bounce_backs=request.max_bounce_backs,
                         source_filter=request.source_filter,
-                        session_id=request.session_id,
-                        branch_id=request.branch_id or request.snapshot_id,
-                        graph_mode=request.graph_mode,
+                        local_client=local_client,
                     )
+                    if v3_out is not None:
+                        result, v3_trace_meta = v3_out
+                    else:
+                        workflow = get_workflow_singleton(
+                            ScoutWorkflow,
+                            http_request=http_request,
+                            registry=registry,
+                            repo=repo,
+                            local_client=local_client,
+                        )
+                        result = workflow.run(
+                            user_prompt=request.query,
+                            principal=principal,
+                            domain_id=request.domain_id,
+                            trace_id=active_trace_id,
+                            normalized_rrf_score=None,
+                            max_bounce_backs=request.max_bounce_backs,
+                            source_filter=request.source_filter,
+                            session_id=request.session_id,
+                            branch_id=request.branch_id or request.snapshot_id,
+                            graph_mode=request.graph_mode,
+                        )
         except (ValueError, psycopg.errors.DataError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -439,6 +526,7 @@ def query_scout(
                 "context_scout.tokens_saved": savings.tokens_saved,
                 "context_scout.estimated_usd_saved": savings.estimated_usd_saved,
                 "context_scout.preflight_passed": True,
+                **v3_trace_meta,
             }
 
             return ScoutQueryResponse(
@@ -482,6 +570,7 @@ def query_scout(
             trace_attributes={
                 "context_scout.preflight_passed": False,
                 "context_scout.diagnostic_reason": result.reason,
+                **v3_trace_meta,
             },
         )
 
@@ -580,7 +669,7 @@ async def stream_scout(
         # Step 2: Check domain existence
         if request.domain_id != "federated_all":
             try:
-                _ = registry.get(request.domain_id)
+                _ = _resolve_domain_manifest(registry, request.domain_id, principal)
             except KeyError:
                 err_event = SSEErrorEvent(
                     stage="domain_validation",
@@ -665,6 +754,30 @@ async def stream_scout(
                         session_id=request.session_id,
                         speed_tier=request.speed_tier,
                     ):
+                        v3_out = _try_run_v3_document_query(
+                            repo=repo,
+                            principal=principal,
+                            domain_id=request.domain_id,
+                            query=request.query,
+                            trace_id=active_trace_id,
+                            source_filter=request.source_filter,
+                            local_client=local_client,
+                        )
+                        if v3_out is not None:
+                            v3_res, v3_meta = v3_out
+                            push_stage_event(
+                                {
+                                    "event_type": "stage_update",
+                                    "stage": 2,
+                                    "stage_name": "Stage 2: V3 Whole-Doc Hybrid Retrieval",
+                                    "status": "completed",
+                                    "details": (
+                                        f"Retrieved {v3_meta['context_scout.v3_docs_retrieved']} "
+                                        f"whole docs ({v3_meta['context_scout.v3_route']})"
+                                    ),
+                                }
+                            )
+                            return v3_res
                         return cast(
                             ImplementationContextPack | InsufficientContextDiagnostic,
                             workflow.run(
