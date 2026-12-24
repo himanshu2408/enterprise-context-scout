@@ -22,6 +22,7 @@ from uuid import UUID
 from context_scout.agents.preflight_pkg.constants_and_state import (
     CUSTOM_DOC_EXTENSIONS,
     _should_skip_sync_parts,
+    _validate_domain_slug,
     extract_document_text,
 )
 from context_scout.config import ScoutSettings
@@ -152,9 +153,7 @@ def ingest_docs_to_v3(
 ) -> dict[str, Any]:
     """Extracts, merges, and loads documents into FORCE-RLS `doc_documents_v3` (+ `doc_chunks`)."""
     t0 = time.perf_counter()
-    clean_domain = domain_id.strip()
-    if not clean_domain:
-        raise ValueError("domain_id must be non-empty")
+    clean_domain = _validate_domain_slug(domain_id.strip())
 
     cfg = settings or ScoutSettings()
     resolved_tid = UUID(str(tenant_id)) if tenant_id else DEFAULT_TENANT_ID
@@ -402,7 +401,11 @@ def ingest_docs_to_v3(
     bm25s_info: dict[str, Any] | None = None
     if build_bm25s:
         target_domains_dir = Path(domains_dir) if domains_dir is not None else cfg.domains_dir
-        idx_dir = target_domains_dir / clean_domain / "v3_bm25s"
+        base_real = os.path.realpath(str(target_domains_dir))
+        idx_real = os.path.realpath(os.path.join(base_real, clean_domain, "v3_bm25s"))
+        if not idx_real.startswith(base_real + os.sep):
+            raise ValueError(f"Refusing untrusted BM25s index path for domain '{clean_domain}'.")
+        idx_dir = Path(idx_real)
         bm25s_info = _build_bm25s_index_atomic(
             index_dir=idx_dir,
             doc_ids=[str(d["doc_id"]) for d in merged_docs],

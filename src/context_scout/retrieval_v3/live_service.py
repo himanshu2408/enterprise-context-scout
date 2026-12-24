@@ -11,11 +11,13 @@ Guarantees:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from context_scout.agents.preflight_pkg.constants_and_state import _validate_domain_slug
 from context_scout.config import ScoutSettings
 from context_scout.db.session import RLSConnectionManager
 from context_scout.retrieval.embedder import get_embedding_provider
@@ -264,7 +266,19 @@ class LiveV3DocumentService:
         )
 
     def _resolve_bm25s_dir(self, domain_id: str, override: Path | None) -> Path | None:
-        cand = override if override is not None else (self._domains_dir / domain_id / "v3_bm25s")
+        if override is not None:
+            cand_real = os.path.realpath(str(override))
+            cand = Path(cand_real)
+            return cand if cand.is_dir() and (cand / "doc_ids.json").is_file() else None
+        try:
+            safe_domain = _validate_domain_slug(domain_id)
+        except ValueError:
+            return None
+        base_real = os.path.realpath(str(self._domains_dir))
+        cand_real = os.path.realpath(os.path.join(base_real, safe_domain, "v3_bm25s"))
+        if not cand_real.startswith(base_real + os.sep):
+            return None
+        cand = Path(cand_real)
         if cand.is_dir() and (cand / "doc_ids.json").is_file():
             return cand
         return None

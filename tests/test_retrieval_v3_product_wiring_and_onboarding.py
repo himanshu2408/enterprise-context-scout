@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -115,9 +116,11 @@ class _StubSynthesisLLMClient:
 
 
 def _pg_settings() -> ScoutSettings:
+    default_app = "postgresql://scout_app_user:scout_local_dev_pw@127.0.0.1:54329/context_scout"
+    default_admin = "postgresql://postgres:postgres_local_admin_pw@127.0.0.1:54329/context_scout"
     return ScoutSettings(
-        db_app_url="postgresql://scout_app_user:scout_local_dev_pw@127.0.0.1:54329/context_scout",
-        db_admin_url="postgresql://postgres:postgres_local_admin_pw@127.0.0.1:54329/context_scout",
+        db_app_url=os.environ.get("SCOUT_DB_APP_URL", "").strip() or default_app,
+        db_admin_url=os.environ.get("SCOUT_DB_ADMIN_URL", "").strip() or default_admin,
         storage_backend="postgres",
         allow_insecure_dev_secret=True,
     )
@@ -205,6 +208,25 @@ def test_bm25s_channel_fails_closed_without_acl_filter(tmp_path: Path) -> None:
         )
 
 
+def test_v3_domain_id_path_traversal_rejected(tmp_path: Path) -> None:
+    settings = _pg_settings()
+    mgr = RLSConnectionManager(settings.db_app_url, use_pool=False, pool_role=PoolRole.QUERY)
+    try:
+        svc = LiveV3DocumentService(mgr, settings=settings, domains_dir=tmp_path)
+        assert svc._resolve_bm25s_dir("../escape", None) is None
+        assert svc._resolve_bm25s_dir("a/b", None) is None
+        with pytest.raises(ValueError):
+            ingest_docs_to_v3(
+                tmp_path,
+                domain_id="../escape",
+                skip_migrations=True,
+                write_chunks=False,
+                settings=settings,
+            )
+    finally:
+        mgr.close()
+
+
 def test_v3_ingest_rls_isolation_api_and_mcp_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -212,6 +234,11 @@ def test_v3_ingest_rls_isolation_api_and_mcp_roundtrip(
     monkeypatch.setenv("SCOUT_STORAGE_BACKEND", "postgres")
     monkeypatch.setenv("SCOUT_DB_APP_URL", settings.db_app_url)
     monkeypatch.setenv("SCOUT_DB_ADMIN_URL", settings.db_admin_url)
+    det_embedder = _DeterministicTestEmbedder()
+    monkeypatch.setattr(
+        "context_scout.retrieval_v3.live_service.get_embedding_provider",
+        lambda **_kw: det_embedder,
+    )
     tenant_a = uuid.uuid4()
     tenant_b = uuid.uuid4()
     domain_id = f"v3_wire_{uuid.uuid4().hex[:8]}"
