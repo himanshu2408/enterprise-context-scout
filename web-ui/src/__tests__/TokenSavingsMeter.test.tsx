@@ -31,7 +31,7 @@ describe("TokenSavingsMeter", () => {
     );
   });
 
-  it("renders exact live query token savings breakdown and Oct 2026 rates", () => {
+  it("renders exact live query token savings breakdown and 2026-12-11 verified rates", () => {
     const { container } = render(
       <TokenSavingsMeter
         currentQuerySavings={TEST_TOKEN_SAVINGS}
@@ -56,10 +56,13 @@ describe("TokenSavingsMeter", () => {
       width: "90.95%",
     });
     expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
-      "Gemini 4 Carbon"
+      "Gemini 4 Argon"
     );
     expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
       "Claude Opus 5.5"
+    );
+    expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
+      "GPT-6 Astra"
     );
   });
 
@@ -79,8 +82,10 @@ describe("TokenSavingsMeter", () => {
     fireEvent.click(screen.getByTestId("toggle-telemetry-strip-btn"));
     const drawer = screen.getByTestId("frontier-rates-drawer");
     expect(drawer).toBeInTheDocument();
-    expect(drawer).toHaveTextContent("Gemini 4 Hydrogen");
+    expect(drawer).toHaveTextContent("Gemini 3.8 Flash");
+    expect(drawer).toHaveTextContent("Claude Sonnet 5.5");
     expect(drawer).toHaveTextContent("GPT-5.6 Sol");
+    expect(drawer).not.toHaveTextContent("Gemini 4 Hydrogen");
 
     fireEvent.click(screen.getByTestId("toggle-telemetry-strip-btn"));
     expect(

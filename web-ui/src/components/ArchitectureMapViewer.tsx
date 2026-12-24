@@ -1,12 +1,5 @@
 import React, { useMemo, useState } from "react";
-import {
-  Check,
-  Code,
-  Copy,
-  GitFork,
-  Layers,
-  Network,
-} from "lucide-react";
+import { Check, Code, Copy, GitFork, Layers, Network } from "lucide-react";
 import { ContextPack } from "../types/contracts";
 
 export interface ArchitectureMapViewerProps {
@@ -19,7 +12,9 @@ type FlowchartDirection = "LR" | "TD";
 interface ArchNode {
   id: string;
   label: string;
-  kind: "target" | "dependency" | "caller" | "test" | "doc" | "effect";
+  shortLabel: string;
+  kind: "target" | "caller" | "dependency" | "test" | "doc" | "effect";
+  group: "target" | "caller" | "dependency" | "test";
   filePath: string;
   symbol: string;
   commitSha: string;
@@ -30,6 +25,8 @@ interface ArchEdge {
   to: string;
   label: string;
 }
+
+const INITIAL_NODE_CAP = 8;
 
 export const MERMAID_SECURITY_CONFIG = {
   securityLevel: "strict",
@@ -64,6 +61,45 @@ function sanitizeMermaidLabel(raw: string): string {
   return raw.replace(/["`<>]/g, "'").slice(0, 48);
 }
 
+export function formatShortSymbol(raw: string, filePath?: string): string {
+  const trimmed = (raw || "").trim();
+  if (trimmed) {
+    // Handle "effect_type: resource" cleanly
+    if (trimmed.includes(": ")) {
+      const [prefix, rest] = trimmed.split(": ", 2);
+      const shortRest = rest.split(/[./]/).filter(Boolean).pop() ?? rest;
+      return `${prefix}: ${shortRest}`.slice(0, 26);
+    }
+    const dotParts = trimmed.split(".").filter(Boolean);
+    if (dotParts.length > 1) {
+      const last = dotParts[dotParts.length - 1];
+      return last.length <= 26 ? last : `${last.slice(0, 25)}…`;
+    }
+    const slashParts = trimmed.split("/").filter(Boolean);
+    const leaf = slashParts[slashParts.length - 1] ?? trimmed;
+    return leaf.length <= 26 ? leaf : `${leaf.slice(0, 25)}…`;
+  }
+  const fallback = (filePath || "symbol").split("/").filter(Boolean).pop() ?? "symbol";
+  return fallback.length <= 26 ? fallback : `${fallback.slice(0, 25)}…`;
+}
+
+function formatEdgeLabel(intent: string): string {
+  switch (intent) {
+    case "direct_caller":
+      return "calls";
+    case "imported_type":
+      return "imports";
+    case "reference_only":
+      return "references";
+    case "test_fixture":
+      return "verifies";
+    case "modify_target":
+      return "co-modify";
+    default:
+      return intent.replace(/_/g, " ");
+  }
+}
+
 function buildGraphFromPack(pack: ContextPack): {
   nodes: ArchNode[];
   edges: ArchEdge[];
@@ -71,7 +107,6 @@ function buildGraphFromPack(pack: ContextPack): {
   const nodes: ArchNode[] = [];
   const edges: ArchEdge[] = [];
   const seenIds = new Set<string>();
-
   const targetIds: string[] = [];
 
   pack.code_slices.forEach((slice, idx) => {
@@ -80,19 +115,26 @@ function buildGraphFromPack(pack: ContextPack): {
     seenIds.add(id);
 
     let kind: ArchNode["kind"] = "dependency";
+    let group: ArchNode["group"] = "dependency";
     if (slice.modification_intent === "modify_target") {
       kind = "target";
+      group = "target";
       targetIds.push(id);
     } else if (slice.modification_intent === "direct_caller") {
       kind = "caller";
+      group = "caller";
     } else if (slice.modification_intent === "test_fixture") {
       kind = "test";
+      group = "test";
     }
 
+    const fullLabel = slice.qualified_symbol || slice.file_path;
     nodes.push({
       id,
-      label: slice.qualified_symbol || slice.file_path,
+      label: fullLabel,
+      shortLabel: formatShortSymbol(fullLabel, slice.file_path),
       kind,
+      group,
       filePath: slice.file_path,
       symbol: slice.qualified_symbol,
       commitSha: slice.git_commit_sha || "HEAD",
@@ -105,25 +147,41 @@ function buildGraphFromPack(pack: ContextPack): {
     const id = sanitizeMermaidId(`${slice.qualified_symbol}_${idx}`, idx);
     if (!primaryTargetId || id === primaryTargetId) return;
 
-    if (slice.modification_intent === "imported_type" || slice.modification_intent === "reference_only") {
-      edges.push({ from: id, to: primaryTargetId, label: slice.modification_intent });
+    if (
+      slice.modification_intent === "imported_type" ||
+      slice.modification_intent === "reference_only"
+    ) {
+      edges.push({
+        from: id,
+        to: primaryTargetId,
+        label: formatEdgeLabel(slice.modification_intent),
+      });
     } else if (slice.modification_intent === "direct_caller") {
       edges.push({ from: id, to: primaryTargetId, label: "calls" });
     } else if (slice.modification_intent === "test_fixture") {
       edges.push({ from: id, to: primaryTargetId, label: "verifies" });
-    } else if (slice.modification_intent === "modify_target" && id !== primaryTargetId) {
+    } else if (
+      slice.modification_intent === "modify_target" &&
+      id !== primaryTargetId
+    ) {
       edges.push({ from: primaryTargetId, to: id, label: "co-modify" });
     }
   });
 
   pack.supporting_doc_citations.slice(0, 4).forEach((cite, idx) => {
-    const id = sanitizeMermaidId(`doc_${cite.chunk_id}_${idx}`, nodes.length + idx);
+    const id = sanitizeMermaidId(
+      `doc_${cite.chunk_id}_${idx}`,
+      nodes.length + idx
+    );
     if (seenIds.has(id)) return;
     seenIds.add(id);
+    const fullLabel = cite.doc_title || cite.chunk_id;
     nodes.push({
       id,
-      label: cite.doc_title || cite.chunk_id,
+      label: fullLabel,
+      shortLabel: formatShortSymbol(fullLabel, cite.source_uri),
       kind: "doc",
+      group: "dependency",
       filePath: cite.source_uri,
       symbol: cite.section_heading || cite.doc_id,
       commitSha: cite.version ?? "spec",
@@ -134,23 +192,73 @@ function buildGraphFromPack(pack: ContextPack): {
   });
 
   (pack.side_effects ?? []).slice(0, 4).forEach((effect, idx) => {
-    const id = sanitizeMermaidId(`fx_${effect.effect_type}_${idx}`, nodes.length + idx);
+    const id = sanitizeMermaidId(
+      `fx_${effect.effect_type}_${idx}`,
+      nodes.length + idx
+    );
     if (seenIds.has(id)) return;
     seenIds.add(id);
+    const fullLabel = `${effect.effect_type}: ${effect.target_resource}`;
     nodes.push({
       id,
-      label: `${effect.effect_type}: ${effect.target_resource}`,
+      label: fullLabel,
+      shortLabel: formatShortSymbol(fullLabel, effect.file_path),
       kind: "effect",
+      group: "dependency",
       filePath: effect.file_path,
       symbol: effect.qualified_symbol,
       commitSha: effect.spec_status,
     });
     if (primaryTargetId) {
-      edges.push({ from: primaryTargetId, to: id, label: effect.effect_type });
+      edges.push({
+        from: primaryTargetId,
+        to: id,
+        label: effect.effect_type.toLowerCase().replace(/_/g, " "),
+      });
     }
   });
 
   return { nodes, edges };
+}
+
+function selectInitialVisibleNodes(
+  allNodes: ArchNode[],
+  cap: number
+): ArchNode[] {
+  if (allNodes.length <= cap) return allNodes;
+
+  const targets = allNodes.filter((n) => n.group === "target");
+  const callers = allNodes.filter((n) => n.group === "caller");
+  const deps = allNodes.filter((n) => n.group === "dependency");
+  const tests = allNodes.filter((n) => n.group === "test");
+
+  const picked: ArchNode[] = [];
+  const pushUnique = (node: ArchNode | undefined): void => {
+    if (!node || picked.length >= cap) return;
+    if (!picked.some((p) => p.id === node.id)) {
+      picked.push(node);
+    }
+  };
+
+  // Always include primary target first
+  pushUnique(targets[0]);
+
+  // Round-robin across callers, dependencies, tests, and secondary targets
+  const queues = [callers, deps, tests, targets.slice(1)];
+  let cursor = 0;
+  while (picked.length < cap) {
+    let addedAny = false;
+    for (const q of queues) {
+      if (cursor < q.length) {
+        pushUnique(q[cursor]);
+        addedAny = true;
+      }
+    }
+    if (!addedAny) break;
+    cursor += 1;
+  }
+
+  return picked;
 }
 
 function compileMermaidSource(
@@ -169,7 +277,7 @@ function compileMermaidSource(
 
   const lines: string[] = [MERMAID_STRICT_HEADER, `flowchart ${direction}`];
   for (const node of nodes) {
-    const label = sanitizeMermaidLabel(node.label);
+    const label = sanitizeMermaidLabel(node.shortLabel);
     lines.push(`  ${node.id}["${label}"]`);
   }
   for (const edge of edges) {
@@ -179,6 +287,13 @@ function compileMermaidSource(
   return lines.join("\n");
 }
 
+const GROUP_META: Array<{ id: ArchNode["group"]; title: string }> = [
+  { id: "target", title: "TARGET" },
+  { id: "caller", title: "CALLERS" },
+  { id: "dependency", title: "DEPENDENCIES" },
+  { id: "test", title: "TESTS" },
+];
+
 export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
   contextPack,
   selectedDomain,
@@ -186,6 +301,7 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
   const [direction, setDirection] = useState<FlowchartDirection>("LR");
   const [showMermaidSource, setShowMermaidSource] = useState<boolean>(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [showAllNodes, setShowAllNodes] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
 
   const graph = useMemo(() => {
@@ -194,6 +310,37 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
     }
     return buildGraphFromPack(contextPack);
   }, [contextPack]);
+
+  const nodeById = useMemo(() => {
+    const map = new Map<string, ArchNode>();
+    for (const node of graph.nodes) {
+      map.set(node.id, node);
+    }
+    return map;
+  }, [graph.nodes]);
+
+  const visibleNodes = useMemo(
+    () =>
+      showAllNodes
+        ? graph.nodes
+        : selectInitialVisibleNodes(graph.nodes, INITIAL_NODE_CAP),
+    [graph.nodes, showAllNodes]
+  );
+
+  const visibleNodeIdSet = useMemo(
+    () => new Set(visibleNodes.map((n) => n.id)),
+    [visibleNodes]
+  );
+
+  const visibleEdges = useMemo(
+    () =>
+      graph.edges.filter(
+        (e) => visibleNodeIdSet.has(e.from) && visibleNodeIdSet.has(e.to)
+      ),
+    [graph.edges, visibleNodeIdSet]
+  );
+
+  const hiddenCount = Math.max(0, graph.nodes.length - visibleNodes.length);
 
   const mermaidSource = useMemo(() => {
     if (!contextPack) return "";
@@ -206,8 +353,8 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
       const found = graph.nodes.find((n) => n.id === selectedNodeId);
       if (found) return found;
     }
-    return graph.nodes[0];
-  }, [graph.nodes, selectedNodeId]);
+    return visibleNodes[0] ?? graph.nodes[0];
+  }, [graph.nodes, visibleNodes, selectedNodeId]);
 
   const activeNodeEdges = useMemo(() => {
     if (!activeNode) return [];
@@ -227,35 +374,99 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
           <Network size={24} aria-hidden="true" />
           <h2 className="empty-state-title">Architecture Dependency Map</h2>
           <p className="empty-state-body">
-            Run a Scout query in <strong>{selectedDomain}</strong> to render an
-            air-gapped interactive SVG dependency graph and Mermaid flowchart.
+            Run a query in <strong>{selectedDomain}</strong> to inspect the
+            grouped dependency hierarchy and Mermaid flowchart.
           </p>
         </div>
       </section>
     );
   }
 
-  const nodePositions = (() => {
-    const map = new Map<string, { x: number; y: number }>();
-    const cols = direction === "LR" ? 3 : 2;
-    const xStep = direction === "LR" ? 230 : 280;
-    const yStep = direction === "LR" ? 92 : 96;
+  // Group visible nodes into non-empty tiers: Target -> Callers -> Dependencies -> Tests
+  const activeGroups = GROUP_META.map((meta) => ({
+    ...meta,
+    nodes: visibleNodes.filter((n) => n.group === meta.id),
+  })).filter((g) => g.nodes.length > 0);
 
-    graph.nodes.forEach((node, idx) => {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      map.set(node.id, {
-        x: 24 + col * xStep,
-        y: 24 + row * yStep,
+  const nodeW = 200;
+  const nodeH = 56;
+  const headerBand = 32;
+
+  const nodePositions = new Map<string, { x: number; y: number }>();
+  const groupHeaders: Array<{ x: number; y: number; title: string; count: number }> = [];
+
+  let svgWidth = 760;
+  let svgHeight = 280;
+
+  if (direction === "LR") {
+    const colGap = 64;
+    const rowGap = 20;
+    const padX = 24;
+    const padY = 20;
+    let maxRows = 1;
+
+    activeGroups.forEach((group, gIdx) => {
+      const colX = padX + gIdx * (nodeW + colGap);
+      groupHeaders.push({
+        x: colX,
+        y: padY + 12,
+        title: group.title,
+        count: group.nodes.length,
+      });
+      maxRows = Math.max(maxRows, group.nodes.length);
+      group.nodes.forEach((node, nIdx) => {
+        nodePositions.set(node.id, {
+          x: colX,
+          y: padY + headerBand + nIdx * (nodeH + rowGap),
+        });
       });
     });
-    return map;
-  })();
 
-  const cols = direction === "LR" ? 3 : 2;
-  const rows = Math.max(1, Math.ceil(graph.nodes.length / cols));
-  const svgWidth = cols * (direction === "LR" ? 230 : 280) + 40;
-  const svgHeight = rows * (direction === "LR" ? 92 : 96) + 40;
+    svgWidth = Math.max(
+      680,
+      padX * 2 +
+        activeGroups.length * nodeW +
+        Math.max(0, activeGroups.length - 1) * colGap
+    );
+    svgHeight = Math.max(
+      260,
+      padY * 2 + headerBand + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap
+    );
+  } else {
+    const colGap = 24;
+    const rowGap = 54;
+    const padX = 24;
+    const padY = 20;
+    let maxCols = 1;
+
+    activeGroups.forEach((group, gIdx) => {
+      const rowY = padY + gIdx * (headerBand + nodeH + rowGap);
+      groupHeaders.push({
+        x: padX,
+        y: rowY + 12,
+        title: group.title,
+        count: group.nodes.length,
+      });
+      maxCols = Math.max(maxCols, group.nodes.length);
+      group.nodes.forEach((node, nIdx) => {
+        nodePositions.set(node.id, {
+          x: padX + nIdx * (nodeW + colGap),
+          y: rowY + headerBand,
+        });
+      });
+    });
+
+    svgWidth = Math.max(
+      680,
+      padX * 2 + maxCols * nodeW + Math.max(0, maxCols - 1) * colGap
+    );
+    svgHeight = Math.max(
+      280,
+      padY * 2 +
+        activeGroups.length * (headerBand + nodeH) +
+        Math.max(0, activeGroups.length - 1) * rowGap
+    );
+  }
 
   const handleCopyMermaid = async (): Promise<void> => {
     if (
@@ -279,8 +490,8 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
         <div>
           <h2 className="arch-title">Architecture Dependency Map</h2>
           <p className="arch-subtitle">
-            {graph.nodes.length} nodes · {graph.edges.length} edges · Air-gapped
-            inline SVG ({direction})
+            Showing {visibleNodes.length} of {graph.nodes.length} symbols ·{" "}
+            {visibleEdges.length} visible edges · Grouped hierarchy ({direction})
           </p>
         </div>
 
@@ -313,7 +524,7 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
       <div className="arch-canvas-grid">
         <div className="arch-svg-container">
           <svg
-            className="arch-svg"
+            className="arch-svg arch-svg-themed"
             viewBox={`0 0 ${svgWidth} ${svgHeight}`}
             role="img"
             aria-label="Context pack dependency architecture diagram"
@@ -322,53 +533,142 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
             <defs>
               <marker
                 id="arch-arrowhead"
-                markerWidth="8"
+                markerWidth="7"
                 markerHeight="6"
-                refX="7"
+                refX="6"
                 refY="3"
                 orient="auto"
               >
-                <polygon points="0 0, 8 3, 0 6" fill="#38bdf8" />
+                <polygon points="0 0, 7 3, 0 6" fill="var(--rule-strong)" />
+              </marker>
+              <marker
+                id="arch-arrowhead-active"
+                markerWidth="7"
+                markerHeight="6"
+                refX="6"
+                refY="3"
+                orient="auto"
+              >
+                <polygon points="0 0, 7 3, 0 6" fill="var(--signal-sky)" />
               </marker>
             </defs>
 
-            {graph.edges.map((edge, idx) => {
+            {groupHeaders.map((gh) => (
+              <text
+                key={`${gh.title}-${gh.x}-${gh.y}`}
+                x={gh.x}
+                y={gh.y}
+                className="arch-col-heading"
+              >
+                {gh.title} ({gh.count})
+              </text>
+            ))}
+
+            {visibleEdges.map((edge, idx) => {
               const fromPos = nodePositions.get(edge.from);
               const toPos = nodePositions.get(edge.to);
               if (!fromPos || !toPos) return null;
-              const x1 = fromPos.x + 95;
-              const y1 = fromPos.y + 28;
-              const x2 = toPos.x + 95;
-              const y2 = toPos.y + 28;
+
+              const isActive =
+                activeNode !== null &&
+                (edge.from === activeNode.id || edge.to === activeNode.id);
+
+              let x1 = fromPos.x + nodeW;
+              let y1 = fromPos.y + nodeH / 2;
+              let x2 = toPos.x;
+              let y2 = toPos.y + nodeH / 2;
+
+              if (direction === "LR") {
+                if (fromPos.x > toPos.x) {
+                  x1 = fromPos.x;
+                  x2 = toPos.x + nodeW;
+                } else if (fromPos.x === toPos.x) {
+                  x1 = fromPos.x + nodeW / 2;
+                  x2 = toPos.x + nodeW / 2;
+                  y1 = fromPos.y < toPos.y ? fromPos.y + nodeH : fromPos.y;
+                  y2 = fromPos.y < toPos.y ? toPos.y : toPos.y + nodeH;
+                }
+              } else {
+                x1 = fromPos.x + nodeW / 2;
+                x2 = toPos.x + nodeW / 2;
+                if (fromPos.y < toPos.y) {
+                  y1 = fromPos.y + nodeH;
+                  y2 = toPos.y;
+                } else if (fromPos.y > toPos.y) {
+                  y1 = fromPos.y;
+                  y2 = toPos.y + nodeH;
+                }
+              }
+
+              const skipsColumn =
+                direction === "LR" && Math.abs(x2 - x1) > nodeW + 10;
+              const midX = (x1 + x2) / 2;
+              const midY = (y1 + y2) / 2;
+              const ctrlY = skipsColumn ? Math.max(y1, y2) + 56 : midY;
+              const pathD = skipsColumn
+                ? `M ${x1} ${y1} Q ${midX} ${ctrlY} ${x2} ${y2}`
+                : `M ${x1} ${y1} L ${x2} ${y2}`;
+              const labelX = midX;
+              const labelY = skipsColumn ? 0.25 * y1 + 0.5 * ctrlY + 0.25 * y2 : midY;
+              const labelW = Math.max(38, edge.label.length * 5.8 + 10);
+
               return (
                 <g key={`${edge.from}-${edge.to}-${idx}`}>
-                  <line
-                    x1={x1}
-                    y1={y1}
-                    x2={x2}
-                    y2={y2}
-                    stroke="#38bdf8"
-                    strokeOpacity={0.55}
-                    strokeWidth={1.5}
-                    markerEnd="url(#arch-arrowhead)"
+                  <path
+                    d={pathD}
+                    fill="none"
+                    className={
+                      isActive ? "arch-edge-line-active" : "arch-edge-line"
+                    }
+                    strokeWidth={isActive ? 1.8 : 1.2}
+                    strokeOpacity={isActive ? 0.95 : 0.7}
+                    markerEnd={
+                      isActive
+                        ? "url(#arch-arrowhead-active)"
+                        : "url(#arch-arrowhead)"
+                    }
                   />
+                  {visibleEdges.length <= 16 && (
+                    <g>
+                      <rect
+                        x={labelX - labelW / 2}
+                        y={labelY - 8}
+                        width={labelW}
+                        height={15}
+                        rx={3}
+                        className="arch-edge-label-bg"
+                      />
+                      <text
+                        x={labelX}
+                        y={labelY + 3}
+                        textAnchor="middle"
+                        className="arch-edge-label-text"
+                      >
+                        {edge.label}
+                      </text>
+                    </g>
+                  )}
                 </g>
               );
             })}
 
-            {graph.nodes.map((node, idx) => {
+            {visibleNodes.map((node, idx) => {
               const pos = nodePositions.get(node.id) ?? { x: 20, y: 20 };
               const isSelected = activeNode?.id === node.id;
+              const nodeClass = isSelected
+                ? "arch-node-selected"
+                : node.kind === "target"
+                  ? "arch-node-target"
+                  : "arch-node-default";
+
               return (
                 <g
                   key={node.id}
                   transform={`translate(${pos.x}, ${pos.y})`}
-                  className={`arch-svg-node arch-svg-node-${node.kind} ${
-                    isSelected ? "arch-svg-node-selected" : ""
-                  }`}
+                  className={`arch-svg-node ${nodeClass}`}
                   role="button"
                   tabIndex={0}
-                  aria-label={`Inspect ${node.label}`}
+                  aria-label={`Inspect ${node.shortLabel}`}
                   onClick={() => setSelectedNodeId(node.id)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -379,31 +679,48 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
                   data-testid={`arch-node-${idx}`}
                 >
                   <rect
-                    width={190}
-                    height={56}
-                    rx={6}
-                    fill={isSelected ? "#1e293b" : "#111620"}
-                    stroke={isSelected ? "#38bdf8" : "#475569"}
-                    strokeWidth={isSelected ? 2 : 1.2}
+                    width={nodeW}
+                    height={nodeH}
+                    rx={8}
+                    strokeWidth={isSelected || node.kind === "target" ? 1.8 : 1.1}
                   />
-                  <text
-                    x={10}
-                    y={21}
-                    fill="#eef2f7"
-                    fontSize={11.5}
-                    fontWeight={600}
-                  >
-                    {node.label.length > 24
-                      ? `${node.label.slice(0, 23)}…`
-                      : node.label}
+                  <text x={12} y={24} className="arch-node-title">
+                    {node.shortLabel}
                   </text>
-                  <text x={10} y={40} fill="#94a3b8" fontSize={10}>
-                    {node.kind.toUpperCase()} · {node.commitSha.slice(0, 7)}
+                  <text x={12} y={42} className="arch-node-meta">
+                    {node.kind === "target"
+                      ? "Target"
+                      : node.kind === "caller"
+                        ? "Caller"
+                        : node.kind === "test"
+                          ? "Test"
+                          : node.kind === "doc"
+                            ? "Doc"
+                            : node.kind === "effect"
+                              ? "Side Effect"
+                              : "Dependency"}{" "}
+                    · {node.commitSha.slice(0, 7)}
                   </text>
                 </g>
               );
             })}
           </svg>
+
+          {(hiddenCount > 0 || showAllNodes) &&
+            graph.nodes.length > INITIAL_NODE_CAP && (
+              <div className="arch-expand-row">
+                <button
+                  type="button"
+                  className="btn-quiet-toggle"
+                  onClick={() => setShowAllNodes((prev) => !prev)}
+                  data-testid="arch-expand-nodes-btn"
+                >
+                  {showAllNodes
+                    ? `Show top ${INITIAL_NODE_CAP} symbols`
+                    : `+${hiddenCount} more`}
+                </button>
+              </div>
+            )}
         </div>
 
         <aside
@@ -437,18 +754,27 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
                 </dd>
               </div>
               <div className="arch-detail-row">
-                <dt>Edges ({activeNodeEdges.length})</dt>
+                <dt>Relations ({activeNodeEdges.length})</dt>
                 <dd>
                   {activeNodeEdges.length === 0 ? (
                     <span>No incident edges</span>
                   ) : (
                     <ul className="arch-edge-list">
-                      {activeNodeEdges.map((edge, i) => (
-                        <li key={`${edge.from}-${edge.to}-${i}`}>
-                          <code>{edge.from}</code> → <code>{edge.to}</code> (
-                          {edge.label})
-                        </li>
-                      ))}
+                      {activeNodeEdges.map((edge, i) => {
+                        const fromShort =
+                          nodeById.get(edge.from)?.shortLabel ??
+                          formatShortSymbol(edge.from);
+                        const toShort =
+                          nodeById.get(edge.to)?.shortLabel ??
+                          formatShortSymbol(edge.to);
+                        return (
+                          <li key={`${edge.from}-${edge.to}-${i}`}>
+                            <code>{fromShort}</code>{" "}
+                            <span className="arch-edge-verb">{edge.label}</span>{" "}
+                            <code>{toShort}</code>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </dd>

@@ -102,7 +102,7 @@ describe("FrontierHandoffModal (and GeminiDiffModal alias)", () => {
   });
 
   it("supports all 5 export formats and slice Pin/Exclude feedback filtering", async () => {
-    installMockApiFetch();
+    const fetchMock = installMockApiFetch();
 
     render(
       <FrontierHandoffModal
@@ -135,6 +135,13 @@ describe("FrontierHandoffModal (and GeminiDiffModal alias)", () => {
     // Pin slice 0 and Exclude slice 1
     fireEvent.click(screen.getByTestId("pin-slice-btn-0"));
     fireEvent.click(screen.getByTestId("exclude-slice-btn-1"));
+
+    await waitFor(() => {
+      const previewCalls = fetchMock.mock.calls.filter(([url]) =>
+        String(url).endsWith("/api/v1/handoff/preview")
+      );
+      expect(previewCalls.length).toBeGreaterThanOrEqual(2);
+    });
 
     expect(screen.getByTestId("slice-feedback-summary")).toHaveTextContent(
       "Pinned: 1"

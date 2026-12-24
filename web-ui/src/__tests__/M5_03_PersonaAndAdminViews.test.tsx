@@ -177,6 +177,48 @@ describe("M5-03 Persona, Admin, Production OIDC & Air-Gap Suite", () => {
     expect(mermaidPre).toHaveTextContent("flowchart TD");
   });
 
+  it("ArchitectureMapViewer shows short symbol names, caps initial nodes at 8 with +N more, and uses clean edge labels", () => {
+    const manySlices = Array.from({ length: 12 }, (_, idx) => ({
+      ...TEST_CODE_PACK.code_slices[0],
+      qualified_symbol: `context_scout.agents.preflight_gate.${idx === 0 ? "PreFlightValidator" : `HelperSymbol${idx}`}`,
+      file_path: `src/context_scout/agents/helper_${idx}.py`,
+      modification_intent:
+        idx === 0
+          ? ("modify_target" as const)
+          : idx <= 3
+            ? ("direct_caller" as const)
+            : idx <= 8
+              ? ("imported_type" as const)
+              : ("test_fixture" as const),
+    }));
+
+    render(
+      <ArchitectureMapViewer
+        contextPack={{
+          ...TEST_CODE_PACK,
+          code_slices: manySlices,
+          supporting_doc_citations: [],
+        }}
+        selectedDomain="code_architecture_scout"
+      />
+    );
+
+    const svg = screen.getByTestId("architecture-map-svg");
+    expect(svg).toHaveTextContent("PreFlightValidator");
+    expect(svg).not.toHaveTextContent("context_scout.agents.preflight_gate.PreFlightValidator");
+    expect(screen.getAllByTestId(/^arch-node-/)).toHaveLength(8);
+    expect(screen.getByTestId("arch-expand-nodes-btn")).toHaveTextContent("+4 more");
+
+    // Selected node edge list uses readable verbs and short names (not raw sanitized IDs)
+    const detail = screen.getByTestId("arch-selected-node-detail");
+    expect(detail).toHaveTextContent("calls");
+    expect(detail).not.toHaveTextContent("context_scout_agents_preflight_gate_");
+
+    fireEvent.click(screen.getByTestId("arch-expand-nodes-btn"));
+    expect(screen.getAllByTestId(/^arch-node-/)).toHaveLength(12);
+    expect(screen.getByTestId("arch-expand-nodes-btn")).toHaveTextContent("Show top 8 symbols");
+  });
+
   it("ProductTruthView and ArchitectureMapViewer render server-backed side_effects and architecture_mermaid directly", () => {
     const serverPack = {
       ...TEST_CODE_PACK,
@@ -469,6 +511,7 @@ describe("M5-03 Persona, Admin, Production OIDC & Air-Gap Suite", () => {
 
     render(<App />);
 
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("production-oidc-badge")).toBeInTheDocument();
       expect(screen.getByTestId("production-oidc-badge")).toHaveTextContent(
@@ -476,6 +519,7 @@ describe("M5-03 Persona, Admin, Production OIDC & Air-Gap Suite", () => {
       );
     });
 
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
     expect(screen.queryByTestId("role-switcher")).not.toBeInTheDocument();
     const meCalls = fetchMock.mock.calls.filter(([url]) =>
       String(url).endsWith("/api/v1/auth/me")

@@ -305,16 +305,44 @@ afterEach(() => {
 });
 
 describe("WCAG 2.2 AA Accessibility Audit Suite", () => {
-  it("audits App shell with zero WCAG 2.2 AA violations", async () => {
+  it("audits App shell (cold open, Status popover, and Options popover) with zero WCAG 2.2 AA violations", async () => {
     installMockApiFetch();
     const { container } = render(<App />);
 
     await waitFor(() => {
       expect(
+        container.querySelector('[data-testid="status-summary-btn"]')
+      ).toHaveTextContent("Connected · PG17 RLS");
+    });
+
+    // Cold open shell (light default)
+    expect(auditWcag22AA(container)).toEqual([]);
+
+    // Status popover open
+    const statusBtn = container.querySelector('[data-testid="status-summary-btn"]');
+    expect(statusBtn).not.toBeNull();
+    if (statusBtn) fireEvent.click(statusBtn);
+    await waitFor(() => {
+      expect(
         container.querySelector('[data-testid="hardware-profile-chip"]')
       ).not.toBeNull();
     });
+    expect(auditWcag22AA(container)).toEqual([]);
 
+    // Options popover open (also exercises dark mode toggle)
+    const optionsBtn = container.querySelector('[data-testid="options-popover-btn"]');
+    expect(optionsBtn).not.toBeNull();
+    if (optionsBtn) fireEvent.click(optionsBtn);
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="options-popover"]')
+      ).not.toBeNull();
+    });
+    expect(auditWcag22AA(container)).toEqual([]);
+
+    const themeBtn = container.querySelector('[data-testid="theme-toggle-btn"]');
+    if (themeBtn) fireEvent.click(themeBtn);
+    expect(document.documentElement.dataset.theme).toBe("dark");
     expect(auditWcag22AA(container)).toEqual([]);
   });
 
@@ -451,7 +479,7 @@ describe("WCAG 2.2 AA Accessibility Audit Suite", () => {
     }
   });
 
-  it("verifies CSS contrast tokens in index.css meet WCAG 2.2 AA >= 4.5:1 ratio", async () => {
+  it("verifies CSS contrast tokens in index.css meet WCAG 2.2 AA >= 4.5:1 ratio for both Light and Dark themes", async () => {
     const fsModuleName = "node:" + "fs";
     const pathModuleName = "node:" + "path";
     const procModuleName = "node:" + "process";
@@ -469,35 +497,57 @@ describe("WCAG 2.2 AA Accessibility Audit Suite", () => {
       "utf-8"
     );
 
-    const tokenRegex = /--([a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;/g;
-    const tokens: Record<string, string> = {};
-    let match: RegExpExecArray | null;
-    while ((match = tokenRegex.exec(cssText)) !== null) {
-      tokens[match[1]] = match[2];
-    }
+    const parseTokens = (block: string): Record<string, string> => {
+      const tokenRegex = /--([a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;/g;
+      const out: Record<string, string> = {};
+      let match: RegExpExecArray | null;
+      while ((match = tokenRegex.exec(block)) !== null) {
+        out[match[1]] = match[2];
+      }
+      return out;
+    };
+
+    const lightMatch = cssText.match(/\[data-theme="light"\]\s*\{([^}]+)\}/);
+    const darkMatch = cssText.match(/\[data-theme="dark"\]\s*\{([^}]+)\}/);
+    expect(lightMatch).not.toBeNull();
+    expect(darkMatch).not.toBeNull();
+
+    const themes = [
+      { name: "light", tokens: parseTokens(lightMatch?.[1] ?? "") },
+      { name: "dark", tokens: parseTokens(darkMatch?.[1] ?? "") },
+    ];
 
     const backgrounds = ["bg-canvas", "bg-surface", "bg-elevated"];
     const foregrounds = ["ink-primary", "ink-secondary", "ink-muted"];
-
-    for (const bg of backgrounds) {
-      expect(tokens[bg]).toBeDefined();
-      for (const fg of foregrounds) {
-        expect(tokens[fg]).toBeDefined();
-        expect(contrastRatio(tokens[fg], tokens[bg])).toBeGreaterThanOrEqual(4.5);
-      }
-    }
-
     const signals = [
       "signal-sky",
       "signal-emerald",
       "signal-amber",
       "signal-rose",
     ];
-    for (const sig of signals) {
-      expect(tokens[sig]).toBeDefined();
-      expect(contrastRatio(tokens[sig], tokens["bg-surface"])).toBeGreaterThanOrEqual(
-        4.5
-      );
+
+    for (const theme of themes) {
+      for (const bg of backgrounds) {
+        expect(theme.tokens[bg], `${theme.name} --${bg}`).toBeDefined();
+        for (const fg of foregrounds) {
+          expect(theme.tokens[fg], `${theme.name} --${fg}`).toBeDefined();
+          expect(
+            contrastRatio(theme.tokens[fg], theme.tokens[bg]),
+            `${theme.name}: ${fg} on ${bg}`
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      for (const sig of signals) {
+        expect(theme.tokens[sig], `${theme.name} --${sig}`).toBeDefined();
+        expect(
+          contrastRatio(theme.tokens[sig], theme.tokens["bg-surface"]),
+          `${theme.name}: ${sig} on bg-surface`
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          contrastRatio(theme.tokens[sig], theme.tokens["bg-elevated"]),
+          `${theme.name}: ${sig} on bg-elevated`
+        ).toBeGreaterThanOrEqual(4.5);
+      }
     }
   });
 

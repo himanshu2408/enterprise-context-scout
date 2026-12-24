@@ -1,14 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Cpu,
-  Database,
+  GitBranch,
+  Layers,
   Loader2,
-  Play,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   XCircle,
@@ -20,7 +19,7 @@ import {
 } from "../api/client";
 import { streamScoutWorkflow } from "../api/sse";
 import {
-  ConfidenceBand,
+  BranchOverlayOption,
   ContextPack,
   DomainInfo,
   InsufficientContextDiagnostic,
@@ -33,16 +32,46 @@ import {
   StageConfidence,
   StageExecutionTrace,
 } from "../types/contracts";
+import { ExecutionStage, PipelineStagesGrid, StageStatus } from "./PipelineStagesGrid";
+
+export interface PipelineSummaryMeta {
+  completedCount: number;
+  totalCount: number;
+  elapsedMs: number | null;
+  shieldSafe: boolean;
+  guardrailBlocked: boolean;
+  isRunning: boolean;
+  stages: ExecutionStage[];
+}
 
 export interface ScoutConsoleProps {
   selectedDomain: string;
+  activeDomainLabel?: string;
   principal: PrincipalContext;
   domains?: DomainInfo[];
   pipelineStages?: PipelineStageSpec[];
   sourceFilter?: SourceFilterType;
   scopeResetVersion?: number;
+  sessionResetVersion?: number;
+  externalQuery?: string | null;
+  onQueryChange?: (q: string) => void;
   activeSessionId?: string;
   selectedBranchId?: string;
+  branches?: BranchOverlayOption[];
+  onSelectBranch?: (branchId: string) => void;
+  domainSelectorSlot?: React.ReactNode;
+  isScopeOpen?: boolean;
+  onToggleScope?: () => void;
+  mode?: "stream" | "rest";
+  onModeChange?: (mode: "stream" | "rest") => void;
+  speedTier?: "accurate" | "fast";
+  onSpeedTierChange?: (tier: "accurate" | "fast") => void;
+  showInlineModeControls?: boolean;
+  hasResults?: boolean;
+  timelineExpanded?: boolean;
+  onToggleTimeline?: () => void;
+  showPipelineToggle?: boolean;
+  onPipelineMetaChange?: (meta: PipelineSummaryMeta) => void;
   onSelectDomain?: (domainId: string) => void;
   onContextPackReady: (
     pack: ContextPack | null,
@@ -53,22 +82,6 @@ export interface ScoutConsoleProps {
   onClearContextPack?: () => void;
   onQueryStart?: () => void;
   onQueryComplete?: () => void;
-}
-
-type StageStatus = "pending" | "running" | "completed" | "failed";
-
-interface ExecutionStage {
-  id: number;
-  number: string;
-  title: string;
-  summary: string;
-  whatHappens: string;
-  gateCondition: string;
-  status: StageStatus;
-  detail: string;
-  elapsedMs?: number | null;
-  confidence?: StageConfidence | null;
-  trace?: StageExecutionTrace | null;
 }
 
 interface DynamicSamplePill {
@@ -118,41 +131,34 @@ function buildInitialStages(
   }));
 }
 
-function formatConfidenceBand(band: ConfidenceBand): string {
-  if (band === "high") return "High";
-  if (band === "medium") return "Medium";
-  return "Low";
-}
-
-function formatSignalKey(key: string): string {
-  return key
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (ch) => ch.toUpperCase());
-}
-
-function formatSignalValue(val: number | string | boolean): string {
-  if (typeof val === "boolean") return val ? "Yes" : "No";
-  if (typeof val === "number") {
-    return Number.isInteger(val) ? String(val) : val.toFixed(3);
-  }
-  return val;
-}
-
-function truncatePillText(text: string, maxLen = 58): string {
-  const clean = text.trim();
-  if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, maxLen - 1)}…`;
-}
-
 export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
   selectedDomain,
+  activeDomainLabel,
   principal,
   domains = [],
   pipelineStages,
   sourceFilter = "all",
   scopeResetVersion = 0,
+  sessionResetVersion = 0,
+  externalQuery = null,
+  onQueryChange,
   activeSessionId,
   selectedBranchId,
+  branches,
+  onSelectBranch,
+  domainSelectorSlot,
+  isScopeOpen = false,
+  onToggleScope,
+  mode: modeProp,
+  onModeChange,
+  speedTier: speedTierProp,
+  onSpeedTierChange,
+  showInlineModeControls = true,
+  hasResults = false,
+  timelineExpanded: timelineExpandedProp,
+  onToggleTimeline,
+  showPipelineToggle = true,
+  onPipelineMetaChange,
   onSelectDomain,
   onContextPackReady,
   onClearContextPack,
@@ -177,13 +183,14 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
           }
         }
       }
-      return interleaved.slice(0, 6);
+      return interleaved.slice(0, 3);
     }
 
     const activeDomain = domains.find((d) => d.domain_id === selectedDomain);
     if (!activeDomain) return [];
     return activeDomain.sample_queries
       .filter((q) => q.trim().length > 0)
+      .slice(0, 3)
       .map((q, idx) => ({
         id: `${activeDomain.domain_id}-${idx}`,
         domainId: activeDomain.domain_id,
@@ -203,11 +210,12 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
   }, [domains]);
 
   const [query, setQuery] = useState<string>("");
-  const [mode, setMode] = useState<"stream" | "rest">("stream");
-  const [speedTier, setSpeedTier] = useState<"accurate" | "fast">("accurate");
+  const [internalMode, setInternalMode] = useState<"stream" | "rest">("stream");
+  const [internalSpeedTier, setInternalSpeedTier] = useState<"accurate" | "fast">("accurate");
   const [streamedPreview, setStreamedPreview] = useState<string>("");
   const [isRunning, setIsRunning] = useState<boolean>(false);
-  const [timelineExpanded, setTimelineExpanded] = useState<boolean>(true);
+  const [internalTimelineExpanded, setInternalTimelineExpanded] =
+    useState<boolean>(false);
   const [expandedStageId, setExpandedStageId] = useState<number | null>(null);
   const [stages, setStages] = useState<ExecutionStage[]>(() =>
     buildInitialStages(pipelineStages)
@@ -223,8 +231,25 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
     useState<InsufficientContextDiagnostic | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
 
+  const mode = modeProp ?? internalMode;
+  const setMode = (next: "stream" | "rest"): void => {
+    if (onModeChange) onModeChange(next);
+    else setInternalMode(next);
+  };
+  const speedTier = speedTierProp ?? internalSpeedTier;
+  const setSpeedTier = (next: "accurate" | "fast"): void => {
+    if (onSpeedTierChange) onSpeedTierChange(next);
+    else setInternalSpeedTier(next);
+  };
+  const timelineExpanded = timelineExpandedProp ?? internalTimelineExpanded;
+  const toggleTimeline = (): void => {
+    if (onToggleTimeline) onToggleTimeline();
+    else setInternalTimelineExpanded((v) => !v);
+  };
+
   const cancelStreamRef = useRef<(() => void) | null>(null);
   const runStartMsRef = useRef<number | null>(null);
+  const skipAutoFillRef = useRef<boolean>(false);
 
   // Sync stage definitions from backend workspaceConfig when idle
   useEffect(() => {
@@ -252,8 +277,22 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
     );
   }, [pipelineStages]);
 
-  // Populate default sample query from backend domain config if input is empty or unmodified sample
   useEffect(() => {
+    if (!onPipelineMetaChange) return;
+    onPipelineMetaChange({
+      completedCount: stages.filter((s) => s.status === "completed").length,
+      totalCount: stages.length || 4,
+      elapsedMs,
+      shieldSafe,
+      guardrailBlocked: Boolean(guardrailAlert),
+      isRunning,
+      stages,
+    });
+  }, [stages, elapsedMs, shieldSafe, guardrailAlert, isRunning, onPipelineMetaChange]);
+
+  // Populate default sample query from backend domain config on initial mount only
+  useEffect(() => {
+    if (skipAutoFillRef.current) return;
     if (samplePills.length === 0) return;
     const firstQuery = samplePills[0].query;
     setQuery((prevQuery) => {
@@ -264,6 +303,32 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
       return prevQuery;
     });
   }, [selectedDomain, samplePills, allBackendSampleQueries]);
+
+  // Reset full query & pipeline state when starting a new session
+  useEffect(() => {
+    if (sessionResetVersion > 0) {
+      if (cancelStreamRef.current) {
+        cancelStreamRef.current();
+        cancelStreamRef.current = null;
+      }
+      skipAutoFillRef.current = true;
+      setQuery(externalQuery ?? "");
+      setIsRunning(false);
+      setStages(buildInitialStages(pipelineStages));
+      setElapsedMs(null);
+      setBounceBack(null);
+      setGuardrailAlert(null);
+      setShieldSafe(false);
+      setAbstainedDiagnostic(null);
+      setApiError(null);
+      setStreamedPreview("");
+      setExpandedStageId(null);
+    }
+  }, [sessionResetVersion, externalQuery, pipelineStages]);
+
+  useEffect(() => {
+    onQueryChange?.(query);
+  }, [query, onQueryChange]);
 
   useEffect(() => {
     if (scopeResetVersion > 0) {
@@ -307,7 +372,6 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
     setAbstainedDiagnostic(null);
     setApiError(null);
     setStreamedPreview("");
-    setTimelineExpanded(true);
     setExpandedStageId(null);
   };
 
@@ -855,111 +919,164 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
       )
     : [];
 
+  const scopeButtonLabel =
+    activeDomainLabel ??
+    (selectedDomain === FEDERATED_ALL_DOMAIN_ID ? "All Sources" : selectedDomain);
+
   return (
-    <section className="console-section" data-testid="scout-console">
-      <div className="console-top-row">
-        <div className="console-title-group">
-          <h2 className="section-heading">Ask Enterprise Context Scout</h2>
-          <span
-            className={`domain-context-pill ${
-              selectedDomain === "federated_all"
-                ? "domain-context-pill-federated"
-                : "domain-context-pill-pinned"
-            }`}
-            data-testid="console-domain-target-pill"
-          >
-            {selectedDomain === "federated_all" ? "Auto-Route:" : "Pinned Domain:"}{" "}
-            <code>{selectedDomain}</code>
-          </span>
-          {sourceFilter !== "all" && (
-            <span
-              className="status-tag status-tag-info"
-              data-testid="console-source-filter-pill"
-            >
-              {SOURCE_FILTER_LABELS[sourceFilter]}
-            </span>
-          )}
-        </div>
-
-        <div
-          className="mode-toggle-group"
-          role="group"
-          aria-label="Execution mode"
-        >
-          <button
-            type="button"
-            className={`mode-btn ${mode === "stream" ? "mode-btn-active" : ""}`}
-            onClick={() => setMode("stream")}
-            disabled={isRunning}
-            data-testid="mode-stream-btn"
-          >
-            Live Stream (SSE)
-          </button>
-          <button
-            type="button"
-            className={`mode-btn ${mode === "rest" ? "mode-btn-active" : ""}`}
-            onClick={() => setMode("rest")}
-            disabled={isRunning}
-            data-testid="mode-rest-btn"
-          >
-            Fast REST Sync
-          </button>
-          <button
-            type="button"
-            className={`mode-btn ${speedTier === "fast" ? "mode-btn-active" : ""}`}
-            onClick={() =>
-              setSpeedTier((prev) => (prev === "accurate" ? "fast" : "accurate"))
-            }
-            disabled={isRunning}
-            title="Toggle between Qwen3.8-27B (accurate) and Gemma-4-26B MoE (fast)"
-            data-testid="speed-tier-btn"
-          >
-            {speedTier === "fast" ? "Tier: Fast (MoE)" : "Tier: Accurate"}
-          </button>
-        </div>
-      </div>
-
-      {samplePills.length > 0 && (
-        <div
-          className="quick-picks-row"
-          aria-label="Domain sample queries"
-          data-testid="dynamic-sample-queries"
-        >
-          {samplePills.map((pill) => (
-            <button
-              key={pill.id}
-              type="button"
-              className="quick-pick-btn"
-              onClick={() => handleSamplePillClick(pill)}
-              disabled={isRunning}
-              title={pill.query}
-              data-testid={`quick-pick-${pill.id}`}
-            >
-              <span className="quick-pick-tag">{pill.domainTag}</span>
-              <span>{truncatePillText(pill.query)}</span>
-            </button>
-          ))}
+    <section
+      className={`console-calm ${hasResults ? "console-calm-results" : "console-calm-empty"}`}
+      data-testid="scout-console"
+    >
+      {!hasResults && (
+        <div className="console-empty-hero">
+          <h1 className="console-empty-title">Ask your codebase and docs</h1>
+          <p className="console-empty-subtitle">
+            Local-first grounded answers backed by PostgreSQL 17 RLS, AST code
+            slices, and verified citations.
+          </p>
         </div>
       )}
 
-      <div className="composer-box">
+      {(showInlineModeControls || sourceFilter !== "all") && (
+        <div className="console-top-row">
+          <div className="console-title-group">
+            {showInlineModeControls && (
+              <span
+                className={`domain-context-pill ${
+                  selectedDomain === "federated_all"
+                    ? "domain-context-pill-federated"
+                    : "domain-context-pill-pinned"
+                }`}
+                data-testid="console-domain-target-pill"
+              >
+                {selectedDomain === "federated_all"
+                  ? "Auto-Route:"
+                  : "Pinned Domain:"}{" "}
+                <code>{selectedDomain}</code>
+              </span>
+            )}
+            {sourceFilter !== "all" && (
+              <span
+                className="status-tag status-tag-info"
+                data-testid="console-source-filter-pill"
+              >
+                {SOURCE_FILTER_LABELS[sourceFilter]}
+              </span>
+            )}
+          </div>
+
+          {showInlineModeControls && (
+            <div
+              className="mode-toggle-group"
+              role="group"
+              aria-label="Execution mode"
+            >
+              <button
+                type="button"
+                className={`mode-btn ${mode === "stream" ? "mode-btn-active" : ""}`}
+                onClick={() => setMode("stream")}
+                disabled={isRunning}
+                data-testid="mode-stream-btn"
+              >
+                Live Stream (SSE)
+              </button>
+              <button
+                type="button"
+                className={`mode-btn ${mode === "rest" ? "mode-btn-active" : ""}`}
+                onClick={() => setMode("rest")}
+                disabled={isRunning}
+                data-testid="mode-rest-btn"
+              >
+                Fast REST Sync
+              </button>
+              <button
+                type="button"
+                className={`mode-btn ${speedTier === "fast" ? "mode-btn-active" : ""}`}
+                onClick={() =>
+                  setSpeedTier(speedTier === "accurate" ? "fast" : "accurate")
+                }
+                disabled={isRunning}
+                title="Toggle between accurate and fast local model tier"
+                data-testid="speed-tier-btn"
+              >
+                {speedTier === "fast" ? "Tier: Fast (MoE)" : "Tier: Accurate"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div
+        className={`composer-card ${hasResults ? "composer-card-compact" : ""}`}
+      >
         <textarea
           id="scout-query-input"
           name="scout_query"
-          aria-label="Scout engineering query"
-          className="query-textarea"
-          rows={3}
+          aria-label="Ask your codebase and docs"
+          className="composer-textarea"
+          rows={hasResults ? 2 : 3}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Ask about codebase architecture, AST callers, data pipelines, or research papers... (⌘+Enter to run)"
+          placeholder="Ask about architecture, callers, RLS policies, or docs... (⌘+Enter)"
           data-testid="scout-query-input"
         />
 
-        <div className="composer-actions">
-          <span className="composer-hint">
-            Grounded locally in PG17 + Gemma 4 before any frontier token spend (⌘+Enter)
-          </span>
+        <div className="composer-footer-row">
+          <div className="composer-controls-left">
+            {domainSelectorSlot && onToggleScope && (
+              <>
+                <button
+                  type="button"
+                  className="composer-dropdown-btn"
+                  onClick={onToggleScope}
+                  aria-expanded={isScopeOpen}
+                  data-testid="scope-dropdown-btn"
+                >
+                  <Layers size={13} aria-hidden="true" />
+                  <span className="composer-dropdown-label">
+                    Scope: {scopeButtonLabel}
+                  </span>
+                  <ChevronDown size={13} aria-hidden="true" />
+                </button>
+                {isScopeOpen && (
+                  <div
+                    className="scope-inline-popover"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Select knowledge scope"
+                    data-testid="scope-popover"
+                  >
+                    {domainSelectorSlot}
+                  </div>
+                )}
+              </>
+            )}
+
+            {branches && branches.length > 0 && onSelectBranch && (
+              <label className="sr-only-wrapper" aria-label="Branch or overlay">
+                <span className="branch-inline-wrap">
+                  <GitBranch size={13} className="icon-muted" aria-hidden="true" />
+                  <select
+                    id="composer-branch-select"
+                    aria-label="Branch or MR overlay"
+                    className="composer-branch-select"
+                    value={selectedBranchId ?? branches[0].branch_id}
+                    onChange={(e) => onSelectBranch(e.target.value)}
+                    data-testid="composer-branch-select"
+                  >
+                    {branches.map((opt) => (
+                      <option key={opt.branch_id} value={opt.branch_id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </span>
+              </label>
+            )}
+          </div>
+
           <div className="action-buttons">
             {isRunning && (
               <button
@@ -968,7 +1085,7 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
                 onClick={handleCancel}
                 data-testid="cancel-stream-btn"
               >
-                <XCircle size={15} /> Stop
+                <XCircle size={15} aria-hidden="true" /> Stop
               </button>
             )}
             <button
@@ -980,11 +1097,12 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
             >
               {isRunning ? (
                 <>
-                  <Loader2 size={15} className="spin" /> Running Local Scout...
+                  <Loader2 size={15} className="spin" aria-hidden="true" />{" "}
+                  Searching...
                 </>
               ) : (
                 <>
-                  <Play size={15} /> Run Local Scout ($0 Frontier)
+                  <Search size={15} aria-hidden="true" /> Search
                 </>
               )}
             </button>
@@ -992,15 +1110,36 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
         </div>
       </div>
 
-      {shieldSafe && !guardrailAlert && (
+      {!hasResults && samplePills.length > 0 && (
+        <div
+          className="starter-questions-list"
+          aria-label="Starter questions"
+          data-testid="dynamic-sample-queries"
+        >
+          {samplePills.map((pill) => (
+            <button
+              key={pill.id}
+              type="button"
+              className="starter-question-btn"
+              onClick={() => handleSamplePillClick(pill)}
+              disabled={isRunning}
+              title={pill.query}
+              data-testid={`quick-pick-${pill.id}`}
+            >
+              <span className="starter-question-text">{pill.query}</span>
+              <span className="starter-question-meta">{pill.domainTag}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {showPipelineToggle && shieldSafe && !guardrailAlert && (
         <div
           className="status-banner status-banner-safe"
           data-testid="shield-gemma-safe-badge"
         >
-          <ShieldCheck size={16} />
-          <span>
-            ShieldGemma 2 &amp; RBAC Security Gate Passed — Zero Frontier Leak
-          </span>
+          <ShieldCheck size={15} aria-hidden="true" />
+          <span>Security &amp; RBAC gate passed — zero external egress</span>
         </div>
       )}
 
@@ -1109,455 +1248,40 @@ export const ScoutConsole: React.FC<ScoutConsoleProps> = ({
         </div>
       )}
 
-      <div className="pipeline-section">
-        <button
-          type="button"
-          className="timeline-header-btn"
-          onClick={() => setTimelineExpanded((v) => !v)}
-          data-testid="toggle-timeline-btn"
-          aria-expanded={timelineExpanded}
-        >
-          <span className="timeline-title-wrap">
-            {timelineExpanded ? (
-              <ChevronDown size={15} />
-            ) : (
-              <ChevronRight size={15} />
-            )}
-            <span>4-Stage Pipeline X-Ray &amp; Execution Telemetry</span>
-          </span>
-          <span className="timeline-status-summary tabular-num">
-            {stages.filter((s) => s.status === "completed").length}/4 completed
-            {elapsedMs !== null && (
-              <span data-testid="timeline-elapsed-ms"> ({elapsedMs}ms)</span>
-            )}
-          </span>
-        </button>
+      {showPipelineToggle && (
+        <div className="pipeline-section">
+          <button
+            type="button"
+            className="timeline-header-btn"
+            onClick={toggleTimeline}
+            data-testid="toggle-timeline-btn"
+            aria-expanded={timelineExpanded}
+          >
+            <span className="timeline-title-wrap">
+              {timelineExpanded ? (
+                <ChevronDown size={15} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={15} aria-hidden="true" />
+              )}
+              <span>Inspect pipeline</span>
+            </span>
+            <span className="timeline-status-summary tabular-num">
+              {stages.filter((s) => s.status === "completed").length}/4 completed
+              {elapsedMs !== null && (
+                <span data-testid="timeline-elapsed-ms"> ({elapsedMs}ms)</span>
+              )}
+            </span>
+          </button>
 
-        {timelineExpanded && (
-          <div className="stages-track">
-            {stages.map((st) => {
-              const conf = st.confidence;
-              const pct = conf
-                ? Math.round(
-                    Math.min(1, Math.max(0, conf.confidence_score)) * 100
-                  )
-                : null;
-              const isSignalsOpen = expandedStageId === st.id;
-              const trace = st.trace;
-
-              return (
-                <div
-                  key={st.id}
-                  className={`stage-step stage-step-${st.status}`}
-                  data-testid={`stage-card-${st.id}`}
-                >
-                  <button
-                    type="button"
-                    className="stage-step-trigger"
-                    onClick={() =>
-                      setExpandedStageId(isSignalsOpen ? null : st.id)
-                    }
-                    aria-expanded={isSignalsOpen}
-                    data-testid={`stage-toggle-${st.id}`}
-                  >
-                    <div className="stage-step-head">
-                      <div className="stage-title-row">
-                        <span className="stage-num tabular-num">
-                          {st.number}
-                        </span>
-                        <span className="stage-name">{st.title}</span>
-                      </div>
-                      <div className="stage-indicator">
-                        {typeof st.elapsedMs === "number" && (
-                          <span className="stage-elapsed tabular-num">
-                            {st.elapsedMs}ms
-                          </span>
-                        )}
-                        {st.status === "running" && (
-                          <Loader2
-                            size={15}
-                            className="spin icon-accent"
-                            data-testid={`spinner-stage-${st.id}`}
-                          />
-                        )}
-                        {st.status === "completed" && (
-                          <CheckCircle2
-                            size={15}
-                            className="icon-emerald"
-                            data-testid={`check-stage-${st.id}`}
-                          />
-                        )}
-                        {st.status === "failed" && (
-                          <XCircle
-                            size={15}
-                            className="icon-danger"
-                            data-testid={`fail-stage-${st.id}`}
-                          />
-                        )}
-                        {isSignalsOpen ? (
-                          <ChevronDown size={13} className="icon-muted" />
-                        ) : (
-                          <ChevronRight size={13} className="icon-muted" />
-                        )}
-                      </div>
-                    </div>
-
-                    <p className="stage-detail">{st.detail}</p>
-
-                    {conf && pct !== null && (
-                      <div className="stage-conf-row">
-                        <div className="stage-conf-track">
-                          <div
-                            className={`stage-conf-fill stage-conf-fill-${conf.confidence_band}`}
-                            style={{ width: `${pct}%` }}
-                            data-testid={`stage-confidence-bar-${st.id}`}
-                          />
-                        </div>
-                        <span
-                          className={`stage-conf-badge stage-conf-badge-${conf.confidence_band} tabular-num`}
-                          data-testid={`stage-confidence-badge-${st.id}`}
-                        >
-                          {pct}% {formatConfidenceBand(conf.confidence_band)}
-                        </span>
-                      </div>
-                    )}
-                  </button>
-
-                  {isSignalsOpen && (
-                    <div
-                      className="stage-signals-drawer"
-                      data-testid={`stage-signals-${st.id}`}
-                    >
-                      {st.whatHappens && (
-                        <div className="xray-spec-block">
-                          <p className="xray-spec-text">
-                            <strong>What happens:</strong> {st.whatHappens}
-                          </p>
-                          {st.gateCondition && (
-                            <p className="xray-spec-gate">
-                              <strong>Gate:</strong> {st.gateCondition}
-                            </p>
-                          )}
-                        </div>
-                      )}
-
-                      {trace && (
-                        <div
-                          className="xray-trace-body"
-                          data-testid={`stage-xray-trace-${st.id}`}
-                        >
-                          {/* Stage 1 X-Ray */}
-                          {st.id === 1 && (
-                            <div className="xray-kv-section">
-                              <div className="xray-kv-grid">
-                                {trace.principal_id && (
-                                  <div className="signal-kv">
-                                    <dt>Principal</dt>
-                                    <dd className="tabular-num">
-                                      {trace.principal_id}
-                                    </dd>
-                                  </div>
-                                )}
-                                {trace.guardrail_verdict && (
-                                  <div className="signal-kv">
-                                    <dt>Guardrail</dt>
-                                    <dd>{trace.guardrail_verdict}</dd>
-                                  </div>
-                                )}
-                                {trace.query_type && (
-                                  <div className="signal-kv">
-                                    <dt>Query Type</dt>
-                                    <dd>{trace.query_type}</dd>
-                                  </div>
-                                )}
-                                {trace.core_subject && (
-                                  <div className="signal-kv">
-                                    <dt>Core Subject</dt>
-                                    <dd>{trace.core_subject}</dd>
-                                  </div>
-                                )}
-                              </div>
-                              {trace.principal_scopes &&
-                                trace.principal_scopes.length > 0 && (
-                                  <div className="xray-chips-line">
-                                    <span className="field-label">
-                                      RLS Scopes:
-                                    </span>
-                                    {trace.principal_scopes.map((sc) => (
-                                      <code key={sc} className="xray-chip">
-                                        {sc}
-                                      </code>
-                                    ))}
-                                  </div>
-                                )}
-                              {trace.required_facets &&
-                                trace.required_facets.length > 0 && (
-                                  <div className="xray-chips-line">
-                                    <span className="field-label">
-                                      QueryPlan Facets:
-                                    </span>
-                                    {trace.required_facets.map((f) => (
-                                      <span key={f} className="xray-chip">
-                                        {f}
-                                      </span>
-                                    ))}
-                                  </div>
-                                )}
-                              {trace.target_domains &&
-                                trace.target_domains.length > 0 && (
-                                  <div className="xray-chips-line">
-                                    <span className="field-label">
-                                      Candidate Domains:
-                                    </span>
-                                    {trace.target_domains.map((td) => (
-                                      <code key={td} className="xray-chip">
-                                        {td}
-                                      </code>
-                                    ))}
-                                  </div>
-                                )}
-                            </div>
-                          )}
-
-                          {/* Stage 2 X-Ray */}
-                          {st.id === 2 && (
-                            <div className="xray-kv-section">
-                              {(typeof trace.ast_one_hop_count === "number" ||
-                                typeof trace.ast_two_hop_count ===
-                                  "number") && (
-                                <div className="xray-chips-line">
-                                  <span className="field-label">
-                                    AST Closure:
-                                  </span>
-                                  <span className="xray-chip tabular-num">
-                                    1-hop: {trace.ast_one_hop_count ?? 0}
-                                  </span>
-                                  <span className="xray-chip tabular-num">
-                                    2-hop: {trace.ast_two_hop_count ?? 0}
-                                  </span>
-                                </div>
-                              )}
-                              {trace.domain_probes &&
-                                trace.domain_probes.length > 0 && (
-                                  <div className="probe-matrix">
-                                    {trace.domain_probes.map((probe) => (
-                                      <div
-                                        key={probe.domain_id}
-                                        className={`probe-row ${
-                                          probe.selected
-                                            ? "probe-row-selected"
-                                            : ""
-                                        }`}
-                                        data-testid={`domain-probe-${probe.domain_id}`}
-                                      >
-                                        <div className="probe-row-head">
-                                          <span className="probe-domain-name">
-                                            <Database size={11} />
-                                            <strong>
-                                              {probe.display_name ||
-                                                probe.domain_id}
-                                            </strong>
-                                          </span>
-                                          <span
-                                            className={`status-tag ${
-                                              probe.selected
-                                                ? "status-tag-ok"
-                                                : "status-tag-neutral"
-                                            }`}
-                                          >
-                                            {probe.selected
-                                              ? "Selected"
-                                              : "Pruned"}
-                                          </span>
-                                        </div>
-                                        <div className="probe-metrics-line tabular-num">
-                                          <span>
-                                            Probed: {probe.probed_hits}
-                                          </span>
-                                          <span>
-                                            Accepted: {probe.accepted_hits}
-                                          </span>
-                                          <span>
-                                            Rejected: {probe.rejected_hits}
-                                          </span>
-                                          <span>
-                                            Calibrated:{" "}
-                                            {probe.max_calibrated_score.toFixed(
-                                              3
-                                            )}
-                                          </span>
-                                        </div>
-                                        {probe.top_hits.length > 0 && (
-                                          <div className="probe-hits-list">
-                                            {probe.top_hits
-                                              .slice(0, 3)
-                                              .map((hit) => (
-                                                <div
-                                                  key={hit.item_id}
-                                                  className="probe-hit-item tabular-num"
-                                                >
-                                                  <span className="probe-hit-title">
-                                                    {hit.title}
-                                                  </span>
-                                                  <span className="probe-hit-scores">
-                                                    cos=
-                                                    {hit.cosine_similarity.toFixed(
-                                                      2
-                                                    )}{" "}
-                                                    bm25=
-                                                    {hit.bm25_score.toFixed(2)}{" "}
-                                                    trgm=
-                                                    {hit.trigram_score.toFixed(
-                                                      2
-                                                    )}{" "}
-                                                    cal=
-                                                    {hit.calibrated_score.toFixed(
-                                                      2
-                                                    )}
-                                                  </span>
-                                                </div>
-                                              ))}
-                                          </div>
-                                        )}
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                            </div>
-                          )}
-
-                          {/* Stage 3 X-Ray */}
-                          {st.id === 3 && (
-                            <div className="xray-kv-grid">
-                              {trace.model_id && (
-                                <div className="signal-kv">
-                                  <dt>Local Model</dt>
-                                  <dd>
-                                    <Cpu size={11} /> {trace.model_id}
-                                  </dd>
-                                </div>
-                              )}
-                              {trace.adapter_mode && (
-                                <div className="signal-kv">
-                                  <dt>Adapter Mode</dt>
-                                  <dd>{trace.adapter_mode}</dd>
-                                </div>
-                              )}
-                              {typeof trace.chunks_fed === "number" && (
-                                <div className="signal-kv">
-                                  <dt>Full Chunks Fed</dt>
-                                  <dd className="tabular-num">
-                                    {trace.chunks_fed}
-                                  </dd>
-                                </div>
-                              )}
-                              {typeof trace.local_tokens_read === "number" && (
-                                <div className="signal-kv">
-                                  <dt>Local $0 Tokens</dt>
-                                  <dd className="tabular-num">
-                                    {trace.local_tokens_read.toLocaleString()}
-                                  </dd>
-                                </div>
-                              )}
-                              {trace.sufficiency_verdict && (
-                                <div className="signal-kv">
-                                  <dt>Sufficiency</dt>
-                                  <dd>{trace.sufficiency_verdict}</dd>
-                                </div>
-                              )}
-                              {typeof trace.grounded_facets === "number" &&
-                                typeof trace.total_facets === "number" && (
-                                  <div className="signal-kv">
-                                    <dt>Facet Grounding</dt>
-                                    <dd className="tabular-num">
-                                      {trace.grounded_facets}/
-                                      {trace.total_facets}
-                                    </dd>
-                                  </div>
-                                )}
-                            </div>
-                          )}
-
-                          {/* Stage 4 X-Ray */}
-                          {st.id === 4 && (
-                            <div className="xray-kv-section">
-                              {trace.final_decision && (
-                                <div className="xray-chips-line">
-                                  <span className="field-label">
-                                    Final Decision:
-                                  </span>
-                                  <span
-                                    className={`status-tag ${
-                                      trace.final_decision === "handoff_ready"
-                                        ? "status-tag-ok"
-                                        : "status-tag-warn"
-                                    }`}
-                                    data-testid="stage4-final-decision"
-                                  >
-                                    {trace.final_decision}
-                                  </span>
-                                  {typeof trace.paid_tokens_spent ===
-                                    "number" && (
-                                    <span className="xray-chip tabular-num">
-                                      Paid tokens: {trace.paid_tokens_spent}
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                              {trace.checks && trace.checks.length > 0 && (
-                                <div
-                                  className="checks-ledger-table"
-                                  data-testid="stage4-checks-ledger"
-                                >
-                                  {trace.checks.map((chk) => (
-                                    <div
-                                      key={chk.check_name}
-                                      className="check-ledger-row"
-                                    >
-                                      <span
-                                        className={`status-tag ${
-                                          chk.passed
-                                            ? "status-tag-ok"
-                                            : "status-tag-danger"
-                                        }`}
-                                      >
-                                        {chk.passed ? "PASS" : "FAIL"}
-                                      </span>
-                                      <span className="check-ledger-name">
-                                        {chk.check_name}
-                                      </span>
-                                      <span className="check-ledger-obs tabular-num">
-                                        {chk.observed} (req: {chk.threshold})
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {conf && Object.keys(conf.signals).length > 0 && (
-                        <dl className="stage-signals-grid">
-                          {Object.entries(conf.signals).map(([k, v]) => (
-                            <div key={k} className="signal-kv">
-                              <dt>{formatSignalKey(k)}</dt>
-                              <dd className="tabular-num">
-                                {formatSignalValue(v)}
-                              </dd>
-                            </div>
-                          ))}
-                        </dl>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+          {timelineExpanded && (
+            <PipelineStagesGrid
+              stages={stages}
+              expandedStageId={expandedStageId}
+              onToggleStage={setExpandedStageId}
+            />
+          )}
+        </div>
+      )}
     </section>
   );
 };
