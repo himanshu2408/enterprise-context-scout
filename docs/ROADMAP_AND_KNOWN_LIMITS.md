@@ -10,7 +10,7 @@
 Non-engineering suites (Slack, Google Drive, SharePoint) are intentionally out of scope.
 
 ## 2. Operational Boundaries & Known Limits
-1. **Air-Gapped Serving:** Pre-stage `google/embeddinggemma-2` (or approved local embedders) and base LLM weights offline; `SCOUT_USE_HASH_EMBEDDINGS_FOR_TESTS` fails closed in `production`, `prod`, `staging`, and `qa`.
+1. **Zero-Key Onboarding & Air-Gapped Serving:** Default local embeddings use ungated `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL, Apache-2.0) paired with `SCOUT_EMBEDDING_DIMENSIONS=768` (no HF token required; `google/embeddinggemma-2` is optional with `HF_TOKEN`). Load local docs directly via `uv run context-scout ingest-docs <path> --domain <id>`. Pre-stage embedder/LLM weights for air-gapped serving; `SCOUT_USE_HASH_EMBEDDINGS_FOR_TESTS` fails closed in `production`, `prod`, `staging`, and `qa`.
 2. **Container Footprint vs. GPU:** Default `api`/`worker` images target `< 2.0 GiB` with CPU PyTorch (`ARG TORCH_BACKEND=cpu`). GPU QLoRA and `vLLM` multi-LoRA serving require `gpu-train`/`cu128` extras on CUDA 12.8.
 3. **Database Schema & Migrations:** `sql/001_init_schema.sql`, `sql/002_production_enterprise_schema.sql`, `src/context_scout/db/schema.py`, and Alembic `0001..0037` enforce **30-table** PG17 `FORCE RLS` under `NOBYPASSRLS` (`0025`–`0030`: `LEAKPROOF` FTS/`arrayoverlap` pushdown, `chunk_ordinal`, nullable `embedding`, lookup/title indexes; `0036`–`0037`: generic `doc_documents_v3` whole-doc storage with `body_fts` and concurrent GIN/BTREE indexes).
 4. **Remote Zoekt Multi-Tenancy:** Shards are namespaced `{tenant_id}::{repo_name}` across search, reconciliation, and purge.

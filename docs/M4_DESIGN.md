@@ -3,7 +3,7 @@
 **Target System:** `enterprise-context-scout`  
 **Milestone:** M4 (Features F19–F22)  
 **Author:** Architecture Review & Project Orchestrator  
-**Status:** IMPLEMENTED (`v1.1` — All 9 User Directives Verified)  
+**Status:** IMPLEMENTED (`v1.1` baseline; current release `v1.2.0` — All 9 User Directives Verified)  
 **Document Path:** `enterprise-context-scout/docs/M4_DESIGN.md`  
 **Authoritative Reference:** `docs/ROADMAP_AND_KNOWN_LIMITS.md` & User Directives (2026-11-10T10:25:02Z)  
 

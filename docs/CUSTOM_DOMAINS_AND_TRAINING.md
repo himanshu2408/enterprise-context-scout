@@ -118,7 +118,7 @@ uv run context-scout init-domain \
 ### 2.2 Multi-Format Document Ingestion & Corpus Hygiene
 `context-scout sync` and `src/context_scout/ingestion/doc_parser.py` ingest `.pdf`, `.md`, `.mdx`, `.adoc`, `.sgml`, `.tex`, `.rst`, `.json`, `.csv`, and `.html` files into PostgreSQL 17 `doc_chunks`:
 - Preserves LaTeX math environments and Markdown/HTML tables intact (`LatexDocParser`, `MarkdownTableChunker`).
-- Prepends situated breadcrumb/metadata headers (`DeterministicContextualizer` by default; optional `google/gemma-4-E4B-it` HTTP contextualizer) and embeds with 768-d `google/embeddinggemma-2` (`SCOUT_EMBEDDING_DEVICE=cpu` when running alongside MLX).
+- Prepends situated breadcrumb/metadata headers (`DeterministicContextualizer` by default; optional `google/gemma-4-E4B-it` HTTP contextualizer) and embeds with 768-d `Qwen/Qwen3-Embedding-0.6B` (`SCOUT_EMBEDDING_DIMENSIONS=768`, zero HF token; or optional `google/embeddinggemma-2`; keep `SCOUT_EMBEDDING_DEVICE=cpu` alongside MLX).
 - **Corpus Hygiene & Enrichment (`scripts/clean_and_enrich_corpus.py`):** Scrubs raw `.tex` proof noise, SGML/DocBook markup, and license/stub boilerplate from `doc_chunks`, and can ingest clean open-source foundational reference pages before re-indexing:
   ```bash
   uv run python scripts/clean_and_enrich_corpus.py --clean --enrich --verify

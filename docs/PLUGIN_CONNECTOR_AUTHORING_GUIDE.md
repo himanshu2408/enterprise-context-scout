@@ -66,7 +66,7 @@ connector = PluginRegistry.get_connector(my_connector.source_id)
 For production connectors:
 
 - Accept an optional `client: httpx.Client | None = None` in `__init__` so tests can inject `httpx.MockTransport` without monkeypatching sockets.
-- Emit `DocChunkRecord` records with real provider embeddings (via `EmbeddingProviderSPI`, e.g., `google/embeddinggemma-2`, `Qwen3-Embedding`, or `BAAI/bge-m3`) and 50-token contextual headers so verbatim citation verification (`PreFlightValidator.check_citations`) stays lossless. Never emit PRNG or `[0.0]*D` placeholder vectors.
+- Emit `DocChunkRecord` records with real provider embeddings (via `EmbeddingProviderSPI`, e.g., zero-key default `Qwen/Qwen3-Embedding-0.6B` at `768d`, optional `google/embeddinggemma-2`, or `BAAI/bge-m3`) and 50-token contextual headers so verbatim citation verification (`PreFlightValidator.check_citations`) stays lossless. Never emit PRNG or `[0.0]*D` placeholder vectors.
 
 ---
 

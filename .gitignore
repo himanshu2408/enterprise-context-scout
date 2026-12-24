@@ -99,3 +99,5 @@ docs/*
 !docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md
 !docs/ROADMAP_AND_KNOWN_LIMITS.md
 !docs/SECURITY_AND_GOVERNANCE.md
+!docs/assets/
+!docs/assets/*.png
