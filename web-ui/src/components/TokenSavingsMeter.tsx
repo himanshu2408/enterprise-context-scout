@@ -25,13 +25,13 @@ interface FrontierRateCard {
   inputUsdPer1M: number;
 }
 
-const OCT_2026_FRONTIER_RATES: FrontierRateCard[] = [
-  { name: "Gemini 4 Hydrogen", inputUsdPer1M: 0.75 },
-  { name: "Gemini 4 Neon", inputUsdPer1M: 1.75 },
-  { name: "Gemini 4 Carbon", inputUsdPer1M: 3.5 },
-  { name: "Claude Sonnet 5.5", inputUsdPer1M: 3.0 },
-  { name: "Claude Opus 5.5", inputUsdPer1M: 15.0 },
-  { name: "GPT-5.6 Sol", inputUsdPer1M: 2.5 },
+const VERIFIED_2026_12_11_FRONTIER_RATES: FrontierRateCard[] = [
+  { name: "Gemini 3.8 Flash", inputUsdPer1M: 0.75 },
+  { name: "Claude Sonnet 5.5", inputUsdPer1M: 2.0 },
+  { name: "Gemini 4 Argon", inputUsdPer1M: 4.0 },
+  { name: "Claude Opus 5.5", inputUsdPer1M: 4.0 },
+  { name: "GPT-5.6 Sol", inputUsdPer1M: 5.0 },
+  { name: "GPT-6 Astra", inputUsdPer1M: 10.0 },
 ];
 
 export const TokenSavingsMeter: React.FC<TokenSavingsMeterProps> = ({
@@ -199,10 +199,10 @@ export const TokenSavingsMeter: React.FC<TokenSavingsMeterProps> = ({
           data-testid="frontier-rates-drawer"
         >
           <span className="field-label">
-            Frontier Input Comparison (Oct 2026 Verified List Rates)
+            Frontier Input Comparison (2026-12-11 Verified List Rates)
           </span>
           <div className="rates-table-horizontal">
-            {OCT_2026_FRONTIER_RATES.map((model) => {
+            {VERIFIED_2026_12_11_FRONTIER_RATES.map((model) => {
               const naiveUsd = currentQuerySavings
                 ? (currentQuerySavings.local_tokens_explored / 1_000_000) *
                   model.inputUsdPer1M

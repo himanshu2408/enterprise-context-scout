@@ -25,9 +25,7 @@ describe("CitationInspector (Answer-First Workspace)", () => {
       />
     );
 
-    expect(screen.getByTestId("citation-inspector")).toHaveTextContent(
-      "Grounded Answer & Context Workbench"
-    );
+    expect(screen.queryByTestId("citation-inspector")).not.toBeInTheDocument();
 
     rerender(
       <CitationInspector
@@ -66,9 +64,12 @@ describe("CitationInspector (Answer-First Workspace)", () => {
       "100% Grounded & Verified"
     );
 
-    // Inline code citation chip matches [repo@sha:file:Lstart-Lend]
-    expect(screen.getByTestId("inline-cite-code-0")).toHaveTextContent(
-      "[context-core@abc1234:slicer/bounds.py:L14-L32]"
+    // Inline code citation chip shows compact [N] file:line with full provenance in title
+    const codeChip = screen.getByTestId("inline-cite-code-0");
+    expect(codeChip).toHaveTextContent("[1] bounds.py:L14");
+    expect(codeChip).toHaveAttribute(
+      "title",
+      "context-core@abc1234:slicer/bounds.py:L14-L32"
     );
     expect(
       screen.getByTestId("inline-cite-doc-chunk_rls_01")
@@ -266,7 +267,7 @@ describe("CitationInspector (Answer-First Workspace)", () => {
       screen.getByTestId("inline-cite-doc-chunk_jira_eng412")
     ).toBeInTheDocument();
     expect(screen.getByTestId("tab-code-slices")).toHaveTextContent(
-      "Code & Dependencies (0)"
+      "Code (0)"
     );
 
     rerender(

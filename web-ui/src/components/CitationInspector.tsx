@@ -11,7 +11,6 @@ import {
   GitBranch,
   Lock,
   ShieldCheck,
-  Sparkles,
 } from "lucide-react";
 import {
   ContextPack,
@@ -32,6 +31,7 @@ export interface CitationInspectorProps {
   sourceFilter?: SourceFilterType;
   onOpenDiffModal: () => void;
   abstainedDiagnostic?: InsufficientContextDiagnostic | null;
+  verificationBarSlot?: React.ReactNode;
 }
 
 type InspectorTab =
@@ -167,6 +167,7 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
   sourceFilter = "all",
   onOpenDiffModal,
   abstainedDiagnostic = null,
+  verificationBarSlot,
 }) => {
   const [activeTab, setActiveTab] = useState<InspectorTab>("code-slices");
   const [highlightedSliceIdx, setHighlightedSliceIdx] = useState<number | null>(
@@ -404,20 +405,7 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
       );
     }
 
-    return (
-      <section className="workbench-empty" data-testid="citation-inspector">
-        <div className="empty-state-content">
-          <Sparkles size={24} className="icon-accent" />
-          <h3>Grounded Answer &amp; Context Workbench</h3>
-          <p>
-            Select your persona, RBAC scopes, and domain, then run a query
-            above. Local Gemma 4 + EmbeddingGemma 2 will assemble an
-            un-truncated Answer-First brief backed by verbatim AST code slices
-            and full document sections.
-          </p>
-        </div>
-      </section>
-    );
+    return null;
   }
 
   const brief = contextPack.domain_knowledge_brief ?? null;
@@ -473,9 +461,58 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
   );
 
   return (
-    <section className="workbench-split" data-testid="citation-inspector">
-      {/* Left Column: Primary Answer (<72ch editorial measure) */}
+    <section className="answer-first-stack" data-testid="citation-inspector">
+      {/* Grounded Answer First (with Top 4-KPI Savings Strip) */}
       <div className="workbench-answer-col">
+        {tokenSavings && (
+          <div
+            className="top-kpi-strip"
+            aria-label="Context and token savings summary"
+            data-testid="top-savings-kpi-strip"
+          >
+            <div className="top-kpi-cell">
+              <span className="top-kpi-label">Local Tokens Explored</span>
+              <span
+                className="top-kpi-value"
+                data-testid="top-kpi-local-tokens"
+              >
+                {tokenSavings.local_tokens_explored.toLocaleString()}
+              </span>
+            </div>
+            <div className="top-kpi-cell">
+              <span className="top-kpi-label">Curated Context Pack</span>
+              <div className="top-kpi-value-row">
+                <span
+                  className="top-kpi-value"
+                  data-testid="top-kpi-pack-tokens"
+                >
+                  {tokenSavings.pack_tokens_sent.toLocaleString()}
+                </span>
+                <span className="top-kpi-badge tabular-num">
+                  {tokenSavings.frontier_savings_ratio_pct.toFixed(1)}% saved
+                </span>
+              </div>
+            </div>
+            <div className="top-kpi-cell">
+              <span className="top-kpi-label">Paid Tokens Saved</span>
+              <span
+                className="top-kpi-value"
+                data-testid="top-kpi-saved-tokens"
+              >
+                {tokenSavings.tokens_saved.toLocaleString()}
+              </span>
+            </div>
+            <div className="top-kpi-cell">
+              <span className="top-kpi-label">Est. USD Avoided</span>
+              <span
+                className="top-kpi-value top-kpi-value-accent"
+                data-testid="top-kpi-usd-avoided"
+              >
+                ${tokenSavings.estimated_usd_saved.toFixed(4)}
+              </span>
+            </div>
+          </div>
+        )}
         {hasPartialOrMissing ? (
           <div
             className="coverage-callout coverage-callout-amber"
@@ -577,7 +614,7 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
           </div>
         )}
 
-        <article className="answer-first-hero" data-testid="answer-first-hero">
+        <article className="answer-first-card" data-testid="answer-first-hero">
           <div className="hero-top-meta">
             <div className="hero-badges-left">
               <span
@@ -699,22 +736,21 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
 
           {(filteredSlices.length > 0 || filteredCitations.length > 0) && (
             <div className="inline-citations-bar">
-              <span className="inline-citations-label">Verified Sources</span>
+              <span className="inline-citations-label">Sources</span>
               <div className="inline-citations-chips">
                 {filteredSlices.map((slice, idx) => (
                   <button
                     key={`${slice.file_path}-${idx}`}
                     type="button"
-                    className="cite-chip cite-chip-code"
+                    className="answer-cite-badge"
                     onClick={() => handleJumpToCodeSlice(idx)}
                     data-testid={`inline-cite-code-${idx}`}
-                    title={slice.qualified_symbol}
+                    title={`${slice.repo_name}@${slice.git_commit_sha.slice(0, 7)}:${slice.file_path}:L${slice.start_line}-L${slice.end_line}`}
                   >
-                    <FileCode size={12} />
-                    <code>
-                      [{slice.repo_name}@{slice.git_commit_sha.slice(0, 7)}:
-                      {slice.file_path}:L{slice.start_line}-L{slice.end_line}]
-                    </code>
+                    <FileCode size={11} aria-hidden="true" />
+                    <span>
+                      [{idx + 1}] {slice.file_path.split("/").pop()}:L{slice.start_line}
+                    </span>
                   </button>
                 ))}
                 {filteredCitations.map((cite, idx) => {
@@ -724,7 +760,7 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
                     <button
                       key={cite.chunk_id}
                       type="button"
-                      className={`cite-chip cite-chip-doc ${
+                      className={`answer-cite-badge ${
                         isStale ? "cite-chip-stale" : ""
                       }`}
                       onClick={() => handleJumpToCitation(cite.chunk_id)}
@@ -732,9 +768,9 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
                       title={cite.stale_reason ?? cite.source_uri}
                     >
                       {isStale ? (
-                        <AlertTriangle size={12} />
+                        <AlertTriangle size={11} aria-hidden="true" />
                       ) : (
-                        <FileText size={12} />
+                        <FileText size={11} aria-hidden="true" />
                       )}
                       <span>{formatCleanCitationChipLabel(cite, idx)}</span>
                     </button>
@@ -744,99 +780,105 @@ export const CitationInspector: React.FC<CitationInspectorProps> = ({
             </div>
           )}
 
-          <div className="hero-action-footer">
-            {canOpenPatchModal ? (
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={onOpenDiffModal}
-                data-testid="open-diff-modal-btn"
-              >
-                <GitBranch size={15} /> Frontier Handoff &amp; Export Pack
-              </button>
-            ) : (
-              <div
-                className="readonly-handoff-note"
-                data-testid="handoff-readonly-notice"
-              >
-                <Lock size={14} />
-                <span>
-                  {principalRole !== "engineer"
-                    ? `Read-Only Role (${principalRole}): Frontier Patch Handoff requires Engineer role.`
-                    : "No mutable code slices in this pack for sandbox patching."}
-                </span>
-              </div>
-            )}
-          </div>
+          {!canOpenPatchModal && (
+            <div
+              className="readonly-handoff-note"
+              data-testid="handoff-readonly-notice"
+            >
+              <Lock size={14} aria-hidden="true" />
+              <span>
+                {principalRole !== "engineer"
+                  ? `Read-Only Role (${principalRole}): Frontier Patch Handoff requires Engineer role.`
+                  : "No mutable code slices in this pack for sandbox patching."}
+              </span>
+            </div>
+          )}
         </article>
       </div>
 
-      {/* Right Column: Complete Un-Truncated Evidence & Frontier Pack */}
+      {verificationBarSlot}
+
+      {/* Evidence Tabs + Export to IDE */}
       <div className="workbench-evidence-col">
-        <div
-          className="inspector-tabs"
-          role="tablist"
-          aria-label="Evidence inspector views"
-        >
-          <button
-            type="button"
-            role="tab"
-            id="tab-btn-code-slices"
-            aria-controls="tabpanel-code-slices"
-            aria-selected={effectiveTab === "code-slices"}
-            className={`tab-btn ${
-              effectiveTab === "code-slices" ? "tab-btn-active" : ""
-            }`}
-            onClick={() => setActiveTab("code-slices")}
-            data-testid="tab-code-slices"
+        <div className="evidence-header-row">
+          <div
+            className="inspector-tabs"
+            role="tablist"
+            aria-label="Evidence inspector views"
           >
-            <Code size={14} /> Code &amp; Dependencies ({filteredSlices.length})
-          </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-btn-code-slices"
+              aria-controls="tabpanel-code-slices"
+              aria-selected={effectiveTab === "code-slices"}
+              className={`tab-btn ${
+                effectiveTab === "code-slices" ? "tab-btn-active" : ""
+              }`}
+              onClick={() => setActiveTab("code-slices")}
+              data-testid="tab-code-slices"
+            >
+              <Code size={14} aria-hidden="true" /> Code ({filteredSlices.length})
+            </button>
 
-          <button
-            type="button"
-            role="tab"
-            id="tab-btn-documents"
-            aria-controls="tabpanel-documents"
-            aria-selected={effectiveTab === "documents"}
-            className={`tab-btn ${
-              effectiveTab === "documents" ? "tab-btn-active" : ""
-            }`}
-            onClick={() => setActiveTab("documents")}
-            data-testid="tab-document-sections"
-          >
-            <BookOpen size={14} /> {citationsTabLabel}
-          </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-btn-documents"
+              aria-controls="tabpanel-documents"
+              aria-selected={effectiveTab === "documents"}
+              className={`tab-btn ${
+                effectiveTab === "documents" ? "tab-btn-active" : ""
+              }`}
+              onClick={() => setActiveTab("documents")}
+              data-testid="tab-document-sections"
+            >
+              <BookOpen size={14} aria-hidden="true" /> {citationsTabLabel}
+            </button>
 
-          <button
-            type="button"
-            role="tab"
-            id="tab-btn-preflight-report"
-            aria-controls="tabpanel-preflight-report"
-            aria-selected={effectiveTab === "preflight-report"}
-            className={`tab-btn ${
-              effectiveTab === "preflight-report" ? "tab-btn-active" : ""
-            }`}
-            onClick={() => setActiveTab("preflight-report")}
-            data-testid="tab-preflight-report"
-          >
-            <ShieldCheck size={14} /> Pre-Flight Gate
-          </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-btn-preflight-report"
+              aria-controls="tabpanel-preflight-report"
+              aria-selected={effectiveTab === "preflight-report"}
+              className={`tab-btn ${
+                effectiveTab === "preflight-report" ? "tab-btn-active" : ""
+              }`}
+              onClick={() => setActiveTab("preflight-report")}
+              data-testid="tab-preflight-report"
+            >
+              <ShieldCheck size={14} aria-hidden="true" /> Verification
+            </button>
 
-          <button
-            type="button"
-            role="tab"
-            id="tab-btn-telemetry-roi"
-            aria-controls="tabpanel-telemetry-roi"
-            aria-selected={effectiveTab === "telemetry-roi"}
-            className={`tab-btn ${
-              effectiveTab === "telemetry-roi" ? "tab-btn-active" : ""
-            }`}
-            onClick={() => setActiveTab("telemetry-roi")}
-            data-testid="tab-telemetry-roi"
-          >
-            Frontier Pack ({contextPack.pack_token_count.toLocaleString()} tok)
-          </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-btn-telemetry-roi"
+              aria-controls="tabpanel-telemetry-roi"
+              aria-selected={effectiveTab === "telemetry-roi"}
+              className={`tab-btn ${
+                effectiveTab === "telemetry-roi" ? "tab-btn-active" : ""
+              }`}
+              onClick={() => setActiveTab("telemetry-roi")}
+              data-testid="tab-telemetry-roi"
+            >
+              Pack ({contextPack.pack_token_count.toLocaleString()} tok)
+            </button>
+          </div>
+
+          {canOpenPatchModal && (
+            <div className="evidence-header-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                onClick={onOpenDiffModal}
+                data-testid="open-diff-modal-btn"
+              >
+                <GitBranch size={13} aria-hidden="true" /> Export to IDE
+              </button>
+            </div>
+          )}
         </div>
 
         <div

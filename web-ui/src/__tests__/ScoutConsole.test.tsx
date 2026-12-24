@@ -48,6 +48,9 @@ describe("ScoutConsole", () => {
       "Confluence & Docs"
     );
 
+    // Pipeline telemetry starts collapsed by default; expand to inspect 4 stages
+    expect(screen.queryByTestId("stage-card-1")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
     expect(screen.getByTestId("stage-card-1")).toHaveTextContent(
       "Auth, Guardrail & Query Plan"
     );
@@ -192,6 +195,7 @@ describe("ScoutConsole", () => {
     expect(screen.getByTestId("bounce-back-badge")).toHaveTextContent(
       "Missing 1-hop callee ConnectionPoolConfig."
     );
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
     expect(screen.getByTestId("check-stage-1")).toBeInTheDocument();
     expect(screen.getByTestId("check-stage-2")).toBeInTheDocument();
     expect(screen.getByTestId("check-stage-3")).toBeInTheDocument();
@@ -263,6 +267,7 @@ describe("ScoutConsole", () => {
         "ShieldGemma 2"
       );
     });
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
     expect(screen.getByTestId("fail-stage-1")).toBeInTheDocument();
     expect(onClearPack).toHaveBeenCalledTimes(1);
     expect(onPackReady).toHaveBeenCalledWith(null, null, null);
@@ -317,6 +322,7 @@ describe("ScoutConsole", () => {
     expect(
       screen.getByTestId("insufficient-context-banner")
     ).toHaveTextContent("NonExistentProprietaryEngine");
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
     expect(screen.getByTestId("fail-stage-4")).toBeInTheDocument();
     expect(onClearPack).toHaveBeenCalledTimes(1);
     expect(onPackReady).toHaveBeenCalledWith(
@@ -372,6 +378,7 @@ describe("ScoutConsole", () => {
         screen.getByTestId("insufficient-context-banner")
       ).toHaveTextContent("NonExistentProprietaryEngine");
     });
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
     expect(screen.getByTestId("fail-stage-4")).toBeInTheDocument();
     expect(onPackReady).toHaveBeenCalledWith(
       null,
@@ -441,7 +448,8 @@ describe("ScoutConsole", () => {
       (screen.getByTestId("scout-query-input") as HTMLTextAreaElement).value
     ).toBe("Custom user audit query across Kalman filters");
 
-    // Start streaming and cancel via Stop button
+    // Start streaming, expand pipeline, and cancel via Stop button
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
     fireEvent.click(screen.getByTestId("run-scout-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("cancel-stream-btn")).toBeInTheDocument();
@@ -609,6 +617,7 @@ describe("ScoutConsole", () => {
     );
 
     fireEvent.click(screen.getByTestId("run-scout-btn"));
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
 
     await waitFor(() => {
       expect(screen.getByTestId("stage-confidence-badge-1")).toHaveTextContent(

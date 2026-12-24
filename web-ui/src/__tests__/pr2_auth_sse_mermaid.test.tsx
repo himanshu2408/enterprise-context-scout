@@ -42,13 +42,20 @@ describe("PR-2 Web-UI auth, SSE buffering/abort, strict Mermaid, and mock 401/40
 
     render(<App />);
 
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("production-oidc-badge")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
+
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
+    await waitFor(() => {
       expect(
         screen.getByTestId("domain-card-code_architecture_scout")
       ).toBeInTheDocument();
-      expect(screen.getByTestId("run-scout-btn")).not.toBeDisabled();
     });
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
+    expect(screen.getByTestId("run-scout-btn")).not.toBeDisabled();
 
     fireEvent.click(screen.getByTestId("run-scout-btn"));
     await waitFor(() => {

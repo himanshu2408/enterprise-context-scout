@@ -20,6 +20,8 @@ import {
 
 beforeEach(() => {
   clearCachedAuthSession();
+  window.localStorage.clear();
+  delete document.documentElement.dataset.theme;
 });
 
 afterEach(() => {
@@ -33,6 +35,17 @@ describe("App Integration", () => {
     const fetchMock = installMockApiFetch();
     render(<App />);
 
+    // Cold open keeps raw hardware/Debian/ACL slugs tucked behind the quiet status button
+    await waitFor(() => {
+      expect(screen.getByTestId("status-summary-btn")).toHaveTextContent(
+        "Connected · PG17 RLS"
+      );
+    });
+    expect(screen.queryByTestId("hardware-profile-chip")).not.toBeInTheDocument();
+    expect(document.body.textContent ?? "").not.toContain("Apple Silicon MLX");
+
+    // Open status popover to inspect runtime details
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("hardware-profile-chip")).toHaveTextContent(
         "Apple Silicon MLX"
@@ -46,31 +59,46 @@ describe("App Integration", () => {
       expect(screen.getByTestId("header-auth-badge")).toHaveTextContent(
         "Bearer: engineer"
       );
+    });
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
+
+    // Open Scope popover to verify domain loaded
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
+    await waitFor(() => {
       expect(
         screen.getByTestId("domain-card-code_architecture_scout")
       ).toBeInTheDocument();
-      expect(screen.getByTestId("run-scout-btn")).toBeEnabled();
     });
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
+    expect(screen.getByTestId("run-scout-btn")).toBeEnabled();
 
-    // Run SSE workflow as Engineer
+    // Run SSE workflow as Engineer — answer sits at top with pipeline collapsed by default
     fireEvent.click(screen.getByTestId("run-scout-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("answer-first-hero")).toBeInTheDocument();
+      expect(screen.getByTestId("verification-summary-bar")).toBeInTheDocument();
       expect(screen.getByTestId("open-diff-modal-btn")).toBeInTheDocument();
     });
+    expect(screen.queryByTestId("stage-card-1")).not.toBeInTheDocument();
 
-    // Switch persona to product_manager -> mints new session & hides write CTA immediately
+    // Switch persona to product_manager via Options popover -> hides write CTA immediately
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
     fireEvent.click(screen.getByTestId("role-btn-product_manager"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("header-auth-badge")).toHaveTextContent(
-        "Bearer: product_manager"
-      );
       expect(
         screen.queryByTestId("open-diff-modal-btn")
       ).not.toBeInTheDocument();
       expect(screen.getByTestId("handoff-readonly-notice")).toHaveTextContent(
         "Read-Only Role (product_manager)"
+      );
+    });
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
+
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("header-auth-badge")).toHaveTextContent(
+        "Bearer: product_manager"
       );
     });
 
@@ -145,12 +173,22 @@ describe("App Integration", () => {
     fireEvent.click(screen.getByTestId("retry-auth-btn"));
 
     await waitFor(() => {
+      expect(screen.getByTestId("status-summary-btn")).toHaveTextContent(
+        "Connected · PG17 RLS"
+      );
+    });
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
+    await waitFor(() => {
       expect(screen.getByTestId("header-auth-badge")).toHaveTextContent(
         "Bearer: engineer"
       );
       expect(screen.getByTestId("hardware-profile-chip")).toHaveTextContent(
         "Apple Silicon MLX"
       );
+    });
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
+    await waitFor(() => {
       expect(
         screen.getByTestId("domain-card-code_architecture_scout")
       ).toBeInTheDocument();
@@ -182,6 +220,7 @@ describe("App Integration", () => {
 
     render(<App />);
 
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
     await waitFor(() => {
       expect(
         screen.getByTestId("domain-card-code_architecture_scout")
@@ -190,20 +229,24 @@ describe("App Integration", () => {
 
     // Select a code domain, then switch source filter to wiki -> auto-switches domain to enterprise_docs_scout
     fireEvent.click(screen.getByTestId("domain-card-code_architecture_scout"));
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
     expect(
       screen.getByTestId("domain-card-code_architecture_scout")
     ).toHaveClass("domain-row-active");
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
 
     fireEvent.click(screen.getByTestId("source-filter-wiki"));
     expect(screen.getByTestId("console-source-filter-pill")).toHaveTextContent(
       "Confluence & Docs"
     );
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
     expect(
       screen.queryByTestId("domain-card-code_architecture_scout")
     ).not.toBeInTheDocument();
     expect(
       screen.getByTestId("domain-card-enterprise_docs_scout")
     ).toHaveClass("domain-row-active");
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
 
     // Switch back to all and run a query with both code + wiki + jira citations
     fireEvent.click(screen.getByTestId("source-filter-all"));
@@ -230,10 +273,11 @@ describe("App Integration", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders collapsed Cost & Telemetry Strip by default and expands Frontier Rates on toggle", async () => {
+  it("renders collapsed Cost & Telemetry Strip inside Options popover and expands verified 2026-12-11 rates", async () => {
     installMockApiFetch();
     render(<App />);
 
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("cumulative-roi-card")).toHaveTextContent(
         "249 queries"
@@ -247,7 +291,10 @@ describe("App Integration", () => {
     fireEvent.click(screen.getByTestId("toggle-telemetry-strip-btn"));
     expect(screen.getByTestId("frontier-rates-drawer")).toBeInTheDocument();
     expect(screen.getByTestId("frontier-rates-drawer")).toHaveTextContent(
-      "Gemini 4 Carbon"
+      "Gemini 4 Argon"
+    );
+    expect(screen.getByTestId("frontier-rates-drawer")).toHaveTextContent(
+      "GPT-6 Astra"
     );
   });
 
@@ -256,22 +303,23 @@ describe("App Integration", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("header-auth-badge")).toHaveTextContent(
-        "Bearer: engineer"
+      expect(screen.getByTestId("status-summary-btn")).toHaveTextContent(
+        "Connected · PG17 RLS"
       );
-      expect(
-        screen.getByTestId("domain-card-code_architecture_scout")
-      ).toBeInTheDocument();
       expect(screen.getByTestId("run-scout-btn")).toBeEnabled();
     });
 
     fireEvent.click(screen.getByTestId("run-scout-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("answer-first-hero")).toBeInTheDocument();
-      expect(screen.getByTestId("frontier-savings-ratio")).toHaveTextContent(
-        "91.0%"
-      );
     });
+
+    // Open Options popover to confirm live query savings ratio
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
+    expect(screen.getByTestId("frontier-savings-ratio")).toHaveTextContent(
+      "91.0%"
+    );
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
 
     // Open diff modal as engineer
     fireEvent.click(screen.getByTestId("open-diff-modal-btn"));
@@ -279,16 +327,113 @@ describe("App Integration", () => {
       expect(screen.getByTestId("gemini-diff-modal")).toBeInTheDocument();
     });
 
-    // Shrink scope by removing public_eng -> must wipe pack & savings immediately
+    // Shrink scope via Options popover by removing public_eng -> must wipe pack & savings immediately
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
     fireEvent.click(screen.getByTestId("scope-chip-public_eng"));
 
     await waitFor(() => {
       expect(screen.queryByTestId("answer-first-hero")).not.toBeInTheDocument();
       expect(screen.getByTestId("empty-query-savings")).toBeInTheDocument();
       expect(screen.queryByTestId("gemini-diff-modal")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("shield-gemma-safe-badge")).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("shield-gemma-safe-badge")
+      ).not.toBeInTheDocument();
       expect(screen.queryByTestId("check-stage-1")).not.toBeInTheDocument();
     });
+  });
+
+  it("persists Light / Dark theme toggle in localStorage", async () => {
+    installMockApiFetch();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("status-summary-btn")).toHaveTextContent(
+        "Connected · PG17 RLS"
+      );
+    });
+    expect(document.documentElement.dataset.theme).toBe("light");
+    fireEvent.click(screen.getByTestId("theme-toggle-btn"));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(window.localStorage.getItem("ecs-theme")).toBe("dark");
+    fireEvent.click(screen.getByTestId("theme-toggle-btn"));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(window.localStorage.getItem("ecs-theme")).toBe("light");
+  });
+
+  it("supports session delete, clean New Query reset, sticky Inspect pipeline, top 4-KPI strip, and co-located accordion", async () => {
+    installMockApiFetch();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("status-summary-btn")).toHaveTextContent(
+        "Connected · PG17 RLS"
+      );
+      expect(screen.getByTestId("run-scout-btn")).toBeEnabled();
+    });
+
+    // Run first query -> top 4-KPI strip sits above answer, no redundant "$0 cloud cost"
+    fireEvent.click(screen.getByTestId("run-scout-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("answer-first-hero")).toBeInTheDocument();
+      expect(screen.getByTestId("top-savings-kpi-strip")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("top-kpi-local-tokens")).toHaveTextContent("42,000");
+    expect(screen.getByTestId("top-kpi-pack-tokens")).toHaveTextContent("3,800");
+    expect(screen.getByTestId("top-kpi-saved-tokens")).toHaveTextContent("38,200");
+    expect(screen.getByTestId("top-kpi-usd-avoided")).toHaveTextContent("$0.1528");
+    const summaryBar = screen.getByTestId("verification-summary-bar");
+    expect(summaryBar).not.toHaveTextContent("$0 cloud cost");
+
+    // Expand Inspect pipeline -> body lives inside the same accordion card right below toggle
+    fireEvent.click(screen.getByTestId("toggle-timeline-btn"));
+    const accordionCard = screen.getByTestId("pipeline-accordion-card");
+    const accordionBody = screen.getByTestId("pipeline-accordion-body");
+    expect(accordionCard).toContainElement(accordionBody);
+    const hero = screen.getByTestId("answer-first-hero");
+    const kpiStrip = screen.getByTestId("top-savings-kpi-strip");
+    expect(
+      kpiStrip.compareDocumentPosition(hero) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    expect(
+      hero.compareDocumentPosition(accordionCard) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
+    // Re-running Search keeps Inspect pipeline OPEN (sticky across searches)
+    fireEvent.click(screen.getByTestId("run-scout-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("answer-first-hero")).toBeInTheDocument();
+      expect(screen.getByTestId("pipeline-accordion-body")).toBeInTheDocument();
+    });
+
+    // Clicking New Query wipes previous query, answer, KPI strip, and pipeline
+    fireEvent.click(screen.getByTestId("new-session-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("answer-first-hero")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("top-savings-kpi-strip")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("pipeline-accordion-body")).not.toBeInTheDocument();
+      expect(
+        (screen.getByTestId("scout-query-input") as HTMLTextAreaElement).value
+      ).toBe("");
+    });
+
+    // Switch back to first session -> restores its saved answer & query
+    const sessionButtons = screen.getAllByTestId(/^select-session-/);
+    expect(sessionButtons.length).toBe(2);
+    fireEvent.click(sessionButtons[1]);
+    await waitFor(() => {
+      expect(screen.getByTestId("answer-first-hero")).toBeInTheDocument();
+      expect(screen.getByTestId("top-savings-kpi-strip")).toBeInTheDocument();
+    });
+
+    // Delete active session -> cleanly falls back to remaining session
+    const deleteButtons = screen.getAllByTestId(/^delete-session-/);
+    fireEvent.click(deleteButtons[1]);
+    expect(screen.getAllByTestId(/^select-session-/)).toHaveLength(1);
+    expect(screen.queryByTestId("answer-first-hero")).not.toBeInTheDocument();
+
+    // Deleting last remaining session auto-spawns a clean fresh session
+    fireEvent.click(screen.getByTestId(/^delete-session-/));
+    expect(screen.getAllByTestId(/^select-session-/)).toHaveLength(1);
   });
 
   it("renders a custom 5th domain (biotech_scout) dynamically from /api/v1/workspace-config with zero hardcoded config", async () => {
@@ -399,6 +544,7 @@ describe("App Integration", () => {
 
     render(<App />);
 
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("domain-card-biotech_scout")).toBeInTheDocument();
     });
@@ -409,10 +555,12 @@ describe("App Integration", () => {
     expect(screen.getByTestId("domain-counts-biotech_scout")).toHaveTextContent(
       "1,240 chunks"
     );
-    expect(screen.getByTestId("scope-chip-public_bio")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
     expect(screen.getByTestId("quick-pick-biotech_scout-0")).toHaveTextContent(
       "Biotech & Clinical Trials"
     );
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
+    expect(screen.getByTestId("scope-chip-public_bio")).toBeInTheDocument();
   });
 
   it("hydrates extended engineer default_scopes from /api/v1/workspace-config on initial mount without manual click", async () => {
@@ -440,6 +588,7 @@ describe("App Integration", () => {
 
     render(<App />);
 
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("active-scopes-list")).toHaveTextContent(
         "public_de"
@@ -447,6 +596,9 @@ describe("App Integration", () => {
       expect(screen.getByTestId("active-scopes-list")).toHaveTextContent(
         "repo:core_services"
       );
+    });
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
+    await waitFor(() => {
       expect(screen.getByTestId("header-auth-badge")).toHaveTextContent(
         "Bearer: engineer"
       );

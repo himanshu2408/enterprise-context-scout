@@ -153,21 +153,32 @@ describe("Adversarial & Regression Security Tests", () => {
     installMockApiFetch();
     render(<App />);
 
+    // Open Status popover to verify auth badge, then close
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("header-auth-badge")).toHaveTextContent(
         "Bearer: engineer"
       );
+    });
+    fireEvent.click(screen.getByTestId("status-summary-btn"));
+
+    // Open Scope popover to verify domain loaded, then close
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
+    await waitFor(() => {
       expect(
         screen.getByTestId("domain-card-code_architecture_scout")
       ).toBeInTheDocument();
-      expect(screen.getByTestId("run-scout-btn")).toBeEnabled();
     });
+    fireEvent.click(screen.getByTestId("scope-dropdown-btn"));
+    expect(screen.getByTestId("run-scout-btn")).toBeEnabled();
 
     fireEvent.click(screen.getByTestId("run-scout-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("answer-first-hero")).toBeInTheDocument();
     });
 
+    // Open Options popover to access dev-only Role & ACL Simulator
+    fireEvent.click(screen.getByTestId("options-popover-btn"));
     fireEvent.click(screen.getByTestId("unscoped-probe-btn"));
 
     await waitFor(() => {
