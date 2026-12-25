@@ -146,6 +146,8 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_retrieval_v3_security.py": 2,
     "tests/test_public_oss_hygiene_guard.py": 2,
     "tests/test_retrieval_v3_product_wiring_and_onboarding.py": 8,
+    "tests/test_c5_domain_general_upgrades.py": 2,
+    "tests/test_cross_bench_metrics.py": 2,
 }
 
 # Co-located module groups that share large in-RAM embedding caches (_SYMBOL_EMBEDDING_CACHE

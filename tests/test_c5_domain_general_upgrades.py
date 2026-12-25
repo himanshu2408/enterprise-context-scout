@@ -39,11 +39,48 @@ def test_pg_lexical_select_bm25_params_and_true_idf_sql() -> None:
     assert "LIMIT %s" in or_cand_part
 
 
-def test_bm25s_adaptive_index_metadata(tmp_path: Path) -> None:
-    """_build_bm25s_index_atomic records chosen method, k1, and b."""
-    pytest.importorskip("bm25s")
-    pytest.importorskip("Stemmer")
+def test_bm25s_adaptive_index_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """_build_bm25s_index_atomic records chosen method, k1, and b with zero skips."""
+    import importlib.util
+    import sys
+    import types
+
     from context_scout.retrieval_v3.ingest import _build_bm25s_index_atomic
+
+    if importlib.util.find_spec("bm25s") is None or importlib.util.find_spec("Stemmer") is None:
+        fake_stemmer = types.ModuleType("Stemmer")
+
+        class _FakeStemmer:
+            def __init__(self, _lang: str) -> None:
+                pass
+
+        fake_stemmer.Stemmer = _FakeStemmer  # type: ignore[attr-defined]
+
+        fake_bm25s = types.ModuleType("bm25s")
+
+        def _fake_tokenize(texts: list[str], **_kwargs: object) -> list[list[str]]:
+            return [t.lower().split() for t in texts]
+
+        class _FakeBM25:
+            def __init__(self, *, k1: float = 1.5, b: float = 0.75, method: str = "lucene") -> None:
+                self.k1 = k1
+                self.b = b
+                self.method = method
+
+            def index(self, _tokens: object, **_kwargs: object) -> None:
+                pass
+
+            def save(self, out_dir: str, **_kwargs: object) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / "params.index.json").write_text(
+                    f'{{"k1": {self.k1}, "b": {self.b}, "method": "{self.method}"}}',
+                    encoding="utf-8",
+                )
+
+        fake_bm25s.tokenize = _fake_tokenize  # type: ignore[attr-defined]
+        fake_bm25s.BM25 = _FakeBM25  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "Stemmer", fake_stemmer)
+        monkeypatch.setitem(sys.modules, "bm25s", fake_bm25s)
 
     short_docs = ["short biology passage alpha", "short biology passage beta"]
     meta_short = _build_bm25s_index_atomic(
@@ -54,6 +91,7 @@ def test_bm25s_adaptive_index_metadata(tmp_path: Path) -> None:
     assert meta_short["method"] == "robertson"
     assert meta_short["k1"] == 0.9
     assert meta_short["b"] == 0.40
+    assert (tmp_path / "short_idx" / "doc_ids.json").read_text(encoding="utf-8") == '["d1", "d2"]'
 
     long_docs = ["enterprise architecture report " * 120, "incident postmortem notes " * 120]
     meta_long = _build_bm25s_index_atomic(
@@ -64,6 +102,7 @@ def test_bm25s_adaptive_index_metadata(tmp_path: Path) -> None:
     assert meta_long["method"] == "robertson"
     assert meta_long["k1"] == 1.2
     assert meta_long["b"] == 0.75
+    assert (tmp_path / "long_idx" / "doc_ids.json").read_text(encoding="utf-8") == '["d1", "d2"]'
 
 
 def test_iterative_gap_and_map_reduce_helpers() -> None:
