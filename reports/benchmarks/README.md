@@ -8,3 +8,4 @@ Append-only JSONL + split-partitioned Markdown ledgers. Runners auto-append afte
 | `erb_512k_layer_b` | `117` recorded entries | [`erb_512k_layer_b.md`](./erb_512k_layer_b.md), [`erb_512k_layer_b.jsonl`](./erb_512k_layer_b.jsonl) |
 | `multihop_rag` | `16` recorded entries | [`multihop_rag.md`](./multihop_rag.md), [`multihop_rag.jsonl`](./multihop_rag.jsonl) |
 | `core_and_domain_suites` | `6` recorded entries | [`core_and_domain_suites.md`](./core_and_domain_suites.md), [`core_and_domain_suites.jsonl`](./core_and_domain_suites.jsonl) |
+| `c5_domain_general_and_distroless` | C5 cross-benchmark Upgrade 1–3 audit & Debian 13 Trivy scan | [`c5_domain_general_and_distroless.md`](./c5_domain_general_and_distroless.md) |

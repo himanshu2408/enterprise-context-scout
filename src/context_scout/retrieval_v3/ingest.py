@@ -65,11 +65,30 @@ def _discover_doc_files(source_path: Path) -> tuple[Path, list[Path]]:
     return resolved, files
 
 
+def compute_adaptive_bm25_params(doc_char_lengths: list[int]) -> tuple[str, float, float]:
+    """Selects domain-neutral BM25 method/k1/b from unlabeled corpus length distribution.
+
+    Short-passage corpora (median < 2,000 chars) are over-penalized by b=0.75;
+    long-article corpora need stronger length normalization (b=0.75).
+    """
+    if not doc_char_lengths:
+        return ("robertson", 1.2, 0.75)
+    ordered = sorted(max(0, int(n)) for n in doc_char_lengths)
+    mid = len(ordered) // 2
+    p50 = ordered[mid] if len(ordered) % 2 == 1 else (ordered[mid - 1] + ordered[mid]) / 2.0
+    if p50 < 2000.0:
+        return ("robertson", 0.9, 0.40)
+    return ("robertson", 1.2, 0.75)
+
+
 def _build_bm25s_index_atomic(
     *,
     index_dir: Path,
     doc_ids: list[str],
     contents: list[str],
+    method: str | None = None,
+    k1: float | None = None,
+    b: float | None = None,
 ) -> dict[str, Any]:
     """Builds an atomic mmap-ready bm25s index for whole-doc V3 lexical search."""
     try:
@@ -81,6 +100,11 @@ def _build_bm25s_index_atomic(
             "Install with: uv sync --extra retrieval-v3"
         ) from exc
 
+    auto_method, auto_k1, auto_b = compute_adaptive_bm25_params([len(c) for c in contents])
+    use_method = method or auto_method
+    use_k1 = float(k1) if k1 is not None else auto_k1
+    use_b = float(b) if b is not None else auto_b
+
     stemmer = Stemmer.Stemmer("english")
     corpus_tokens = bm25s.tokenize(
         contents,
@@ -89,7 +113,7 @@ def _build_bm25s_index_atomic(
         stemmer=stemmer,
         show_progress=False,
     )
-    retriever = bm25s.BM25()
+    retriever = bm25s.BM25(k1=use_k1, b=use_b, method=use_method)
     retriever.index(corpus_tokens, show_progress=False)
 
     index_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -114,7 +138,13 @@ def _build_bm25s_index_atomic(
             import shutil
 
             shutil.rmtree(backup_dir)
-    return {"index_dir": str(index_dir), "doc_count": len(doc_ids)}
+    return {
+        "index_dir": str(index_dir),
+        "doc_count": len(doc_ids),
+        "method": use_method,
+        "k1": use_k1,
+        "b": use_b,
+    }
 
 
 def _batch_embed(embedder: Any, texts: list[str], *, batch_size: int = 64) -> list[list[float]]:

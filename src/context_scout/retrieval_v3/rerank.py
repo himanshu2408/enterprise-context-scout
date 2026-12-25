@@ -49,11 +49,15 @@ def rank_logit_cascade(
     top_k: int = 250,
     max_out: int = 250,
     eps: float = DEFAULT_LOGIT_EPS,
+    preserve_tail_after_k: int | None = None,
 ) -> dict[str, list[str]]:
     """Equal-weight logit cascade tiered strictly by model coverage descending.
 
     Tie-break uses base_docs position (`idx_map[did]`), preserving upstream stage order
     and preventing unscored tail docs from sorting alphabetically by doc_id.
+    When `preserve_tail_after_k` is set, keeps the reranked top-K head and fills the
+    remaining tail strictly in upstream `base_docs` (RRF) order so low-precision stage-1
+    scores cannot demote high-RRF recall-tail documents out of top-100.
     """
     n_models = len(score_maps)
     out: dict[str, list[str]] = {}
@@ -77,6 +81,12 @@ def rank_logit_cascade(
             return (n_models - len(vals), -mean_l, im[did])
 
         ranked_head = sorted(dedup_head, key=_key)
+        if preserve_tail_after_k is not None and preserve_tail_after_k >= 0:
+            keep = ranked_head[:preserve_tail_after_k]
+            keep_set = set(keep)
+            tail = [str(d) for d in dict.fromkeys(str(x) for x in base_docs) if d not in keep_set]
+            out[qid] = (keep + tail)[:max_out]
+            continue
         seen = set(ranked_head)
         tail = [str(d) for d in base_docs if str(d) not in seen]
         out[qid] = (ranked_head + tail)[:max_out]
@@ -182,6 +192,7 @@ class LogitCascadeReranker:
         stage2_top_k: int = 40,
         stage3_top_k: int = 25,
         eps: float = DEFAULT_LOGIT_EPS,
+        preserve_tail_after_k: int | None = None,
     ) -> None:
         if not stage1_scorers:
             raise ValueError("At least one stage-1 scorer is required")
@@ -192,6 +203,7 @@ class LogitCascadeReranker:
         self._s2_k = max(1, int(stage2_top_k))
         self._s3_k = max(1, int(stage3_top_k))
         self._eps = eps
+        self._preserve_tail_after_k = preserve_tail_after_k
         self._cache: dict[tuple[str, str, str], float] = {}
 
     def _score_cached(
@@ -277,6 +289,11 @@ class LogitCascadeReranker:
                 max_out=len(ordered),
                 eps=self._eps,
             )["q"]
+
+        if self._preserve_tail_after_k is not None and self._preserve_tail_after_k >= 0:
+            keep = ordered[: self._preserve_tail_after_k]
+            keep_set = set(keep)
+            ordered = keep + [d for d in dedup_pool if d not in keep_set]
 
         s06_map = s1_maps[0] if len(s1_maps) >= 1 else {}
         sbge_map = s1_maps[1] if len(s1_maps) >= 2 else {}

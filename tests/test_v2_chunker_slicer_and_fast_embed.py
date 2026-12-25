@@ -278,12 +278,13 @@ def test_deterministic_slicer_whitespace_fallback_preserves_strict_rejections() 
 
 
 def test_embedder_qwen3_instruction_and_gemma_mps_optimization() -> None:
-    """Qwen3 uses workplace instruction; Gemma MPS uses float16, bs=16, length-sorted macro."""
+    """Qwen3 uses domain-neutral instruction; Gemma MPS uses float16, bs=16, length-sorted."""
     clear_local_embedder_caches()
     spec_q, dim_q = resolve_embedding_model_spec("Qwen/Qwen3-Embedding-0.6B")
     assert dim_q == 1024
     assert spec_q.query_instruction_prefix is not None
-    assert "enterprise workplace question" in spec_q.query_instruction_prefix
+    assert "Given a search query, retrieve relevant passages" in spec_q.query_instruction_prefix
+    assert "workplace" not in spec_q.query_instruction_prefix
     assert "code symbols" not in spec_q.query_instruction_prefix
 
     calls: list[tuple[list[str], dict[str, Any]]] = []
@@ -299,7 +300,7 @@ def test_embedder_qwen3_instruction_and_gemma_mps_optimization() -> None:
     q_emb = LocalSemanticEmbedder(model_id="Qwen/Qwen3-Embedding-0.6B", device="cpu")
     with patch.object(q_emb, "_load_model", return_value=_FakeQwenST()):
         q_emb.embed_query("What is the rollback SLA?")
-        assert calls[-1][0][0].startswith("Instruct: Given an enterprise workplace question")
+        assert calls[-1][0][0].startswith("Instruct: Given a search query")
         assert calls[-1][1].get("prompt") == ""
 
     import torch

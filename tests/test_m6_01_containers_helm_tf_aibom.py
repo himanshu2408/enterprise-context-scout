@@ -66,8 +66,8 @@ def test_distroless_dockerfiles_and_nginx_airgap_hardening() -> None:
         docker_dir / "Dockerfile.adapter-sidecar",
     ):
         text = py_dockerfile.read_text(encoding="utf-8")
-        assert "ARG PYTHON_BUILDER_IMAGE=python:3.12-slim-bookworm" in text
-        assert "ARG DISTROLESS_PYTHON_IMAGE=gcr.io/distroless/python3-debian12:nonroot" in text
+        assert "ARG PYTHON_BUILDER_IMAGE=python:3.12-slim-trixie" in text
+        assert "ARG DISTROLESS_PYTHON_IMAGE=gcr.io/distroless/python3-debian13:nonroot" in text
         assert "FROM ${PYTHON_BUILDER_IMAGE} AS builder" in text
         assert "FROM ${DISTROLESS_PYTHON_IMAGE} AS runtime" in text
         assert "COPY --from=builder /usr/local/bin/python3.12 /usr/bin/python3" in text
@@ -107,7 +107,7 @@ def test_distroless_dockerfiles_and_nginx_airgap_hardening() -> None:
     assert "context_scout.serving.adapter_sync_sidecar" in sidecar_text
 
     webui_text = (docker_dir / "Dockerfile.webui").read_text(encoding="utf-8")
-    assert "ARG NODE_BUILDER_IMAGE=node:22-bookworm-slim" in webui_text
+    assert "ARG NODE_BUILDER_IMAGE=node:22-trixie-slim" in webui_text
     assert "FROM ${NODE_BUILDER_IMAGE} AS builder" in webui_text
     assert "npm ci --ignore-scripts" in webui_text
     assert "npm run build" in webui_text

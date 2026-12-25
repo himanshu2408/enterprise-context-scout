@@ -134,6 +134,9 @@ class EmbeddingModelSpec:
     query_prompt_name: str | None = None
 
 
+_QWEN3_DEFAULT_QUERY_INSTRUCTION: Final[str] = (
+    "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: "
+)
 _QWEN3_WORKPLACE_QUERY_INSTRUCTION: Final[str] = (
     "Instruct: Given an enterprise workplace question across emails, chats, tickets, wikis, "
     "and documents, retrieve relevant passages that answer the question\nQuery: "
@@ -154,7 +157,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=1024,
         max_dimensions=1024,
         supports_matryoshka=True,
-        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
+        query_instruction_prefix=_QWEN3_DEFAULT_QUERY_INSTRUCTION,
         query_prompt_name="query",
     ),
     EmbeddingModelSpec(
@@ -187,7 +190,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=2560,
         max_dimensions=2560,
         supports_matryoshka=True,
-        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
+        query_instruction_prefix=_QWEN3_DEFAULT_QUERY_INSTRUCTION,
     ),
     EmbeddingModelSpec(
         pattern="Qwen/Qwen3-Embedding-8B*",
@@ -195,7 +198,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=4096,
         max_dimensions=4096,
         supports_matryoshka=True,
-        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
+        query_instruction_prefix=_QWEN3_DEFAULT_QUERY_INSTRUCTION,
     ),
     EmbeddingModelSpec(
         pattern="Qwen/Qwen3-Embedding-*",
@@ -203,7 +206,7 @@ EMBEDDING_MODEL_CATALOG: Final[tuple[EmbeddingModelSpec, ...]] = (
         native_dimensions=1024,
         max_dimensions=4096,
         supports_matryoshka=True,
-        query_instruction_prefix=_QWEN3_WORKPLACE_QUERY_INSTRUCTION,
+        query_instruction_prefix=_QWEN3_DEFAULT_QUERY_INSTRUCTION,
     ),
     EmbeddingModelSpec(
         pattern="BAAI/bge-m3*",
