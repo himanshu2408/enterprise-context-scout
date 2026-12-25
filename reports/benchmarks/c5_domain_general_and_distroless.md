@@ -27,7 +27,7 @@ Measured locally on Apple M5 Pro (`48 GB` unified memory, `mlx-community/Qwen3-R
 
 ### 1.2 `Qwen3-Embedding-0.6B` Domain-Neutral Instruction & Native `1024d`
 Adopted `_QWEN3_DEFAULT_QUERY_INSTRUCTION` (`"Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: "`) in `src/context_scout/retrieval/embedder.py` (retaining `_QWEN3_WORKPLACE_QUERY_INSTRUCTION` as an optional constant for domain packs):
-- **`MH-160` (Colab `Tesla T4`, `fp16` SDPA, `0.62u` session / `0.68u` total C5):** `wp768` **`64.54`** → **`gen_full` (`1024d`) `66.96 nDCG@10` (`+2.43`, 95% CI `[+1.14, +3.73]`, `41W/17L/62T`, `p_non_pos = 0.0000`)**; `R@100` `97.64% -> 98.33%`.
+- **`MH-160` (Colab `Tesla T4`, `fp16` SDPA):** `wp768` **`64.54`** → **`gen_full` (`1024d`) `66.96 nDCG@10` (`+2.43`, 95% CI `[+1.14, +3.73]`, `41W/17L/62T`, `p_non_pos = 0.0000`)**; `R@100` `97.64% -> 98.33%`.
 - Prior `C4` diagnostic (`gen1024` vs. `wp768`): `BRIGHT biology +0.85`, `stackoverflow +2.05`, `leetcode +0.81`, `FRAMES-100 +2.54 nDCG@10` (`R@10 +3.79 pp`).
 - `smoke.json` (`Tesla T4 14.6 GB, fp16`): `Qwen3-Embedding-0.6B = 11,590 tok/s` (`3.69 GB` VRAM); `Qwen3-Embedding-4B = 2,344 tok/s` (`9.18 GB` VRAM, `5x` slower per token — not cost-effective for full `512M`-token re-embedding on `T4`).
 
@@ -76,7 +76,7 @@ Added optional `preserve_tail_after_k` to `rank_logit_cascade` and `LogitCascade
     - `qst_0354`: **`r1=0.25 -> r2=0.50` (`+25.0 pp` recall)**, `base=0.0%`, `u2=0.0%` (`corr=0, comp=33.33%`)
     - Aggregate (`n=4` subset): `base=13.64%`, `u2=6.82%`, **`delta=-6.82 pp` (`95% CI [-20.46, +0.00]`, `0W/1L/3T`)**.
   - Diagnosis: Round-2 gap selection helped recall on `qst_0354` (`0.25 -> 0.50`), while aggressive `6k`-char / `160`-token lossy `map` bullets on a `3.8B`-active MoE dropped facts compared with `P57c`'s full-context `54k` dense `27B` single pass. `iterative_map_reduce.py` remains opt-in (NOT wired as default) until evaluated at full context (`16k`–`24k` chars, `512` tok) on `A100`/`L4` `vLLM`.
-- **Queued GPU Execution Disclosure:** Across 3 separate probes on `2026-12-25`, Google Colab `A100` (standard and `--high-mem`) and `L4` returned HTTP `503`. The official frozen `onyx_2stage` rubric (`correct * completeness`, citation stripping, `enable_thinking=False`, `max_tokens >= 512`) is pre-staged in `.learning/v4_archive/colab_c5_worker.py` and `.learning/v4_archive/colab_c5_orchestrate.py` for execution when `A100`/`L4` capacity returns (`balance = 947.49u`, `0.68u` total spent in C5, `0` active sessions). Unbatched local MLX `generate()` proved too slow for full multi-doc map-reduce (`~4–85s`/doc call, `226–1,192s`/query), confirming `vLLM` continuous batching is required for full-scale evaluation.
+- **Queued GPU Execution Disclosure:** Across 3 separate probes on `2026-12-25`, Google Colab `A100` (standard and `--high-mem`) and `L4` returned HTTP `503`. Full-context `vLLM` evaluation using the official frozen `onyx_2stage` rubric (`correct * completeness`, citation stripping, `enable_thinking=False`, `max_tokens >= 512`) is staged for execution once `A100`/`L4` capacity returns. Unbatched local MLX `generate()` proved too slow for full multi-doc map-reduce (`~4–85s`/doc call, `226–1,192s`/query), confirming `vLLM` continuous batching is required for full-scale evaluation.
 
 ---
 

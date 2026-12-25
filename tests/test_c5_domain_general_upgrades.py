@@ -128,3 +128,22 @@ def test_rank_logit_cascade_preserve_tail_after_k() -> None:
     kept = rank_logit_cascade(base_pool, [s1], top_k=5, max_out=5, preserve_tail_after_k=2)["q1"]
     # Head top-2 keeps cascade winners (d5, d1); tail restores base RRF order (d2, d3, d4)
     assert kept == ["d5", "d1", "d2", "d3", "d4"]
+
+
+def test_pg_lexical_bounded_stats_sample_and_zero_df_retention() -> None:
+    """Stats SQL stays bounded on 512k+ tables and retains rare valid lexemes with df == 0."""
+    stats_sql = PGWholeDocLexicalChannel.build_stats_sql()
+    assert "WITH sample AS" in stats_sql
+    assert "LIMIT %s" in stats_sql
+    assert "FILTER (WHERE s.body_fts @@ qt.tsq)" in stats_sql
+    # Never drop rare identifiers when df == 0 in the sample, and skip empty/stopword lexemes.
+    toks, idfs = PGWholeDocLexicalChannel._compute_bm25_term_idfs(
+        [
+            (2000.0, 600.0, "rareid99", "rareid99", 0.0),
+            (2000.0, 600.0, "common", "common", 500.0),
+            (2000.0, 600.0, "the", None, 0.0),
+        ],
+        n_docs=2000.0,
+    )
+    assert toks == ["rareid99", "common"]
+    assert idfs[0] > idfs[1] > 0.0

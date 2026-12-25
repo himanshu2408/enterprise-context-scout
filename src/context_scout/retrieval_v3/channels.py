@@ -189,14 +189,67 @@ class PGWholeDocLexicalChannel:
         rls_pool: RLSConnectionManager,
         domain_id: str,
         candidate_cap: int = 1500,
+        stats_sample_cap: int = 2000,
         k1: float | None = None,
         b: float | None = None,
     ) -> None:
         self._pool = rls_pool
         self._domain_id = domain_id
         self._candidate_cap = max(300, int(candidate_cap))
+        self._stats_sample_cap = max(100, int(stats_sample_cap))
         self._k1_override = k1
         self._b_override = b
+
+    @staticmethod
+    def build_stats_sql() -> str:
+        """Builds bounded FORCE-RLS corpus stats + per-term df SQL (safe on 512k+ tables).
+
+        Reads at most `stats_sample_cap` visible rows so large domains never hit
+        statement timeouts; small domains (<= cap) read 100% of rows exactly.
+        """
+        return (
+            "WITH sample AS ("
+            "  SELECT doc_len_tokens, body_fts "
+            "  FROM doc_documents_v3 "
+            "  WHERE domain_id = %s "
+            "  LIMIT %s"
+            "), meta AS ("
+            "  SELECT COUNT(*)::double precision AS n_docs, "
+            "         COALESCE(AVG(GREATEST(doc_len_tokens, 1)), 1.0)::double precision AS avg_dl "
+            "  FROM sample"
+            "), q_terms AS ("
+            "  SELECT t.tok, to_tsquery('english', t.tok) AS tsq, "
+            "         (SELECT lexeme FROM unnest(to_tsvector('english', t.tok)) LIMIT 1) AS lex "
+            "  FROM unnest(%s::text[]) AS t(tok)"
+            ") "
+            "SELECT m.n_docs, m.avg_dl, qt.tok, qt.lex, "
+            "       COUNT(s.body_fts) FILTER (WHERE s.body_fts @@ qt.tsq)::double precision AS df "
+            "FROM meta m "
+            "CROSS JOIN q_terms qt "
+            "LEFT JOIN sample s ON TRUE "
+            "GROUP BY m.n_docs, m.avg_dl, qt.tok, qt.lex;"
+        )
+
+    @staticmethod
+    def _compute_bm25_term_idfs(
+        df_rows: Sequence[Sequence[object]],
+        *,
+        n_docs: float,
+    ) -> tuple[list[str], list[float]]:
+        """Computes Lucene BM25 IDFs while retaining rare valid lexemes with df == 0 in sample."""
+        toks: list[str] = []
+        idfs: list[float] = []
+        for row in df_rows:
+            tok = str(row[2])
+            lex = row[3]
+            if not lex:
+                continue
+            df = float(str(row[4])) if row[4] is not None else 0.0
+            idf = max(0.0, math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)))
+            if idf > 0.0:
+                toks.append(tok)
+                idfs.append(idf)
+        return toks, idfs
 
     @staticmethod
     def _select_bm25_params(
@@ -277,37 +330,20 @@ class PGWholeDocLexicalChannel:
         principal = _make_principal(tenant_id, principal_scopes)
         with self._pool.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as conn:
             conn.execute("SET LOCAL statement_timeout = '30000';")
-            stat_row = conn.execute(
-                "SELECT COUNT(*)::double precision, "
-                "COALESCE(AVG(GREATEST(doc_len_tokens, 1)), 1.0)::double precision "
-                "FROM doc_documents_v3 WHERE domain_id = %s;",
-                (self._domain_id,),
-            ).fetchone()
-            n_docs = float(str(stat_row[0])) if stat_row and stat_row[0] is not None else 0.0
+            stat_rows = conn.execute(
+                self.build_stats_sql(),
+                (self._domain_id, self._stats_sample_cap, terms),
+            ).fetchall()
+            if not stat_rows:
+                return []
+            n_docs = float(str(stat_rows[0][0])) if stat_rows[0][0] is not None else 0.0
             if n_docs <= 0.0:
                 return []
             avg_dl = max(
-                float(str(stat_row[1])) if stat_row and stat_row[1] is not None else 1.0,
+                float(str(stat_rows[0][1])) if stat_rows[0][1] is not None else 1.0,
                 1.0,
             )
-            df_rows = conn.execute(
-                "SELECT t.tok, COUNT(d.doc_id)::double precision AS df "
-                "FROM unnest(%s::text[]) AS t(tok) "
-                "LEFT JOIN doc_documents_v3 d "
-                "  ON d.domain_id = %s AND d.body_fts @@ to_tsquery('english', t.tok) "
-                "GROUP BY t.tok;",
-                (terms, self._domain_id),
-            ).fetchall()
-            toks: list[str] = []
-            idfs: list[float] = []
-            for tok, df_val in df_rows:
-                df = float(str(df_val)) if df_val is not None else 0.0
-                if df <= 0.0:
-                    continue
-                idf = max(0.0, math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)))
-                if idf > 0.0:
-                    toks.append(str(tok))
-                    idfs.append(idf)
+            toks, idfs = self._compute_bm25_term_idfs(stat_rows, n_docs=n_docs)
             if not toks:
                 return []
             k1, b = self._select_bm25_params(
