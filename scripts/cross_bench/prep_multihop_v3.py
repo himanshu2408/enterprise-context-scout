@@ -225,10 +225,10 @@ def _load_mh_questions(split_path: Path) -> list[dict[str, Any]]:
         for ev in ev_list:
             ev_url = str(ev.get("url") or "").strip()
             ev_title = str(ev.get("title") or "").strip()
-            did = url_to_did.get(ev_url) or title_to_did.get(ev_title)
-            if did and did not in seen_g:
-                seen_g.add(did)
-                gold_ids.append(did)
+            ev_did = url_to_did.get(ev_url) or title_to_did.get(ev_title)
+            if ev_did and ev_did not in seen_g:
+                seen_g.add(ev_did)
+                gold_ids.append(ev_did)
         qtype = str(item.get("question_type") or "unknown")
         by_id[qid] = {
             "question_id": qid,

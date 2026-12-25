@@ -175,17 +175,21 @@ def prep_bright(limit_queries: int = 0) -> dict[str, Any]:
             1 for e in examples for g in (e.get("gold_ids") or []) if str(g) not in doc_id_set
         )
         n_q = len(ndcg10)
-        stats = {
+        ndcg10_val = round(mean_or_none(ndcg10) or 0.0, 6)
+        r10_val = round(mean_or_none(r10) or 0.0, 6)
+        r100_val = round(mean_or_none(r100) or 0.0, 6)
+        mrr_val = round(mean_or_none(mrrs) or 0.0, 6)
+        stats: dict[str, Any] = {
             "domain": domain,
             "num_docs": len(docs),
             "num_queries": len(examples),
             "gold_bearing_queries": n_q,
             "missing_gold_ids_in_docs": missing_gold,
             "data_corrections_matching_domain": corr_hits,
-            "bm25s_ndcg_at_10": round(mean_or_none(ndcg10) or 0.0, 6),
-            "bm25s_recall_at_10": round(mean_or_none(r10) or 0.0, 6),
-            "bm25s_recall_at_100": round(mean_or_none(r100) or 0.0, 6),
-            "bm25s_mrr": round(mean_or_none(mrrs) or 0.0, 6),
+            "bm25s_ndcg_at_10": ndcg10_val,
+            "bm25s_recall_at_10": r10_val,
+            "bm25s_recall_at_100": r100_val,
+            "bm25s_mrr": mrr_val,
             "bm25s_any_hit_at_10": wilson_summary(hit10_k, n_q),
             "bm25s_any_hit_at_100": wilson_summary(hit100_k, n_q),
             "elapsed_s": round(time.monotonic() - t0, 2),
@@ -197,9 +201,9 @@ def prep_bright(limit_queries: int = 0) -> dict[str, Any]:
         }
         print(
             f"[BRIGHT:{domain}] docs={len(docs)} q={len(examples)} "
-            f"BM25s nDCG@10={stats['bm25s_ndcg_at_10'] * 100:.2f} "
-            f"R@10={stats['bm25s_recall_at_10'] * 100:.2f}% "
-            f"R@100={stats['bm25s_recall_at_100'] * 100:.2f}% ({stats['elapsed_s']}s)"
+            f"BM25s nDCG@10={ndcg10_val * 100:.2f} "
+            f"R@10={r10_val * 100:.2f}% "
+            f"R@100={r100_val * 100:.2f}% ({stats['elapsed_s']}s)"
         )
         results[domain] = stats
 
@@ -230,7 +234,10 @@ def _wiki_api_get(params: dict[str, str], retries: int = 3) -> dict[str, Any]:
     for attempt in range(retries):
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw_json = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(raw_json, dict):
+                    raise RuntimeError("Wikipedia API returned non-object JSON payload")
+                return raw_json
         except Exception as exc:
             last_exc = exc
             time.sleep(1.5 * (attempt + 1))
@@ -279,7 +286,7 @@ def _fetch_wiki_titles(
             except Exception as exc:
                 print(f"[FRAMES:wiki] Batch {start} failed: {exc}")
                 for t in batch:
-                    rec = {
+                    rec: dict[str, Any] = {
                         "requested_title": t,
                         "title": t,
                         "content": "",
