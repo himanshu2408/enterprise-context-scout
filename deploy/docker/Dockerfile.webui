@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG NODE_BUILDER_IMAGE=node:22-bookworm-slim
+ARG NODE_BUILDER_IMAGE=node:22-trixie-slim
 ARG NGINX_RUNTIME_IMAGE=nginxinc/nginx-unprivileged:1.27-alpine
 
 FROM ${NODE_BUILDER_IMAGE} AS builder

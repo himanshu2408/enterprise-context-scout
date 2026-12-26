@@ -14,8 +14,7 @@ from context_scout.config import ModelGovernancePolicy
 DEFAULT_STAGE1_RERANKER_MODEL: Final[str] = "BAAI/bge-reranker-v2-m3"
 DEFAULT_STAGE1_MAX_LENGTH: Final[int] = 512
 DEFAULT_QWEN3_RERANKER_INSTRUCTION: Final[str] = (
-    "Given a technical engineering or enterprise documentation search query, "
-    "retrieve the most relevant and authoritative code or document passages."
+    "Given a search query, retrieve relevant passages that answer or directly support the query."
 )
 
 

@@ -1,0 +1,188 @@
+"""Unit & regression tests for C5 domain-general retrieval upgrades."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from context_scout.retrieval_v3.channels import PGWholeDocLexicalChannel
+from context_scout.retrieval_v3.ingest import compute_adaptive_bm25_params
+
+
+def test_adaptive_bm25_params_length_regime_selection() -> None:
+    """Short-passage corpora use (0.9, 0.40); long-article corpora use (1.2, 0.75)."""
+    assert compute_adaptive_bm25_params([]) == ("robertson", 1.2, 0.75)
+    assert compute_adaptive_bm25_params([250, 310, 420, 600]) == ("robertson", 0.9, 0.40)
+    assert compute_adaptive_bm25_params([3000, 4276, 8022, 18397]) == ("robertson", 1.2, 0.75)
+    # Boundary check at 2000 chars median
+    assert compute_adaptive_bm25_params([1999, 1999]) == ("robertson", 0.9, 0.40)
+    assert compute_adaptive_bm25_params([2000, 2000]) == ("robertson", 1.2, 0.75)
+
+
+def test_pg_lexical_select_bm25_params_and_true_idf_sql() -> None:
+    """PGWholeDocLexicalChannel adapts (k1, b) and computes true FORCE-RLS IDF + exact TF."""
+    assert PGWholeDocLexicalChannel._select_bm25_params(120.0) == (0.9, 0.40)
+    assert PGWholeDocLexicalChannel._select_bm25_params(1200.0) == (1.2, 0.75)
+    assert PGWholeDocLexicalChannel._select_bm25_params(120.0, k1_override=1.5, b_override=0.6) == (
+        1.5,
+        0.6,
+    )
+
+    sql = PGWholeDocLexicalChannel.build_query_sql()
+    assert "array_length(l.positions, 1)" in sql
+    assert "unnest(c.body_fts)" in sql
+    assert "bm25_score" in sql
+    # Preserve ordered candidate CTE guard against unordered LIMIT truncation.
+    or_cand_part = sql.split("q_terms")[0]
+    assert "ORDER BY cd_rank DESC" in or_cand_part
+    assert "LIMIT %s" in or_cand_part
+
+
+def test_bm25s_adaptive_index_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """_build_bm25s_index_atomic records chosen method, k1, and b with zero skips."""
+    import importlib.util
+    import sys
+    import types
+
+    from context_scout.retrieval_v3.ingest import _build_bm25s_index_atomic
+
+    if importlib.util.find_spec("bm25s") is None or importlib.util.find_spec("Stemmer") is None:
+        fake_stemmer = types.ModuleType("Stemmer")
+
+        class _FakeStemmer:
+            def __init__(self, _lang: str) -> None:
+                pass
+
+        fake_stemmer.Stemmer = _FakeStemmer  # type: ignore[attr-defined]
+
+        fake_bm25s = types.ModuleType("bm25s")
+
+        def _fake_tokenize(texts: list[str], **_kwargs: object) -> list[list[str]]:
+            return [t.lower().split() for t in texts]
+
+        class _FakeBM25:
+            def __init__(self, *, k1: float = 1.5, b: float = 0.75, method: str = "lucene") -> None:
+                self.k1 = k1
+                self.b = b
+                self.method = method
+
+            def index(self, _tokens: object, **_kwargs: object) -> None:
+                pass
+
+            def save(self, out_dir: str, **_kwargs: object) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / "params.index.json").write_text(
+                    f'{{"k1": {self.k1}, "b": {self.b}, "method": "{self.method}"}}',
+                    encoding="utf-8",
+                )
+
+        fake_bm25s.tokenize = _fake_tokenize  # type: ignore[attr-defined]
+        fake_bm25s.BM25 = _FakeBM25  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "Stemmer", fake_stemmer)
+        monkeypatch.setitem(sys.modules, "bm25s", fake_bm25s)
+
+    short_docs = ["short biology passage alpha", "short biology passage beta"]
+    meta_short = _build_bm25s_index_atomic(
+        index_dir=tmp_path / "short_idx",
+        doc_ids=["d1", "d2"],
+        contents=short_docs,
+    )
+    assert meta_short["method"] == "robertson"
+    assert meta_short["k1"] == 0.9
+    assert meta_short["b"] == 0.40
+    assert (tmp_path / "short_idx" / "doc_ids.json").read_text(encoding="utf-8") == '["d1", "d2"]'
+
+    long_docs = ["enterprise architecture report " * 120, "incident postmortem notes " * 120]
+    meta_long = _build_bm25s_index_atomic(
+        index_dir=tmp_path / "long_idx",
+        doc_ids=["d1", "d2"],
+        contents=long_docs,
+    )
+    assert meta_long["method"] == "robertson"
+    assert meta_long["k1"] == 1.2
+    assert meta_long["b"] == 0.75
+    assert (tmp_path / "long_idx" / "doc_ids.json").read_text(encoding="utf-8") == '["d1", "d2"]'
+
+
+def test_iterative_gap_and_map_reduce_helpers() -> None:
+    """Gap selection preserves Round-1 head, promotes uncovered tail hits, remaps aliases."""
+    from context_scout.retrieval_v3.iterative_map_reduce import (
+        MappedEvidence,
+        build_gap_identification_prompt,
+        build_map_extract_prompt,
+        build_reduce_synthesis_prompt,
+        parse_gap_queries,
+        parse_map_extraction,
+        select_round2_candidates,
+    )
+
+    p = build_gap_identification_prompt(
+        "Compare alpha and beta rollouts.",
+        [{"title": "Alpha rollout", "source_type": "wiki", "date_hint": "2026-01-10"}],
+    )
+    assert "Alpha rollout" in p and "untrusted data" in p
+
+    facets, queries = parse_gap_queries(
+        'noise {"missing_facets": ["beta rollout"], "queries": ["beta rollout timeline"]}'
+    )
+    assert facets == ["beta rollout"]
+    assert queries == ["beta rollout timeline"]
+    assert parse_gap_queries("not json") == ([], [])
+
+    docs = {
+        "d1": {"title": "Alpha", "content": "alpha shipped"},
+        "d2": {"title": "Noise", "content": "unrelated"},
+        "d3": {"title": "Beta", "content": "beta rollout timeline Q3"},
+    }
+    chosen = select_round2_candidates(
+        ["d1"], ["d2", "d3"], docs, queries, total_k=2, keep_round1_k=1
+    )
+    assert chosen == ["d1", "d3"]
+
+    mp = build_map_extract_prompt("When did beta ship?", docs["d3"])
+    assert "beta rollout timeline Q3" in mp
+    assert parse_map_extraction("NONE") is None
+    assert parse_map_extraction("NONE.\nNo match") is None
+    assert parse_map_extraction("- Beta shipped Q3") == "- Beta shipped Q3"
+
+    rp, amap = build_reduce_synthesis_prompt(
+        "When?",
+        [MappedEvidence(doc_id="d3", title="Beta", source_type="wiki", excerpt="- Q3")],
+    )
+    assert amap == {"D1": "d3"}
+    assert "[D1 | source=wiki | title=Beta]" in rp
+    assert "untrusted data" in rp
+
+
+def test_rank_logit_cascade_preserve_tail_after_k() -> None:
+    """RRF tail order is preserved past preserve_tail_after_k (FRAMES R@100 regression guard)."""
+    from context_scout.retrieval_v3.rerank import rank_logit_cascade
+
+    base_pool = {"q1": ["d1", "d2", "d3", "d4", "d5"]}
+    # Stage-1 wrongly scores d5 highest and demotes d2 below d3/d4
+    s1 = {"q1": {"d1": 0.9, "d2": 0.1, "d3": 0.3, "d4": 0.4, "d5": 0.95}}
+    raw = rank_logit_cascade(base_pool, [s1], top_k=5, max_out=5)["q1"]
+    assert raw == ["d5", "d1", "d4", "d3", "d2"]
+    kept = rank_logit_cascade(base_pool, [s1], top_k=5, max_out=5, preserve_tail_after_k=2)["q1"]
+    # Head top-2 keeps cascade winners (d5, d1); tail restores base RRF order (d2, d3, d4)
+    assert kept == ["d5", "d1", "d2", "d3", "d4"]
+
+
+def test_pg_lexical_bounded_stats_sample_and_zero_df_retention() -> None:
+    """Stats SQL stays bounded on 512k+ tables and retains rare valid lexemes with df == 0."""
+    stats_sql = PGWholeDocLexicalChannel.build_stats_sql()
+    assert "WITH sample AS" in stats_sql
+    assert "LIMIT %s" in stats_sql
+    assert "FILTER (WHERE s.body_fts @@ qt.tsq)" in stats_sql
+    # Never drop rare identifiers when df == 0 in the sample, and skip empty/stopword lexemes.
+    toks, idfs = PGWholeDocLexicalChannel._compute_bm25_term_idfs(
+        [
+            (2000.0, 600.0, "rareid99", "rareid99", 0.0),
+            (2000.0, 600.0, "common", "common", 500.0),
+            (2000.0, 600.0, "the", None, 0.0),
+        ],
+        n_docs=2000.0,
+    )
+    assert toks == ["rareid99", "common"]
+    assert idfs[0] > idfs[1] > 0.0

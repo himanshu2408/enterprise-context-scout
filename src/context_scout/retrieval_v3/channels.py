@@ -181,7 +181,7 @@ class DenseChunkChannel:
 
 
 class PGWholeDocLexicalChannel:
-    """PG17 FORCE-RLS whole-doc lexical channel using rare-term/IDF-weighted OR + length norm."""
+    """PG17 FORCE-RLS whole-doc lexical channel using true corpus IDF + exact-TF BM25."""
 
     def __init__(
         self,
@@ -189,35 +189,115 @@ class PGWholeDocLexicalChannel:
         rls_pool: RLSConnectionManager,
         domain_id: str,
         candidate_cap: int = 1500,
+        stats_sample_cap: int = 2000,
+        k1: float | None = None,
+        b: float | None = None,
     ) -> None:
         self._pool = rls_pool
         self._domain_id = domain_id
         self._candidate_cap = max(300, int(candidate_cap))
+        self._stats_sample_cap = max(100, int(stats_sample_cap))
+        self._k1_override = k1
+        self._b_override = b
+
+    @staticmethod
+    def build_stats_sql() -> str:
+        """Builds bounded FORCE-RLS corpus stats + per-term df SQL (safe on 512k+ tables).
+
+        Reads at most `stats_sample_cap` visible rows so large domains never hit
+        statement timeouts; small domains (<= cap) read 100% of rows exactly.
+        """
+        return (
+            "WITH sample AS ("
+            "  SELECT doc_len_tokens, body_fts "
+            "  FROM doc_documents_v3 "
+            "  WHERE domain_id = %s "
+            "  LIMIT %s"
+            "), meta AS ("
+            "  SELECT COUNT(*)::double precision AS n_docs, "
+            "         COALESCE(AVG(GREATEST(doc_len_tokens, 1)), 1.0)::double precision AS avg_dl "
+            "  FROM sample"
+            "), q_terms AS ("
+            "  SELECT t.tok, to_tsquery('english', t.tok) AS tsq, "
+            "         (SELECT lexeme FROM unnest(to_tsvector('english', t.tok)) LIMIT 1) AS lex "
+            "  FROM unnest(%s::text[]) AS t(tok)"
+            ") "
+            "SELECT m.n_docs, m.avg_dl, qt.tok, qt.lex, "
+            "       COUNT(s.body_fts) FILTER (WHERE s.body_fts @@ qt.tsq)::double precision AS df "
+            "FROM meta m "
+            "CROSS JOIN q_terms qt "
+            "LEFT JOIN sample s ON TRUE "
+            "GROUP BY m.n_docs, m.avg_dl, qt.tok, qt.lex;"
+        )
+
+    @staticmethod
+    def _compute_bm25_term_idfs(
+        df_rows: Sequence[Sequence[object]],
+        *,
+        n_docs: float,
+    ) -> tuple[list[str], list[float]]:
+        """Computes Lucene BM25 IDFs while retaining rare valid lexemes with df == 0 in sample."""
+        toks: list[str] = []
+        idfs: list[float] = []
+        for row in df_rows:
+            tok = str(row[2])
+            lex = row[3]
+            if not lex:
+                continue
+            df = float(str(row[4])) if row[4] is not None else 0.0
+            idf = max(0.0, math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)))
+            if idf > 0.0:
+                toks.append(tok)
+                idfs.append(idf)
+        return toks, idfs
+
+    @staticmethod
+    def _select_bm25_params(
+        avg_dl_tokens: float,
+        *,
+        k1_override: float | None = None,
+        b_override: float | None = None,
+    ) -> tuple[float, float]:
+        # Short-passage corpora (avg < ~400 tokens) benefit from softer length norm.
+        default_k1, default_b = (0.9, 0.40) if avg_dl_tokens < 400.0 else (1.2, 0.75)
+        return (
+            float(k1_override) if k1_override is not None else default_k1,
+            float(b_override) if b_override is not None else default_b,
+        )
 
     @staticmethod
     def build_query_sql() -> str:
-        """Builds OR-mode tsquery SQL ordered before LIMIT with rare-term & length norm."""
+        """Builds ordered OR-mode tsquery candidate CTE + true-IDF exact-TF BM25 scoring.
+
+        Ordering inside `or_cand` prevents unordered candidate truncation on large corpora;
+        corpus stats (`N`, `avgdl`) and `df` are computed strictly inside the caller's
+        FORCE-RLS transaction so zero cross-tenant statistics ever leak.
+        """
         return (
             "WITH or_cand AS ("
-            "  SELECT doc_id, source_type, body_fts, GREATEST(doc_len_tokens, 32) AS dlen, "
-            "         ts_rank_cd(body_fts, to_tsquery('english', %s), 32) AS cd_rank "
+            "  SELECT doc_id, source_type, body_fts, GREATEST(doc_len_tokens, 1)::double precision "
+            "         AS dlen, ts_rank_cd(body_fts, to_tsquery('english', %s), 32) AS cd_rank "
             "  FROM doc_documents_v3 "
             "  WHERE domain_id = %s "
             "    AND body_fts @@ to_tsquery('english', %s) "
             "  ORDER BY cd_rank DESC, doc_id ASC "
             "  LIMIT %s"
+            "), q_terms AS ("
+            "  SELECT tok, idf, "
+            "         (SELECT lexeme FROM unnest(to_tsvector('english', tok)) LIMIT 1) AS lex "
+            "  FROM unnest(%s::text[], %s::double precision[]) AS t(tok, idf) "
+            "  WHERE idf > 0.0"
             "), term_scores AS ("
-            "  SELECT c.doc_id, c.source_type, c.cd_rank, c.dlen, "
-            "         COALESCE(SUM(t.w * ts_rank(c.body_fts, "
-            "to_tsquery('english', t.tok), 1)), 0.0) AS idf_sum "
+            "  SELECT c.doc_id, c.source_type, "
+            "         SUM(qt.idf * ((array_length(l.positions, 1)::double precision * (%s + 1.0)) "
+            "             / (array_length(l.positions, 1)::double precision "
+            "                + %s * (1.0 - %s + %s * (c.dlen / %s))))) AS bm25_score "
             "  FROM or_cand c "
-            "  LEFT JOIN unnest(%s::text[], %s::double precision[]) AS t(tok, w) "
-            "    ON c.body_fts @@ to_tsquery('english', t.tok) "
-            "  GROUP BY c.doc_id, c.source_type, c.cd_rank, c.dlen"
+            "  CROSS JOIN LATERAL unnest(c.body_fts) AS l "
+            "  JOIN q_terms qt ON l.lexeme = qt.lex "
+            "  GROUP BY c.doc_id, c.source_type"
             ") "
-            "SELECT doc_id, source_type, "
-            "       ((idf_sum + 0.35 * cd_rank) / "
-            "(1.0 + 0.0005 * GREATEST(dlen - 400, 0))) AS score "
+            "SELECT doc_id, source_type, bm25_score AS score "
             "FROM term_scores "
             "ORDER BY score DESC, doc_id ASC "
             "LIMIT %s;"
@@ -225,7 +305,7 @@ class PGWholeDocLexicalChannel:
 
     @staticmethod
     def _estimate_term_weights(terms: Sequence[str]) -> list[float]:
-        # Higher prior weight on longer / digit-bearing / rare identifier tokens when stats absent
+        # Kept as fallback helper when caller queries unit-test paths without corpus stats.
         weights: list[float] = []
         for t in terms:
             w = 1.0 + min(len(t), 16) * 0.12
@@ -246,11 +326,31 @@ class PGWholeDocLexicalChannel:
         if not terms:
             return []
         or_expr = " | ".join(terms)
-        weights = self._estimate_term_weights(terms)
         sql = self.build_query_sql()
         principal = _make_principal(tenant_id, principal_scopes)
         with self._pool.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as conn:
             conn.execute("SET LOCAL statement_timeout = '30000';")
+            stat_rows = conn.execute(
+                self.build_stats_sql(),
+                (self._domain_id, self._stats_sample_cap, terms),
+            ).fetchall()
+            if not stat_rows:
+                return []
+            n_docs = float(str(stat_rows[0][0])) if stat_rows[0][0] is not None else 0.0
+            if n_docs <= 0.0:
+                return []
+            avg_dl = max(
+                float(str(stat_rows[0][1])) if stat_rows[0][1] is not None else 1.0,
+                1.0,
+            )
+            toks, idfs = self._compute_bm25_term_idfs(stat_rows, n_docs=n_docs)
+            if not toks:
+                return []
+            k1, b = self._select_bm25_params(
+                avg_dl,
+                k1_override=self._k1_override,
+                b_override=self._b_override,
+            )
             rows = conn.execute(
                 sql,
                 (
@@ -258,8 +358,13 @@ class PGWholeDocLexicalChannel:
                     self._domain_id,
                     or_expr,
                     self._candidate_cap,
-                    terms,
-                    weights,
+                    toks,
+                    idfs,
+                    k1,
+                    k1,
+                    b,
+                    b,
+                    avg_dl,
                     top_k,
                 ),
             ).fetchall()
