@@ -1,10 +1,19 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TokenSavingsMeter } from "../components/TokenSavingsMeter";
-import { TEST_ROI_METRICS, TEST_TOKEN_SAVINGS } from "./fixtures";
+import {
+  installMockApiFetch,
+  TEST_ROI_METRICS,
+  TEST_TOKEN_SAVINGS,
+} from "./fixtures";
+
+beforeEach(() => {
+  installMockApiFetch();
+});
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 describe("TokenSavingsMeter", () => {
@@ -21,7 +30,7 @@ describe("TokenSavingsMeter", () => {
       screen.queryByTestId("frontier-savings-ratio")
     ).not.toBeInTheDocument();
     expect(screen.getByTestId("telemetry-source-badge")).toHaveTextContent(
-      "PG17 Live Ledger"
+      "Local Usage Ledger"
     );
     expect(screen.getByTestId("cumulative-roi-card")).toHaveTextContent(
       "249 queries"
@@ -31,7 +40,7 @@ describe("TokenSavingsMeter", () => {
     );
   });
 
-  it("renders exact live query token savings breakdown and 2026-12-11 verified rates", () => {
+  it("renders exact live query token savings breakdown and 2026-12-26 governed rates", async () => {
     const { container } = render(
       <TokenSavingsMeter
         currentQuerySavings={TEST_TOKEN_SAVINGS}
@@ -55,18 +64,20 @@ describe("TokenSavingsMeter", () => {
     expect(container.querySelector(".progress-bar-fill")).toHaveStyle({
       width: "90.95%",
     });
-    expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
-      "Gemini 4 Argon"
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
+        "Gemini 4 Carbon"
+      );
+    });
     expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
       "Claude Opus 5.5"
     );
     expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
-      "GPT-6 Astra"
+      "GPT-6.3 Astra"
     );
   });
 
-  it("supports collapsed strip mode and toggles Frontier Rates drawer cleanly", () => {
+  it("supports collapsed strip mode and toggles Frontier Rates drawer cleanly", async () => {
     render(
       <TokenSavingsMeter
         currentQuerySavings={TEST_TOKEN_SAVINGS}
@@ -82,10 +93,14 @@ describe("TokenSavingsMeter", () => {
     fireEvent.click(screen.getByTestId("toggle-telemetry-strip-btn"));
     const drawer = screen.getByTestId("frontier-rates-drawer");
     expect(drawer).toBeInTheDocument();
-    expect(drawer).toHaveTextContent("Gemini 3.8 Flash");
+    await waitFor(() => {
+      expect(drawer).toHaveTextContent("Gemini 3.8 Flash");
+    });
     expect(drawer).toHaveTextContent("Claude Sonnet 5.5");
-    expect(drawer).toHaveTextContent("GPT-5.6 Sol");
-    expect(drawer).not.toHaveTextContent("Gemini 4 Hydrogen");
+    expect(drawer).toHaveTextContent("GPT-6.2 Sol");
+    expect(drawer).toHaveTextContent("Gemini 4 Hydrogen");
+    expect(drawer).not.toHaveTextContent("Gemini 4 Argon");
+    expect(drawer).not.toHaveTextContent("GPT-5.6 Sol");
 
     fireEvent.click(screen.getByTestId("toggle-telemetry-strip-btn"));
     expect(

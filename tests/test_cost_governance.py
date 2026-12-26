@@ -65,40 +65,39 @@ def principal_b() -> PrincipalContext:
     )
 
 
-def test_october_2026_pricing_table(estimator: PaidComputeCostEstimator) -> None:
-    """Verifies live October 2026 rates for all 5 frontier/local models."""
-    # Gemini 4 Argon
-    p_argon = estimator.get_pricing_record("gemini-4-argon")
-    assert p_argon.input_usd_per_1m_low == 2.00
-    assert p_argon.input_usd_per_1m_expected == 3.00
-    assert p_argon.input_usd_per_1m_high == 4.00
-    assert p_argon.output_usd_per_1m_low == 10.00
-    assert p_argon.output_usd_per_1m_expected == 15.00
-    assert p_argon.output_usd_per_1m_high == 20.00
-    assert p_argon.is_zero_cost is False
+def test_verified_2026_12_26_pricing_table(estimator: PaidComputeCostEstimator) -> None:
+    """Verifies governed 2026-12-26 live API rates for frontier and local $0 models."""
+    # Gemini 4 Carbon
+    p_carbon = estimator.get_pricing_record("gemini-4-carbon")
+    assert p_carbon.input_usd_per_1m_expected == 4.00
+    assert p_carbon.output_usd_per_1m_expected == 20.00
+    assert p_carbon.is_zero_cost is False
 
     # Claude Opus 5.5
-    p_opus = estimator.get_pricing_record("claude-opus-5.5")
-    assert p_opus.input_usd_per_1m_low == 10.00
-    assert p_opus.input_usd_per_1m_expected == 15.00
-    assert p_opus.input_usd_per_1m_high == 20.00
-    assert p_opus.output_usd_per_1m_low == 50.00
-    assert p_opus.output_usd_per_1m_expected == 75.00
-    assert p_opus.output_usd_per_1m_high == 90.00
+    p_opus = estimator.get_pricing_record("claude-opus-5-5")
+    assert p_opus.input_usd_per_1m_expected == 4.00
+    assert p_opus.output_usd_per_1m_expected == 20.00
 
-    # GPT-5.6 Sol
-    p_sol = estimator.get_pricing_record("gpt-5.6-sol")
-    assert p_sol.input_usd_per_1m_low == 2.00
-    assert p_sol.input_usd_per_1m_expected == 2.50
+    # Claude Sonnet 5.5
+    p_sonnet = estimator.get_pricing_record("claude-sonnet-5-5")
+    assert p_sonnet.input_usd_per_1m_expected == 2.00
+    assert p_sonnet.output_usd_per_1m_expected == 10.00
+
+    # GPT-6.2 Sol & GPT-6.3 Astra
+    p_sol = estimator.get_pricing_record("gpt-6.2-sol")
+    assert p_sol.input_usd_per_1m_expected == 2.00
     assert p_sol.output_usd_per_1m_expected == 10.00
+    p_astra = estimator.get_pricing_record("gpt-6.3-astra")
+    assert p_astra.input_usd_per_1m_expected == 8.00
+    assert p_astra.output_usd_per_1m_expected == 40.00
 
-    # Gemini 3.8 Flash
+    # Gemini 3.8 Flash (intro rate through 2026-12-31)
     p_flash = estimator.get_pricing_record("gemini-3.8-flash")
     assert p_flash.input_usd_per_1m_low == 0.75
-    assert p_flash.input_usd_per_1m_expected == 1.00
+    assert p_flash.input_usd_per_1m_expected == 0.75
     assert p_flash.input_usd_per_1m_high == 1.50
     assert p_flash.output_usd_per_1m_low == 3.75
-    assert p_flash.output_usd_per_1m_expected == 5.00
+    assert p_flash.output_usd_per_1m_expected == 3.75
     assert p_flash.output_usd_per_1m_high == 7.50
 
     # Gemma 4 26B MoE (Zero Cost)
@@ -112,7 +111,7 @@ def test_cost_estimate_calculation_ranges(estimator: PaidComputeCostEstimator) -
     """Asserts Cost_low <= Cost_expected <= Cost_high for paid models, and 0 for Gemma."""
     # Paid model
     report = estimator.calculate_cost_estimate(
-        model_id="gemini-4-argon",
+        model_id="gemini-4-carbon",
         estimated_input_tokens=10_000,
         max_output_tokens=4096,
     )
@@ -122,7 +121,7 @@ def test_cost_estimate_calculation_ranges(estimator: PaidComputeCostEstimator) -
     assert report.cost_expected_usd <= report.cost_high_usd
     summary = report.formatted_summary()
     assert "Paid Compute Pre-Execution Cost Estimate" in summary
-    assert "gemini-4-argon" in summary
+    assert "gemini-4-carbon" in summary
 
     # Zero cost model
     gemma_report = estimator.calculate_cost_estimate(
@@ -355,10 +354,11 @@ def test_single_source_yaml_pricing_includes_gemini4_hydrogen_neon_carbon(
         "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-3.8-flash",
-        "gemini-4-argon",
-        "claude-sonnet-5.5",
-        "claude-opus-5.5",
-        "gpt-5.6-sol",
+        "gemini-3.1-pro-preview",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
     ):
         assert model_id in yaml_models, f"Missing {model_id} in config/model_pricing.yaml"
         rec = estimator.get_pricing_record(model_id)
@@ -387,7 +387,7 @@ def test_single_source_yaml_pricing_includes_gemini4_hydrogen_neon_carbon(
         "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-3.8-flash",
-        "gemini-4-argon",
+        "gemini-3.1-pro-preview",
     ):
         assert policy_on.validate_cloud_egress(model_id) == model_id
 

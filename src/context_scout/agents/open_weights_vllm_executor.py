@@ -126,7 +126,9 @@ class OpenWeightsVLLMExecutor:
         validated_model = self.policy.validate_local_model_id(model_id)
         self._runtime_backend: RuntimeBackendKind = runtime_backend
         self.endpoint_url = ModelArchitectureAdapter.normalize_v1_base_url(endpoint_url)
-        self.api_key = api_key or os.environ.get("SCOUT_VLLM_API_KEY")
+        from context_scout.config import ScoutSettings
+
+        self.api_key = api_key or ScoutSettings().vllm_api_key
         self.timeout_seconds = float(timeout_seconds)
         self.architecture = architecture_adapter or ModelArchitectureAdapter(
             validated_model,

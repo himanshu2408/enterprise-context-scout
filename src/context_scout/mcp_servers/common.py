@@ -119,7 +119,6 @@ def bound_payload_dict(
         "symbols",
         "hits",
         "issues",
-        "equations",
         "tables",
         "comparison",
         "snapshots",

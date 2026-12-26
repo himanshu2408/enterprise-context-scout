@@ -142,7 +142,7 @@ def test_model_governance_cloud_egress_default_and_mutation_proof() -> None:
     default_policy = ModelGovernancePolicy.default()
     assert default_policy.allow_external_cloud_egress is False
 
-    for handoff_id in ("gemini-3.8-flash", "gemini-4-argon", "claude-sonnet-5.5", "gpt-5.6-sol"):
+    for handoff_id in ("gemini-3.8-flash", "gemini-4-carbon", "claude-sonnet-5-5", "gpt-6.2-sol"):
         with pytest.raises(ValueError, match="allow_external_cloud_egress=False"):
             default_policy.validate_cloud_egress(handoff_id)
 
@@ -152,7 +152,7 @@ def test_model_governance_cloud_egress_default_and_mutation_proof() -> None:
     # Mutation proof: enabling allow_external_cloud_egress unlocks registered handoff models only
     enabled_policy = ModelGovernancePolicy(allow_external_cloud_egress=True)
     assert enabled_policy.validate_cloud_egress("gemini-3.8-flash") == "gemini-3.8-flash"
-    assert enabled_policy.validate_cloud_egress("claude-sonnet-5.5") == "claude-sonnet-5.5"
+    assert enabled_policy.validate_cloud_egress("claude-sonnet-5-5") == "claude-sonnet-5-5"
     with pytest.raises(ValueError, match="Prohibited or retired model ID"):
         enabled_policy.validate_cloud_egress("gemini-2.5-pro")
 
@@ -375,7 +375,7 @@ def test_runner_markdown_report_uses_dynamic_configured_models() -> None:
     """Verifies generate_markdown_report reflects configured primary/frontier models dynamically."""
     custom_settings = ScoutSettings(
         primary_model_id="Qwen/Qwen3-Coder-30B-A3B",
-        frontier_model_id="claude-sonnet-5.5",
+        frontier_model_id="claude-sonnet-5-5",
         allow_external_cloud_egress=True,
     )
     harness = EvaluationHarness(settings=custom_settings, force_in_memory=True)
@@ -442,8 +442,8 @@ def test_runner_markdown_report_uses_dynamic_configured_models() -> None:
     md = generate_markdown_report(result, harness)
     assert "Qwen/Qwen3-Coder-30B-A3B" in md
     assert "$0.00 / 1M input" in md
-    assert "claude-sonnet-5.5" in md
-    assert "$3.00 / 1M input" in md
+    assert "claude-sonnet-5-5" in md
+    assert "$2.00 / 1M input" in md
     assert "gemini-3.8-flash" not in md
     assert "gemini-4-argon" not in md
 
@@ -571,7 +571,7 @@ def test_ecs_217_runner_defaults_to_gemini4_hydrogen_and_otel_1_45_2() -> None:
     )
     md = generate_markdown_report(result, harness)
     assert "gemini-4-hydrogen" in md
-    assert "$0.75 / 1M input, $3.75 / 1M output" in md
+    assert "$1.50 / 1M input, $7.50 / 1M output" in md
     assert "opentelemetry-api>=1.45.2" in md
     assert "gen_ai.provider.name" in md
     assert "scout.pack.tokens" in md

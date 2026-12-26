@@ -140,7 +140,7 @@ def test_gemini_model_validation_gates() -> None:
 
     # 2. Frontier reasoning model accepted
     executor_frontier = GeminiImplementationExecutor(model_id=FRONTIER_REASONING_MODEL_ID)
-    assert executor_frontier.model_id == "gemini-4-argon"
+    assert executor_frontier.model_id == "gemini-4-carbon"
 
     # 3. Approved BYO open-weights model accepted
     executor_byo = GeminiImplementationExecutor(model_id="Qwen/Qwen3-Coder-30B-A3B")
@@ -582,5 +582,5 @@ def test_keyless_vertex_handoff_reserves_budget_and_counts_thoughts_tokens(
     target_rate = estimator.get_pricing_record("gemini-4-hydrogen").input_usd_per_1m_expected
     frontier_rec = estimator.get_pricing_record(FRONTIER_REASONING_MODEL_ID)
     frontier_rate = frontier_rec.input_usd_per_1m_expected
-    assert target_rate == 0.75
+    assert target_rate == 1.50
     assert frontier_rate >= target_rate

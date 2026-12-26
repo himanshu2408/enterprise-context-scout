@@ -112,17 +112,24 @@ def create_code_repo_mcp_server(
         query: str,
         file_pattern: str | None = None,
         limit: int = 10,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Searches code_files under live PostgreSQL 17 RLS."""
 
         def _sync() -> dict[str, Any]:
+            target_domain_id = domain_id or default_domain_id
             validate_tool_call_arguments(
-                {"query": query, "file_pattern": file_pattern, "limit": limit}
+                {
+                    "query": query,
+                    "file_pattern": file_pattern,
+                    "limit": limit,
+                    "domain_id": target_domain_id,
+                }
             )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:search_code_trigram", principal
+                target_domain_id, "code_repo_mcp:search_code_trigram", principal
             )
 
             clamped_limit = min(max(1, limit), MAX_PAYLOAD_ITEMS)
@@ -148,7 +155,7 @@ def create_code_repo_mcp_server(
                     sql,
                     (
                         query,
-                        default_domain_id,
+                        target_domain_id,
                         clean_pattern,
                         clean_pattern,
                         query,
@@ -207,15 +214,19 @@ def create_code_repo_mcp_server(
     async def lookup_ast_symbol(
         symbol_name: str,
         limit: int = 5,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Resolves symbol in ast_symbols JOIN code_files under live PostgreSQL 17 RLS."""
 
         def _sync() -> dict[str, Any]:
-            validate_tool_call_arguments({"symbol_name": symbol_name, "limit": limit})
+            target_domain_id = domain_id or default_domain_id
+            validate_tool_call_arguments(
+                {"symbol_name": symbol_name, "limit": limit, "domain_id": target_domain_id}
+            )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:lookup_ast_symbol", principal
+                target_domain_id, "code_repo_mcp:lookup_ast_symbol", principal
             )
 
             clamped_limit = min(max(1, limit), MAX_PAYLOAD_ITEMS)
@@ -243,7 +254,7 @@ def create_code_repo_mcp_server(
                     sql,
                     (
                         clean_name,
-                        default_domain_id,
+                        target_domain_id,
                         clean_name,
                         wildcard_name,
                         clean_name,
@@ -288,15 +299,19 @@ def create_code_repo_mcp_server(
     )
     async def expand_ast_1hop_closure(
         symbol_name: str,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Expands 1-hop AST closure using ASTDependencyExpander and PostgresScoutGraphAdapter."""
 
         def _sync() -> dict[str, Any]:
-            validate_tool_call_arguments({"symbol_name": symbol_name})
+            target_domain_id = domain_id or default_domain_id
+            validate_tool_call_arguments(
+                {"symbol_name": symbol_name, "domain_id": target_domain_id}
+            )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:expand_ast_1hop_closure", principal
+                target_domain_id, "code_repo_mcp:expand_ast_1hop_closure", principal
             )
 
             clean_name = symbol_name.strip()
@@ -314,7 +329,7 @@ def create_code_repo_mcp_server(
                     ORDER BY (qualified_name = %s) DESC
                     LIMIT 1;
                     """,
-                    (default_domain_id, clean_name, wildcard_name, clean_name),
+                    (target_domain_id, clean_name, wildcard_name, clean_name),
                 ).fetchone()
 
                 if not row:
@@ -362,7 +377,7 @@ def create_code_repo_mcp_server(
                 focus_symbol=focus_record,
                 repo=graph_adapter,
                 principal=principal,
-                domain_id=default_domain_id,
+                domain_id=target_domain_id,
             )
 
             direct_callers: list[dict[str, Any]] = [
@@ -428,23 +443,27 @@ def create_code_repo_mcp_server(
         file_path: str,
         start_line: int,
         end_line: int,
-        repo_name: str = "enterprise-context-scout",
+        repo_name: str | None = None,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Slices verbatim code lines using DeterministicSlicer with bounds checks."""
 
         def _sync() -> dict[str, Any]:
+            target_domain_id = domain_id or default_domain_id
+            clean_repo = repo_name.strip() if repo_name and repo_name.strip() else None
             validate_tool_call_arguments(
                 {
                     "file_path": file_path,
                     "start_line": start_line,
                     "end_line": end_line,
-                    "repo_name": repo_name,
+                    "repo_name": clean_repo,
+                    "domain_id": target_domain_id,
                 }
             )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:slice_file_lines", principal
+                target_domain_id, "code_repo_mcp:slice_file_lines", principal
             )
 
             clean_path = _validate_clean_file_path(file_path)
@@ -457,27 +476,50 @@ def create_code_repo_mcp_server(
                 )
 
             with scoped_db_session(conn_mgr, principal) as conn:
-                row = conn.execute(
-                    """
-                    SELECT git_commit_sha, git_blob_sha, raw_content, line_count
-                    FROM code_files
-                    WHERE domain_id = %s
-                      AND repo_name = %s
-                      AND (file_path = %s OR file_path ILIKE %s ESCAPE '\\')
-                    LIMIT 1;
-                    """,
-                    (default_domain_id, repo_name, clean_path, like_pattern),
-                ).fetchone()
+                if clean_repo is not None:
+                    rows = conn.execute(
+                        """
+                        SELECT repo_name, git_commit_sha, git_blob_sha, raw_content, line_count
+                        FROM code_files
+                        WHERE domain_id = %s
+                          AND repo_name = %s
+                          AND (file_path = %s OR file_path ILIKE %s ESCAPE '\\')
+                        LIMIT 2;
+                        """,
+                        (target_domain_id, clean_repo, clean_path, like_pattern),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT repo_name, git_commit_sha, git_blob_sha, raw_content, line_count
+                        FROM code_files
+                        WHERE domain_id = %s
+                          AND (file_path = %s OR file_path ILIKE %s ESCAPE '\\')
+                        ORDER BY (file_path = %s) DESC, repo_name ASC
+                        LIMIT 5;
+                        """,
+                        (target_domain_id, clean_path, like_pattern, clean_path),
+                    ).fetchall()
 
-                if not row:
+                if not rows:
+                    repo_hint = f" in repo '{clean_repo}'" if clean_repo else ""
                     raise FileNotFoundError(
-                        f"File '{file_path}' not found in repo '{repo_name}' under RLS scopes"
+                        f"File '{file_path}' not found{repo_hint} under RLS scopes"
+                    )
+                distinct_repos = sorted({str(r[0]) for r in rows})
+                if clean_repo is None and len(distinct_repos) > 1:
+                    raise ValueError(
+                        f"Ambiguous file path '{file_path}' matches multiple visible repos "
+                        f"({', '.join(distinct_repos)}) in domain '{target_domain_id}'. "
+                        "Specify repo_name explicitly."
                     )
 
-                commit_sha = str(row[0])
-                blob_sha = str(row[1])
-                raw_content = str(row[2])
-                total_lines = int(str(row[3]))
+                row = rows[0]
+                resolved_repo = str(row[0])
+                commit_sha = str(row[1])
+                blob_sha = str(row[2])
+                raw_content = str(row[3])
+                total_lines = int(str(row[4]))
 
             try:
                 slicer.validate_bounds(start_line, end_line, total_lines)
@@ -492,8 +534,9 @@ def create_code_repo_mcp_server(
 
             return bound_payload_dict(
                 {
+                    "domain_id": target_domain_id,
                     "file_path": clean_path,
-                    "repo_name": repo_name,
+                    "repo_name": resolved_repo,
                     "git_commit_sha": commit_sha,
                     "git_blob_sha": blob_sha,
                     "start_line": start_line,
@@ -517,15 +560,24 @@ def create_code_repo_mcp_server(
         query: str,
         state: str | None = None,
         limit: int = 5,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Searches GitHub issues stored in doc_chunks under the configured code domain."""
 
         def _sync() -> dict[str, Any]:
-            validate_tool_call_arguments({"query": query, "state": state, "limit": limit})
+            target_domain_id = domain_id or default_domain_id
+            validate_tool_call_arguments(
+                {
+                    "query": query,
+                    "state": state,
+                    "limit": limit,
+                    "domain_id": target_domain_id,
+                }
+            )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:search_github_issues", principal
+                target_domain_id, "code_repo_mcp:search_github_issues", principal
             )
 
             clamped_limit = min(max(1, limit), MAX_PAYLOAD_ITEMS)
@@ -559,7 +611,7 @@ def create_code_repo_mcp_server(
                     (
                         query,
                         query,
-                        default_domain_id,
+                        target_domain_id,
                         clean_state,
                         clean_state,
                         query,
@@ -671,15 +723,24 @@ def create_code_repo_mcp_server(
         repo_name: str | None = None,
         state: str | None = None,
         limit: int = 20,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Lists Copy-on-Write ref_snapshots visible to principal under Forced RLS."""
 
         def _sync() -> dict[str, Any]:
-            validate_tool_call_arguments({"repo_name": repo_name, "state": state, "limit": limit})
+            target_domain_id = domain_id or default_domain_id
+            validate_tool_call_arguments(
+                {
+                    "repo_name": repo_name,
+                    "state": state,
+                    "limit": limit,
+                    "domain_id": target_domain_id,
+                }
+            )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:list_repo_branches_and_mrs", principal
+                target_domain_id, "code_repo_mcp:list_repo_branches_and_mrs", principal
             )
             clamped_limit = min(max(1, limit), MAX_PAYLOAD_ITEMS)
             clean_repo = repo_name.strip() if repo_name and repo_name.strip() else None
@@ -689,7 +750,7 @@ def create_code_repo_mcp_server(
             with scoped_db_session(conn_mgr, principal) as conn:
                 snaps = pg_repo.list_ref_snapshots(
                     conn,
-                    default_domain_id,
+                    target_domain_id,
                     repo_name=clean_repo,
                     state=clean_state,
                 )
@@ -710,7 +771,7 @@ def create_code_repo_mcp_server(
             ]
             return bound_payload_dict(
                 {
-                    "domain_id": default_domain_id,
+                    "domain_id": target_domain_id,
                     "repo_name": clean_repo,
                     "state": clean_state,
                     "count": len(snapshots_out),
@@ -733,11 +794,13 @@ def create_code_repo_mcp_server(
         ref_name: str | None = None,
         file_path: str | None = None,
         context_lines: int = 3,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Computes bounded unified diffs across CoW overlay_file_deltas under Forced RLS."""
 
         def _sync() -> dict[str, Any]:
+            target_domain_id = domain_id or default_domain_id
             validate_tool_call_arguments(
                 {
                     "repo_name": repo_name,
@@ -745,11 +808,12 @@ def create_code_repo_mcp_server(
                     "ref_name": ref_name,
                     "file_path": file_path,
                     "context_lines": context_lines,
+                    "domain_id": target_domain_id,
                 }
             )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:inspect_mr_overlay_diff", principal
+                target_domain_id, "code_repo_mcp:inspect_mr_overlay_diff", principal
             )
             clean_repo = repo_name.strip()
             clean_ref = ref_name.strip() if ref_name and ref_name.strip() else None
@@ -768,7 +832,7 @@ def create_code_repo_mcp_server(
             with scoped_db_session(conn_mgr, principal) as conn:
                 snap = pg_repo.get_ref_snapshot(
                     conn,
-                    default_domain_id,
+                    target_domain_id,
                     repo_name=clean_repo,
                     ref_name=clean_ref,
                     mr_iid=str(mr_iid) if mr_iid is not None else None,
@@ -776,7 +840,7 @@ def create_code_repo_mcp_server(
                 if snap is None:
                     return bound_payload_dict(
                         {
-                            "domain_id": default_domain_id,
+                            "domain_id": target_domain_id,
                             "repo_name": clean_repo,
                             "mr_iid": mr_iid,
                             "ref_name": clean_ref,
@@ -786,7 +850,7 @@ def create_code_repo_mcp_server(
                         }
                     )
                 raw_deltas = pg_repo.list_overlay_file_deltas(
-                    conn, default_domain_id, snap.snapshot_id
+                    conn, target_domain_id, snap.snapshot_id
                 )
                 if clean_fp is not None:
                     raw_deltas = [
@@ -807,7 +871,7 @@ def create_code_repo_mcp_server(
                             WHERE domain_id = %s AND repo_name = %s AND file_path = %s
                             LIMIT 1;
                             """,
-                            (default_domain_id, clean_repo, old_path),
+                            (target_domain_id, clean_repo, old_path),
                         ).fetchone()
                         if base_row is not None:
                             base_text = str(base_row[0] or "")
@@ -844,7 +908,7 @@ def create_code_repo_mcp_server(
             return bound_payload_dict(
                 {
                     "found": True,
-                    "domain_id": default_domain_id,
+                    "domain_id": target_domain_id,
                     "snapshot_id": str(snap.snapshot_id),
                     "repo_name": snap.repo_name,
                     "ref_name": snap.ref_name,
@@ -873,11 +937,13 @@ def create_code_repo_mcp_server(
         end_line: int,
         mr_iid: int | None = None,
         ref_name: str | None = None,
+        domain_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Resolves effective CoW overlay file and slices exact line range."""
 
         def _sync() -> dict[str, Any]:
+            target_domain_id = domain_id or default_domain_id
             validate_tool_call_arguments(
                 {
                     "repo_name": repo_name,
@@ -886,11 +952,12 @@ def create_code_repo_mcp_server(
                     "end_line": end_line,
                     "mr_iid": mr_iid,
                     "ref_name": ref_name,
+                    "domain_id": target_domain_id,
                 }
             )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(
-                default_domain_id, "code_repo_mcp:slice_branch_or_mr_file", principal
+                target_domain_id, "code_repo_mcp:slice_branch_or_mr_file", principal
             )
             clean_repo = repo_name.strip()
             clean_fp = _validate_clean_file_path(file_path)
@@ -908,7 +975,7 @@ def create_code_repo_mcp_server(
             with scoped_db_session(conn_mgr, principal) as conn:
                 snap = pg_repo.get_ref_snapshot(
                     conn,
-                    default_domain_id,
+                    target_domain_id,
                     repo_name=clean_repo,
                     ref_name=clean_ref,
                     mr_iid=str(mr_iid) if mr_iid is not None else None,
@@ -918,7 +985,7 @@ def create_code_repo_mcp_server(
                         f"Branch/MR snapshot not found in repo '{clean_repo}' under RLS scopes."
                     )
                 resolved = pg_repo.get_overlay_file(
-                    conn, default_domain_id, snap.snapshot_id, clean_fp
+                    conn, target_domain_id, snap.snapshot_id, clean_fp
                 )
                 if resolved is None:
                     raise FileNotFoundError(
@@ -955,52 +1022,6 @@ def create_code_repo_mcp_server(
             )
 
         return await anyio.to_thread.run_sync(_sync)
-
-    # -------------------------------------------------------------------------
-    # Legacy Tool Aliases (for backward compatibility)
-    # -------------------------------------------------------------------------
-    @server.tool(name="search_ast_symbols", description="Legacy alias for lookup_ast_symbol.")
-    async def search_ast_symbols(
-        symbol_name: str,
-        limit: int = 5,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        return await lookup_ast_symbol(symbol_name=symbol_name, limit=limit, ctx=ctx)
-
-    @server.tool(name="get_symbol_definition", description="Legacy alias for lookup_ast_symbol.")
-    async def get_symbol_definition(
-        symbol_name: str,
-        limit: int = 1,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        return await lookup_ast_symbol(symbol_name=symbol_name, limit=limit, ctx=ctx)
-
-    @server.tool(name="get_symbol_callers", description="Legacy alias for expand_ast_1hop_closure.")
-    async def get_symbol_callers(
-        symbol_name: str,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        return await expand_ast_1hop_closure(symbol_name=symbol_name, ctx=ctx)
-
-    @server.tool(name="grep_repo", description="Legacy alias for search_code_trigram.")
-    async def grep_repo(
-        query: str,
-        file_pattern: str | None = None,
-        limit: int = 10,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        return await search_code_trigram(
-            query=query, file_pattern=file_pattern, limit=limit, ctx=ctx
-        )
-
-    @server.tool(name="list_github_issues", description="Legacy alias for search_github_issues.")
-    async def list_github_issues(
-        query: str,
-        state: str | None = None,
-        limit: int = 5,
-        ctx: Context | None = None,
-    ) -> dict[str, Any]:
-        return await search_github_issues(query=query, state=state, limit=limit, ctx=ctx)
 
     orig_call_tool = server.call_tool
 

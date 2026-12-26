@@ -353,9 +353,10 @@ class EmbeddingProviderSPI(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
 
 
-def resolve_torch_device() -> str:
-    """Selects embedding torch device, honoring SCOUT_EMBEDDING_DEVICE & MLX lock."""
-    explicit = os.environ.get("SCOUT_EMBEDDING_DEVICE", "").strip().lower()
+def resolve_torch_device(settings: ScoutSettings | None = None) -> str:
+    """Selects embedding torch device, honoring ScoutSettings.embedding_device & MLX lock."""
+    cfg = settings or ScoutSettings()
+    explicit = cfg.embedding_device.strip().lower()
     if explicit == "cpu":
         return "cpu"
     if explicit in ("mps", "cuda"):

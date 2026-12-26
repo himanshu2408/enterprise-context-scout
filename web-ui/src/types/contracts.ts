@@ -363,6 +363,9 @@ export interface SSEContextPackReadyData {
   pack: ContextPack | null;
   token_savings: ScoutTokenSavingsBreakdown;
   stage_traces?: StageExecutionTrace[];
+  v3_route?: string | null;
+  v3_channels?: string[];
+  v3_docs_retrieved?: number;
   timestamp: string;
 }
 
@@ -387,7 +390,17 @@ export interface HandoffPreviewResponse {
   confirmation_token: string;
   patch_diff: string;
   target_files: string[];
-  model_id: "gemini-3.8-flash" | "gemini-4-argon" | string;
+  model_id:
+    | "gemini-3.8-flash"
+    | "gemini-3.1-pro-preview"
+    | "gemini-4-hydrogen"
+    | "gemini-4-neon"
+    | "gemini-4-carbon"
+    | "claude-sonnet-5-5"
+    | "claude-opus-5-5"
+    | "gpt-6.2-sol"
+    | "gpt-6.3-astra"
+    | string;
   local_tokens_consumed: number;
   pack_token_count: number;
   estimated_paid_cost_usd: number;
@@ -453,7 +466,9 @@ export interface DomainInfo {
   lora_enabled: boolean;
   default_scopes: string[];
   doc_chunks_count: number;
+  doc_documents_count?: number;
   documents_count: number;
+  /** @deprecated Mirror of doc_documents_count retained for one release cycle. */
   v3_documents_count?: number;
   code_files_count: number;
   ast_symbols_count: number;
@@ -496,7 +511,9 @@ export interface BackendDomainDetail {
   lora_enabled?: boolean;
   default_scopes?: string[];
   doc_chunks_count?: number;
+  doc_documents_count?: number;
   documents_count?: number;
+  /** @deprecated Mirror of doc_documents_count retained for one release cycle. */
   v3_documents_count?: number;
   code_files_count?: number;
   ast_symbols_count?: number;
@@ -508,6 +525,49 @@ export interface BackendDomainDetail {
 export interface DomainsResponse {
   domains: BackendDomainDetail[];
   count: number;
+}
+
+export interface ModelPricingEntry {
+  model_id: string;
+  display_name: string;
+  provider: string;
+  input_usd_per_1m: number;
+  output_usd_per_1m: number;
+  input_usd_per_1m_low: number;
+  input_usd_per_1m_high: number;
+  output_usd_per_1m_low: number;
+  output_usd_per_1m_high: number;
+  self_hosted: boolean;
+  effective_until?: string | null;
+  note?: string | null;
+}
+
+export interface ModelPricingCatalogResponse {
+  schema_version: string;
+  verified_date: string;
+  currency: string;
+  unit: string;
+  frontier_models: ModelPricingEntry[];
+  local_models: ModelPricingEntry[];
+}
+
+export interface AdapterValidationResponse {
+  domain_id: string;
+  status:
+    | "verified_live"
+    | "config_valid_sidecar_offline"
+    | "config_valid_sidecar_unprobed"
+    | "failed";
+  config_valid: boolean;
+  lora_enabled: boolean;
+  lora_rank: number | null;
+  safetensors_bytes: number;
+  adapter_valid: boolean;
+  sidecar_probed: boolean;
+  sidecar_online: boolean;
+  sidecar_endpoint: string | null;
+  summary: string;
+  checks: string[];
 }
 
 export interface WorkspaceConfigResponse {

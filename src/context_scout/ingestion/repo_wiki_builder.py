@@ -541,6 +541,9 @@ class RepoWikiBuilder:
                     (f"Superseded by commit {ver_str}", domain_id, doc_ids, ver_str),
                 )
             repository.insert_doc_chunks_batch(conn, chunks)
+            from context_scout.retrieval_v3.sync_bridge import mirror_chunks_to_v3
+
+            mirror_chunks_to_v3(conn, chunks, tenant_id=tenant_id)
         else:
             if hasattr(repository, "_docs"):
                 for cid, existing in list(repository._docs.items()):

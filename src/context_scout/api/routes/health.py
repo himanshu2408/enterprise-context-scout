@@ -150,11 +150,16 @@ def probe_runtime_environment(
     if cpu_brand and str(hardware_profile.get("device", "")).startswith("Apple Silicon ("):
         hardware_profile["device"] = cpu_brand
 
-    runtime_mode = (
-        "live_mlx"
-        if os.environ.get("CONTEXT_SCOUT_USE_LIVE_MLX", "").strip() == "1"
-        else "offline_deterministic"
-    )
+    runtime_mode = "offline_deterministic"
+    if cfg.use_live_mlx or os.environ.get("CONTEXT_SCOUT_USE_LIVE_MLX", "").strip() == "1":
+        runtime_mode = "mlx"
+    else:
+        explicit_backend = os.environ.get("SCOUT_RUNTIME_BACKEND", "").strip().lower()
+        if explicit_backend in {"mlx", "vllm", "sglang"}:
+            runtime_mode = explicit_backend
+        elif os.environ.get("SCOUT_LOCAL_MLX_ENDPOINT", "").strip():
+            endpoint = cfg.local_mlx_endpoint.strip().lower()
+            runtime_mode = "sglang" if "sglang" in endpoint else "vllm"
     hardware_profile["arch"] = platform.machine() or "unknown"
     hardware_profile["os_name"] = f"{platform.system()} {platform.release()}".strip()
     hardware_profile["postgres_version"] = postgres_version
@@ -181,15 +186,22 @@ def probe_runtime_environment(
             else "no_trained_adapter"
         )
         uses_lora = bool(manifest.lora_enabled and adapter_present and is_adapter_valid)
+        from context_scout.telemetry.otel import resolve_otel_model_and_provider
+
+        resolved_model_id, resolved_provider = resolve_otel_model_and_provider(
+            manifest.base_model_id
+        )
         runtime_models[domain_id] = {
-            "base_model_id": manifest.base_model_id,
+            "base_model_id": resolved_model_id,
+            "provider": resolved_provider,
+            "runtime_mode": runtime_mode,
             "contextualizer_model_id": manifest.contextualizer_model_id,
             "embedding_model_id": manifest.embedding_model_id,
             "lora_enabled": manifest.lora_enabled,
             "lora_adapter_id": manifest.lora_adapter_id if uses_lora else None,
             "adapter_valid": is_adapter_valid,
             "adapter_state": adapter_state,
-            "execution_mode": "qlora_adapter" if uses_lora else "base_gemma4",
+            "execution_mode": "qlora_adapter" if uses_lora else f"base_{resolved_provider}",
         }
         # Serving on base open-weights when no adapter has been trained yet is healthy;
         # only degrade when an existing adapter artifact on disk fails integrity checks.

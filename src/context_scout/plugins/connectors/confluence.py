@@ -644,6 +644,10 @@ class ConfluenceConnectorPlugin(SourceConnectorPlugin):
                 conn, domain_id, clean_ids, reason=reason, status=status
             )
             return (int(pages_tombstoned), int(chunks_flagged))
+        if is_postgres:
+            from context_scout.retrieval_v3.sync_bridge import delete_doc_v3_records
+
+            delete_doc_v3_records(conn, domain_id, [f"confluence:{pid}" for pid in clean_ids])
 
         if not is_postgres and hasattr(repository, "tombstone_confluence_pages"):
             mem_repo: Any = repository
@@ -713,12 +717,16 @@ class ConfluenceConnectorPlugin(SourceConnectorPlugin):
     ) -> None:
         """Immediately synchronizes allowed_scopes on confluence_pages and active doc_chunks."""
         is_postgres = hasattr(repository, "insert_doc_chunks_batch") and conn is not None
-        if not hasattr(repository, "update_confluence_allowed_scopes"):
-            return
         repo_any: Any = repository
         if is_postgres:
-            repo_any.update_confluence_allowed_scopes(conn, domain_id, page_id, allowed_scopes)
+            from context_scout.retrieval_v3.sync_bridge import sync_doc_v3_allowed_scopes
+
+            if hasattr(repository, "update_confluence_allowed_scopes"):
+                repo_any.update_confluence_allowed_scopes(conn, domain_id, page_id, allowed_scopes)
+            sync_doc_v3_allowed_scopes(conn, domain_id, f"confluence:{page_id}", allowed_scopes)
         else:
+            if not hasattr(repository, "update_confluence_allowed_scopes"):
+                return
             repo_any.update_confluence_allowed_scopes(
                 domain_id, page_id, allowed_scopes, tenant_id=tenant_id
             )
@@ -1013,6 +1021,20 @@ class ConfluenceConnectorPlugin(SourceConnectorPlugin):
 
             if is_postgres:
                 repository.insert_doc_chunks_batch(conn, doc_chunk_records)
+                from context_scout.retrieval_v3.sync_bridge import (
+                    delete_doc_v3_records,
+                    mirror_chunks_to_v3,
+                )
+
+                if not is_rollback:
+                    mirror_chunks_to_v3(
+                        conn,
+                        doc_chunk_records,
+                        tenant_id=effective_tenant_id,
+                        allowed_scopes_override=effective_scopes,
+                    )
+                    if all(c.is_stale for c in doc_chunk_records):
+                        delete_doc_v3_records(conn, domain_id, [target_id])
             else:
                 for c in doc_chunk_records:
                     if hasattr(repository, "insert_doc_chunk") and principal is not None:

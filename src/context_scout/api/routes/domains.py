@@ -59,9 +59,15 @@ def _query_rls_domain_counts(principal: PrincipalContext) -> dict[str, dict[str,
 
         for domain_id, v3_cnt in query_v3_document_counts(conn_mgr, principal).items():
             entry = counts.setdefault(str(domain_id), {})
+            entry["doc_documents_count"] = v3_cnt
             entry["v3_documents_count"] = v3_cnt
     except Exception as exc:
-        logger.debug("Live domain count query skipped (%s): %s", type(exc).__name__, exc)
+        logger.warning(
+            "Live domain count query failed for tenant=%s (%s): %s",
+            principal.tenant_id,
+            type(exc).__name__,
+            exc,
+        )
     return counts
 
 
@@ -115,8 +121,9 @@ def build_domain_details(
                 lora_enabled=manifest.lora_enabled,
                 default_scopes=list(manifest.default_scopes),
                 doc_chunks_count=domain_counts.get("doc_chunks_count", 0),
+                doc_documents_count=domain_counts.get("doc_documents_count", 0),
                 documents_count=domain_counts.get("documents_count", 0),
-                v3_documents_count=domain_counts.get("v3_documents_count", 0),
+                v3_documents_count=domain_counts.get("doc_documents_count", 0),
                 code_files_count=domain_counts.get("code_files_count", 0),
                 ast_symbols_count=domain_counts.get("ast_symbols_count", 0),
                 manifest=manifest,

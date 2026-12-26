@@ -107,15 +107,24 @@ def test_bm25s_adaptive_index_metadata(tmp_path: Path, monkeypatch: pytest.Monke
 
 def test_iterative_gap_and_map_reduce_helpers() -> None:
     """Gap selection preserves Round-1 head, promotes uncovered tail hits, remaps aliases."""
-    from context_scout.retrieval_v3.iterative_map_reduce import (
-        MappedEvidence,
-        build_gap_identification_prompt,
-        build_map_extract_prompt,
-        build_reduce_synthesis_prompt,
-        parse_gap_queries,
-        parse_map_extraction,
-        select_round2_candidates,
-    )
+    import importlib.util
+    from pathlib import Path
+
+    mod_path = Path("scripts/cross_bench/iterative_map_reduce.py")
+    spec = importlib.util.spec_from_file_location("iterative_map_reduce", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules["iterative_map_reduce"] = mod
+    spec.loader.exec_module(mod)
+    mapped_evidence_cls = mod.MappedEvidence
+    build_gap_identification_prompt = mod.build_gap_identification_prompt
+    build_map_extract_prompt = mod.build_map_extract_prompt
+    build_reduce_synthesis_prompt = mod.build_reduce_synthesis_prompt
+    parse_gap_queries = mod.parse_gap_queries
+    parse_map_extraction = mod.parse_map_extraction
+    select_round2_candidates = mod.select_round2_candidates
 
     p = build_gap_identification_prompt(
         "Compare alpha and beta rollouts.",
@@ -148,7 +157,7 @@ def test_iterative_gap_and_map_reduce_helpers() -> None:
 
     rp, amap = build_reduce_synthesis_prompt(
         "When?",
-        [MappedEvidence(doc_id="d3", title="Beta", source_type="wiki", excerpt="- Q3")],
+        [mapped_evidence_cls(doc_id="d3", title="Beta", source_type="wiki", excerpt="- Q3")],
     )
     assert amap == {"D1": "d3"}
     assert "[D1 | source=wiki | title=Beta]" in rp

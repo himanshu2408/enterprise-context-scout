@@ -138,6 +138,57 @@ def load_model_pricing_from_yaml(
 
 OCTOBER_2026_PRICING: Final[dict[str, ModelPricingRecord]] = load_model_pricing_from_yaml()
 
+
+def get_governed_frontier_rate_table(
+    pricing_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Returns the single-source governed model pricing catalog from config/model_pricing.yaml."""
+    path = Path(pricing_path) if pricing_path is not None else _DEFAULT_PRICING_YAML
+    if not path.is_file():
+        raise FileNotFoundError(f"Model pricing configuration not found: {path}")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    models_raw = raw.get("models", {})
+    if not isinstance(models_raw, dict):
+        raise ValueError(f"Invalid 'models' mapping in {path}")
+    frontier_models: list[dict[str, Any]] = []
+    local_models: list[dict[str, Any]] = []
+    for raw_id, entry in models_raw.items():
+        if not isinstance(raw_id, str) or not isinstance(entry, dict):
+            continue
+        model_id = raw_id.strip()
+        in_exp = float(entry.get("input_expected", entry.get("input", 0.0)) or 0.0)
+        out_exp = float(entry.get("output_expected", entry.get("output", 0.0)) or 0.0)
+        is_self_hosted = bool(entry.get("self_hosted", False))
+        item: dict[str, Any] = {
+            "model_id": model_id,
+            "display_name": str(entry.get("display_name") or model_id),
+            "provider": str(entry.get("provider") or ("local" if is_self_hosted else "unknown")),
+            "input_usd_per_1m": in_exp,
+            "output_usd_per_1m": out_exp,
+            "input_usd_per_1m_low": float(entry.get("input_low", in_exp) or in_exp),
+            "input_usd_per_1m_high": float(entry.get("input_high", in_exp) or in_exp),
+            "output_usd_per_1m_low": float(entry.get("output_low", out_exp) or out_exp),
+            "output_usd_per_1m_high": float(entry.get("output_high", out_exp) or out_exp),
+            "self_hosted": is_self_hosted,
+            "effective_until": (
+                str(entry["effective_until"]) if entry.get("effective_until") else None
+            ),
+            "note": str(entry["note"]) if entry.get("note") else None,
+        }
+        if is_self_hosted:
+            local_models.append(item)
+        else:
+            frontier_models.append(item)
+    return {
+        "schema_version": str(raw.get("schema_version") or "1.1"),
+        "verified_date": str(raw.get("verified_date") or "2026-12-26"),
+        "currency": str(raw.get("currency") or "USD"),
+        "unit": str(raw.get("unit") or "per_1m_tokens"),
+        "frontier_models": frontier_models,
+        "local_models": local_models,
+    }
+
+
 # Default frontier execution target
 DEFAULT_FRONTIER_MODEL: Final[str] = "gemini-3.8-flash"
 DEFAULT_EXPLORATION_TOKEN_KILL_SWITCH: Final[int] = 1_000_000
@@ -159,7 +210,7 @@ class CostEstimateReport(BaseModel):
     cost_low_usd: float = Field(ge=0.0)
     cost_expected_usd: float = Field(ge=0.0)
     cost_high_usd: float = Field(ge=0.0)
-    pricing_source: str = "October 2026 Live Verified Pricing"
+    pricing_source: str = "2026-12-26 Live Verified Pricing"
     is_paid_model: bool = True
 
     def formatted_summary(self) -> str:
@@ -207,20 +258,19 @@ class PaidComputeCostEstimator:
             if low_key == norm_id or low_key.rsplit("/", 1)[-1] == norm_id:
                 return table_rec
 
-        # Model aliases and prefix matching
+        # Model aliases and prefix matching (governed 2026-12-26 IDs)
         alias_order = (
             ("hydrogen", "gemini-4-hydrogen"),
             ("neon", "gemini-4-neon"),
             ("carbon", "gemini-4-carbon"),
-            ("argon", "gemini-4-argon"),
-            ("gemini-4", "gemini-4-argon"),
-            ("sonnet", "claude-sonnet-5.5"),
-            ("opus", "claude-opus-5.5"),
-            ("claude", "claude-opus-5.5"),
-            ("sol", "gpt-5.6-sol"),
-            ("gpt-5", "gpt-5.6-sol"),
-            ("astra", "gpt-6-astra"),
-            ("gpt-6", "gpt-6-astra"),
+            ("gemini-3.1-pro", "gemini-3.1-pro-preview"),
+            ("gemini-4", "gemini-4-carbon"),
+            ("sonnet", "claude-sonnet-5-5"),
+            ("opus", "claude-opus-5-5"),
+            ("claude", "claude-opus-5-5"),
+            ("sol", "gpt-6.2-sol"),
+            ("astra", "gpt-6.3-astra"),
+            ("gpt-6", "gpt-6.3-astra"),
             ("flash", "gemini-3.8-flash"),
             ("gemini-3", "gemini-3.8-flash"),
             ("gemini", "gemini-3.8-flash"),

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -7,7 +7,9 @@ import {
   Database,
   Sparkles,
 } from "lucide-react";
+import { fetchModelPricing } from "../api/client";
 import {
+  ModelPricingEntry,
   ROIMetricsResponse,
   ScoutTokenSavingsBreakdown,
 } from "../types/contracts";
@@ -20,20 +22,6 @@ export interface TokenSavingsMeterProps {
   defaultExpanded?: boolean;
 }
 
-interface FrontierRateCard {
-  name: string;
-  inputUsdPer1M: number;
-}
-
-const VERIFIED_2026_12_11_FRONTIER_RATES: FrontierRateCard[] = [
-  { name: "Gemini 3.8 Flash", inputUsdPer1M: 0.75 },
-  { name: "Claude Sonnet 5.5", inputUsdPer1M: 2.0 },
-  { name: "Gemini 4 Argon", inputUsdPer1M: 4.0 },
-  { name: "Claude Opus 5.5", inputUsdPer1M: 4.0 },
-  { name: "GPT-5.6 Sol", inputUsdPer1M: 5.0 },
-  { name: "GPT-6 Astra", inputUsdPer1M: 10.0 },
-];
-
 export const TokenSavingsMeter: React.FC<TokenSavingsMeterProps> = ({
   currentQuerySavings,
   roiMetrics,
@@ -42,6 +30,30 @@ export const TokenSavingsMeter: React.FC<TokenSavingsMeterProps> = ({
   defaultExpanded = true,
 }) => {
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
+  const [frontierRates, setFrontierRates] = useState<ModelPricingEntry[]>([]);
+  const [verifiedDate, setVerifiedDate] = useState<string | null>(null);
+  const [ratesError, setRatesError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchModelPricing()
+      .then((catalog) => {
+        if (!active) return;
+        setFrontierRates(catalog.frontier_models);
+        setVerifiedDate(catalog.verified_date);
+        setRatesError(null);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setFrontierRates([]);
+        setRatesError(
+          err instanceof Error ? err.message : "Pricing catalog unavailable."
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const ratioPct = currentQuerySavings
     ? Math.min(100, Math.max(0, currentQuerySavings.frontier_savings_ratio_pct))
@@ -68,7 +80,7 @@ export const TokenSavingsMeter: React.FC<TokenSavingsMeterProps> = ({
             >
               <Database size={11} />
               {summary.telemetry_source === "postgresql_live"
-                ? "PG17 Live Ledger"
+                ? "Local Usage Ledger"
                 : summary.telemetry_source}
             </span>
           )}
@@ -159,7 +171,7 @@ export const TokenSavingsMeter: React.FC<TokenSavingsMeterProps> = ({
                 </span>
               </div>
               <div className="stat-inline">
-                <span className="stat-label">QLoRA Overhead Saved</span>
+                <span className="stat-label">Local Context Savings</span>
                 <span
                   className="stat-value tabular-num"
                   data-testid="qlora-overhead-eliminated"
@@ -199,33 +211,44 @@ export const TokenSavingsMeter: React.FC<TokenSavingsMeterProps> = ({
           data-testid="frontier-rates-drawer"
         >
           <span className="field-label">
-            Frontier Input Comparison (2026-12-11 Verified List Rates)
+            Frontier Input Comparison
+            {verifiedDate ? ` (${verifiedDate} Verified List Rates)` : ""}
           </span>
-          <div className="rates-table-horizontal">
-            {VERIFIED_2026_12_11_FRONTIER_RATES.map((model) => {
-              const naiveUsd = currentQuerySavings
-                ? (currentQuerySavings.local_tokens_explored / 1_000_000) *
-                  model.inputUsdPer1M
-                : null;
-              const scoutUsd = currentQuerySavings
-                ? (currentQuerySavings.pack_tokens_sent / 1_000_000) *
-                  model.inputUsdPer1M
-                : null;
-              return (
-                <div key={model.name} className="rate-row">
-                  <span className="rate-model">{model.name}</span>
-                  <span className="rate-price tabular-num">
-                    ${model.inputUsdPer1M.toFixed(2)}/1M
-                  </span>
-                  <span className="rate-delta tabular-num">
-                    {naiveUsd !== null && scoutUsd !== null
-                      ? `$${naiveUsd.toFixed(4)} vs $${scoutUsd.toFixed(4)}`
-                      : "Run query"}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
+          {ratesError ? (
+            <div
+              className="inline-alert inline-alert-danger inline-alert-compact"
+              data-testid="frontier-rates-error"
+            >
+              <AlertTriangle size={13} />
+              <span>Frontier rate table unavailable: {ratesError}</span>
+            </div>
+          ) : (
+            <div className="rates-table-horizontal">
+              {frontierRates.map((model) => {
+                const naiveUsd = currentQuerySavings
+                  ? (currentQuerySavings.local_tokens_explored / 1_000_000) *
+                    model.input_usd_per_1m
+                  : null;
+                const scoutUsd = currentQuerySavings
+                  ? (currentQuerySavings.pack_tokens_sent / 1_000_000) *
+                    model.input_usd_per_1m
+                  : null;
+                return (
+                  <div key={model.model_id} className="rate-row">
+                    <span className="rate-model">{model.display_name}</span>
+                    <span className="rate-price tabular-num">
+                      ${model.input_usd_per_1m.toFixed(2)}/1M
+                    </span>
+                    <span className="rate-delta tabular-num">
+                      {naiveUsd !== null && scoutUsd !== null
+                        ? `$${naiveUsd.toFixed(4)} vs $${scoutUsd.toFixed(4)}`
+                        : "Run query"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
     </section>

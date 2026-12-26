@@ -12,11 +12,7 @@ def test_pipeline_fails_closed_without_tenant_or_scopes() -> None:
     from context_scout.retrieval_v3.contracts import PipelineConfig
     from context_scout.retrieval_v3.pipeline import RetrievalV3Pipeline
 
-    cfg = PipelineConfig(
-        domain_id_v1="d1",
-        domain_id_v2="d2",
-        whole_doc_domain_id="d3",
-    )
+    cfg = PipelineConfig(domain_id="d1")
 
     class _NoopChannel:
         def search(self, *_args: Any, **_kwargs: Any) -> list[str]:
@@ -66,7 +62,7 @@ def test_acl_negative_query_returns_zero_restricted_docs() -> None:
             return [did for did, d in docs.items() if s.intersection(d["allowed_scopes"])]
 
     pipe = RetrievalV3Pipeline(
-        config=PipelineConfig(domain_id_v1="d1", domain_id_v2="d2", whole_doc_domain_id="d3"),
+        config=PipelineConfig(domain_id="d1"),
         v1_dense=_ScopedChannel(),
         v2_dense=_ScopedChannel(),
         whole_doc_lexical=_ScopedChannel(),

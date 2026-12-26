@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { executeAdminPurge } from "../api/client";
+import { executeAdminPurge, validateDomainAdapter } from "../api/client";
 import {
   AdapterVerificationStatus,
   AdminPurgeResponse,
@@ -120,12 +120,6 @@ export const SpecializationAdminView: React.FC<SpecializationAdminViewProps> = (
     selectedAdapter?.r ?? selectedDomain?.qlora_rank ?? 0;
   const alphaValue =
     selectedAdapter?.lora_alpha ?? selectedDomain?.qlora_alpha ?? 0;
-  const isAdapterValid =
-    selectedAdapter?.is_valid ?? selectedDomain?.verified ?? false;
-  const safetensorsBytes =
-    selectedAdapter?.safetensors_bytes ??
-    selectedDomain?.safetensors_bytes ??
-    0;
 
   const canPurge =
     principal.role === "compliance_officer" ||
@@ -163,37 +157,44 @@ export const SpecializationAdminView: React.FC<SpecializationAdminViewProps> = (
     setProbeOutcome(null);
   };
 
-  const handleRunDryRunProbe = () => {
+  const [probeLoading, setProbeLoading] = useState<boolean>(false);
+
+  const handleRunDryRunProbe = async () => {
     if (!selectedDomain) {
       setProbeOutcome({
         passed: false,
         domainId: "none",
-        summary: "No domain selected for 1-step vLLM dry-run probe.",
+        summary: "No domain selected for backend adapter validation probe.",
         checks: ["FAIL: domain registry is empty"],
       });
       return;
     }
 
-    const validOk = Boolean(isAdapterValid);
-    const isZeroShot = !selectedDomain.lora_enabled && validOk;
-    const rankOk = isZeroShot ? rankValue <= 32 : rankValue > 0 && rankValue <= 32;
-    const safetensorsOk = isZeroShot || safetensorsBytes > 0;
-    const passed = rankOk && safetensorsOk && validOk;
-
-    setProbeOutcome({
-      passed,
-      domainId: selectedDomain.domain_id,
-      summary: passed
-        ? `PASS (Simulated UI Metadata Check): 1-step vLLM dry-run schema valid for ${selectedDomain.domain_id} (live sidecar not probed).`
-        : `FAIL (Simulated UI Metadata Check): Dry-run validation failed for ${selectedDomain.domain_id}.`,
-      checks: [
-        `rank_bound (r <= 32): ${rankValue} (${
-          rankValue > 32 ? "EXCEEDED" : rankOk ? "OK" : "MISSING"
-        })`,
-        `safetensors_artifact: ${formatBytes(safetensorsBytes)} (${safetensorsOk ? "OK" : "MISSING"})`,
-        `adapter_verified (is_valid): ${String(validOk)}`,
-      ],
-    });
+    setProbeLoading(true);
+    try {
+      const res = await validateDomainAdapter(
+        selectedDomain.domain_id,
+        true,
+        principal
+      );
+      setProbeOutcome({
+        passed: res.status === "verified_live",
+        domainId: res.domain_id,
+        summary: res.summary,
+        checks: res.checks,
+      });
+    } catch (err: unknown) {
+      setProbeOutcome({
+        passed: false,
+        domainId: selectedDomain.domain_id,
+        summary: `ERROR: Backend adapter validation failed for ${selectedDomain.domain_id}.`,
+        checks: [
+          err instanceof Error ? err.message : "Validation endpoint unreachable.",
+        ],
+      });
+    } finally {
+      setProbeLoading(false);
+    }
   };
 
   const handlePurgeSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -433,9 +434,10 @@ export const SpecializationAdminView: React.FC<SpecializationAdminViewProps> = (
             type="button"
             className="primary-btn"
             data-testid="run-dryrun-probe-btn"
-            onClick={handleRunDryRunProbe}
+            disabled={probeLoading}
+            onClick={() => void handleRunDryRunProbe()}
           >
-            Run 1-Step vLLM Dry-Run Probe
+            {probeLoading ? "Validating Adapter..." : "Validate Adapter & Probe Sidecar"}
           </button>
 
           {probeOutcome && (

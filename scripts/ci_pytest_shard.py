@@ -146,6 +146,7 @@ MEASURED_UBUNTU_CI_SECONDS: Final[dict[str, int]] = {
     "tests/test_retrieval_v3_security.py": 2,
     "tests/test_public_oss_hygiene_guard.py": 2,
     "tests/test_retrieval_v3_product_wiring_and_onboarding.py": 8,
+    "tests/test_u1_sync_bridge_and_honesty.py": 12,
     "tests/test_c5_domain_general_upgrades.py": 2,
     "tests/test_cross_bench_metrics.py": 2,
 }

@@ -1,4 +1,5 @@
 import {
+  AdapterValidationResponse,
   AdminPurgeRequest,
   AdminPurgeResponse,
   AuthSessionRequest,
@@ -11,6 +12,7 @@ import {
   HandoffApplyResponse,
   HandoffPreviewResponse,
   HealthResponse,
+  ModelPricingCatalogResponse,
   PrincipalContext,
   ROIMetricsResponse,
   ScoutQueryRequest,
@@ -251,8 +253,11 @@ export function mapDomainDetailToInfo(detail: BackendDomainDetail): DomainInfo {
           : true,
     default_scopes: defaultScopes,
     doc_chunks_count: detail.doc_chunks_count ?? 0,
+    doc_documents_count:
+      detail.doc_documents_count ?? detail.v3_documents_count ?? 0,
     documents_count: detail.documents_count ?? 0,
-    v3_documents_count: detail.v3_documents_count ?? 0,
+    v3_documents_count:
+      detail.doc_documents_count ?? detail.v3_documents_count ?? 0,
     code_files_count: detail.code_files_count ?? 0,
     ast_symbols_count: detail.ast_symbols_count ?? 0,
     base_model_id: manifest.base_model_id,
@@ -533,4 +538,81 @@ export async function executeAdminPurge(
   }
 
   return (await res.json()) as AdminPurgeResponse;
+}
+
+export async function fetchModelPricing(
+  principal?: PrincipalContext
+): Promise<ModelPricingCatalogResponse> {
+  let authHeaders: Record<string, string> = {};
+  try {
+    authHeaders = await resolveAuthHeaders(principal);
+  } catch {
+    // Production OIDC/IAP mode relies on ambient credentials if dev token exchange is disabled
+  }
+
+  let res: Response;
+  try {
+    res = await fetch("/api/v1/models/pricing", {
+      method: "GET",
+      credentials: "include",
+      headers: {
+        ...authHeaders,
+      },
+    });
+  } catch (err: unknown) {
+    throw new ApiClientError(
+      0,
+      `Model pricing endpoint unreachable: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearCachedAuthSession();
+    }
+    throw new ApiClientError(res.status, await parseErrorDetail(res));
+  }
+  return (await res.json()) as ModelPricingCatalogResponse;
+}
+
+export async function validateDomainAdapter(
+  domainId: string,
+  probeSidecar = true,
+  principal?: PrincipalContext
+): Promise<AdapterValidationResponse> {
+  let authHeaders: Record<string, string> = {};
+  try {
+    authHeaders = await resolveAuthHeaders(principal);
+  } catch {
+    // Production OIDC/IAP mode relies on ambient credentials if dev token exchange is disabled
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `/api/v1/admin/adapters/${encodeURIComponent(domainId)}/validate`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders,
+        },
+        body: JSON.stringify({ probe_sidecar: probeSidecar }),
+      }
+    );
+  } catch (err: unknown) {
+    throw new ApiClientError(
+      0,
+      `Adapter validation endpoint unreachable: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearCachedAuthSession();
+    }
+    throw new ApiClientError(res.status, await parseErrorDetail(res));
+  }
+
+  return (await res.json()) as AdapterValidationResponse;
 }

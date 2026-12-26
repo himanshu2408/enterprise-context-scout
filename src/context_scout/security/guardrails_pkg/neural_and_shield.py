@@ -769,9 +769,13 @@ class LocalNeuralGuardrailProvider:
         passed, score, categories, reasons = _score_local_neural_risk(text)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 4)
         rationale = (
-            f"Passed local neural subword classifier ({self._model_id})."
+            f"Passed deterministic guardrail rules (neural classifier unavailable: "
+            f"{self._model_id})."
             if passed
-            else f"Local neural subword classifier ({self._model_id}) detected: {reasons}"
+            else (
+                f"Deterministic guardrail rules detected (neural classifier unavailable: "
+                f"{self._model_id}): {reasons}"
+            )
         )
         return ShieldGemmaDecision(
             passed=passed,
@@ -783,10 +787,10 @@ class LocalNeuralGuardrailProvider:
             used_fallback=True,
             provider_name=self.provider_name,
             model_id=self._model_id,
-            deterministic_latency_ms=0.0,
-            neural_latency_ms=elapsed_ms,
+            deterministic_latency_ms=elapsed_ms,
+            neural_latency_ms=0.0,
             total_latency_ms=elapsed_ms,
-            stage_evaluated="neural_subword",
+            stage_evaluated="deterministic_fallback",
             model_armor_invoked=False,
         )
 

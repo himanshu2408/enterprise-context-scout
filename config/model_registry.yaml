@@ -20,7 +20,7 @@ governance:
     - "deepseek"
   default_chat_model: "google/gemma-4-26B-A4B-it"
   default_mlx_chat_model: "mlx-community/gemma-4-26b-a4b-it-4bit"
-  default_embedding_model: "google/embeddinggemma-2"
+  default_embedding_model: "Qwen/Qwen3-Embedding-0.6B"
   default_guardrail_model: "google/shieldgemma-2-2b-it"
 
 # Local & self-hosted open-weights models ($0 API cost)
@@ -51,6 +51,12 @@ local_defaults:
       runtime: ["vllm", "sglang", "transformers"]
       tier: "high"
   embeddings:
+    - id: "Qwen/Qwen3-Embedding-0.6B"
+      family: "Qwen3-Embedding"
+      dimensions: 768
+      matryoshka: true
+      license: "Apache-2.0"
+      runtime: ["vllm", "tei", "sentence-transformers"]
     - id: "google/embeddinggemma-2"
       family: "embeddinggemma-2"
       dimensions: 768
@@ -144,26 +150,27 @@ byo_open_weights:
       runtime: ["vllm", "transformers"]
 
 # Optional cloud handoff models (blocked unless allow_external_cloud_egress: true)
+# Verified live API IDs as of 2026-12-26 (see config/model_pricing.yaml).
 cloud_handoff:
   enabled_by_default: false
   models:
+    - id: "gemini-3.8-flash"
+      provider: "google"
+    - id: "gemini-3.1-pro-preview"
+      provider: "google"
     - id: "gemini-4-hydrogen"
       provider: "google"
     - id: "gemini-4-neon"
       provider: "google"
     - id: "gemini-4-carbon"
       provider: "google"
-    - id: "gemini-3.8-flash"
-      provider: "google"
-    - id: "gemini-4-argon"
-      provider: "google"
-    - id: "claude-sonnet-5.5"
+    - id: "claude-sonnet-5-5"
       provider: "anthropic"
-    - id: "claude-opus-5.5"
+    - id: "claude-opus-5-5"
       provider: "anthropic"
-    - id: "gpt-5.6-sol"
+    - id: "gpt-6.2-sol"
       provider: "openai"
-    - id: "gpt-6-astra"
+    - id: "gpt-6.3-astra"
       provider: "openai"
 
 # Retired / deprecated models — always blocked

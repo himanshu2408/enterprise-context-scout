@@ -630,10 +630,18 @@ class ScoutSettings(BaseSettings):
     primary_model_id: str = Field(default="google/gemma-4-26B-A4B-it")
     contextualizer_model_id: str = Field(default="google/gemma-4-E4B-it")
     teacher_model_id: str = Field(default="google/gemma-4-31B-it")
-    embedding_model_id: str = Field(default="google/embeddinggemma-2")
+    embedding_model_id: str = Field(default="Qwen/Qwen3-Embedding-0.6B")
+    embedding_device: str = Field(
+        default="",
+        description="Optional torch device override ('cpu', 'mps', 'cuda') for embeddings.",
+    )
     embedding_provider: str = Field(default="sentence-transformers")
     embedding_endpoint_url: str | None = Field(default=None)
     embedding_api_key: str | None = Field(default=None)
+    vllm_api_key: str | None = Field(
+        default=None,
+        description="Optional API key for self-hosted vLLM/SGLang OpenAI-compatible endpoints.",
+    )
     reranker_model_id: str = Field(default="BAAI/bge-reranker-v2-m3")
     reranker_provider: Literal[
         "auto", "local", "vllm", "tei", "sentence-transformers", "mlx", "mlx-cascade"
@@ -695,6 +703,14 @@ class ScoutSettings(BaseSettings):
         description="Zoekt RPC wire protocol ('grpc_json' Connect or 'json_api').",
     )
     zoekt_timeout_seconds: float = Field(default=10.0, ge=0.5, le=120.0)
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+        ],
+        description="Allowed CORS origins for the web UI.",
+    )
     mcp_allowed_hosts: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [
             "127.0.0.1",
@@ -739,7 +755,7 @@ class ScoutSettings(BaseSettings):
     def zoekt_endpoint(self) -> str | None:
         return self.zoekt_endpoint_url
 
-    @field_validator("mcp_allowed_hosts", "mcp_allowed_origins", mode="before")
+    @field_validator("cors_origins", "mcp_allowed_hosts", "mcp_allowed_origins", mode="before")
     @classmethod
     def _parse_mcp_csv_or_list(cls, v: Any) -> list[str]:
         if v is None:
@@ -963,7 +979,7 @@ class ScoutSettings(BaseSettings):
                 allow_uk_ch_adequacy_regions=self.allow_uk_ch_adequacy_regions,
             )
         if (
-            self.embedding_model_id != "google/embeddinggemma-2"
+            self.embedding_model_id not in ("google/embeddinggemma-2", "Qwen/Qwen3-Embedding-0.6B")
             and "embedding_dimensions" not in self.model_fields_set
             and "SCOUT_EMBEDDING_DIMENSIONS" not in os.environ
         ):
