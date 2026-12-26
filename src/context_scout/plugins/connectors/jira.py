@@ -910,6 +910,20 @@ class JiraConnectorPlugin(SourceConnectorPlugin):
             if doc_chunks_to_insert:
                 if is_postgres:
                     repository.insert_doc_chunks_batch(conn, doc_chunks_to_insert)
+                    from context_scout.retrieval_v3.sync_bridge import (
+                        delete_doc_v3_records,
+                        mirror_chunks_to_v3,
+                    )
+
+                    if is_stale:
+                        delete_doc_v3_records(conn, domain_id, [f"jira:{issue.issue_key}"])
+                    else:
+                        mirror_chunks_to_v3(
+                            conn,
+                            doc_chunks_to_insert,
+                            tenant_id=effective_tenant_id,
+                            allowed_scopes_override=issue_allowed_scopes,
+                        )
                 else:
                     if principal is None and hasattr(repository, "_docs"):
                         # Purge old chunks once per ticket before inserting all new chunks
@@ -931,6 +945,10 @@ class JiraConnectorPlugin(SourceConnectorPlugin):
                             repository._doc_chunks[c.chunk_id] = c
 
                 items_indexed += len(doc_chunks_to_insert)
+            elif is_postgres:
+                from context_scout.retrieval_v3.sync_bridge import delete_doc_v3_records
+
+                delete_doc_v3_records(conn, domain_id, [f"jira:{issue.issue_key}"])
 
             items_updated += 1
 

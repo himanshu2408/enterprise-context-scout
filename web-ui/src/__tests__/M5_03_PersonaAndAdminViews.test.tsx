@@ -322,8 +322,10 @@ describe("M5-03 Persona, Admin, Production OIDC & Air-Gap Suite", () => {
     );
 
     fireEvent.click(screen.getByTestId("run-dryrun-probe-btn"));
-    expect(screen.getByTestId("dryrun-probe-result")).toHaveTextContent(
-      "PASS (Simulated UI Metadata Check): 1-step vLLM dry-run schema valid"
+    expect(
+      await screen.findByTestId("dryrun-probe-result")
+    ).toHaveTextContent(
+      "OFFLINE (Config Valid): On-disk config valid for 'code_architecture_scout'"
     );
 
     expect(screen.getByTestId("admin-purge-rbac-notice")).toBeInTheDocument();
@@ -572,7 +574,7 @@ describe("M5-03 Persona, Admin, Production OIDC & Air-Gap Suite", () => {
     }
   });
 
-  it("fails Dry-Run Probe + sanitizes host paths on invalid adapters", () => {
+  it("fails Dry-Run Probe + sanitizes host paths on invalid adapters", async () => {
     render(
       <SpecializationAdminView
         domains={[
@@ -609,13 +611,40 @@ describe("M5-03 Persona, Admin, Production OIDC & Air-Gap Suite", () => {
       />
     );
 
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.includes("/api/v1/admin/adapters/") && u.endsWith("/validate")) {
+        return new Response(
+          JSON.stringify({
+            domain_id: "data_engineering_scout",
+            status: "failed",
+            config_valid: false,
+            lora_enabled: true,
+            lora_rank: 0,
+            safetensors_bytes: 0,
+            adapter_valid: false,
+            sidecar_probed: true,
+            sidecar_online: false,
+            sidecar_endpoint: "http://127.0.0.1:8000/v1",
+            summary: "FAILED: Adapter validation failed for 'data_engineering_scout'.",
+            checks: [
+              "adapter_verified (is_valid): false",
+              "rank_bound (r <= 32): 0 (INVALID)",
+              "safetensors_bytes: 0 (MISSING)",
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return origFetch(input, init);
+    };
     fireEvent.click(screen.getByTestId("run-dryrun-probe-btn"));
-    const probeResult = screen.getByTestId("dryrun-probe-result");
-    expect(probeResult).toHaveTextContent(
-      "FAIL (Simulated UI Metadata Check):"
-    );
-    expect(probeResult).toHaveTextContent("safetensors_artifact: 0 B (MISSING)");
-    expect(probeResult).toHaveTextContent("rank_bound (r <= 32): 0 (MISSING)");
+    const probeResult = await screen.findByTestId("dryrun-probe-result");
+    expect(probeResult).toHaveTextContent("FAILED: Adapter validation failed");
+    expect(probeResult).toHaveTextContent("safetensors_bytes: 0 (MISSING)");
+    expect(probeResult).toHaveTextContent("rank_bound (r <= 32): 0 (INVALID)");
+    globalThis.fetch = origFetch;
 
     const sidecarTable = screen.getByTestId("adapter-sidecar-table");
     expect(sidecarTable).not.toHaveTextContent("/opt/workspace/");

@@ -785,24 +785,36 @@ async def test_live_compare_cross_market_regimes(quant_principal: PrincipalConte
 
 @pytest.mark.postgres
 @pytest.mark.asyncio
-async def test_code_repo_legacy_tool_aliases(eng_principal: PrincipalContext) -> None:
-    """Verifies all legacy tool aliases in code_repo_mcp execute successfully."""
+async def test_code_repo_legacy_tool_aliases_removed(eng_principal: PrincipalContext) -> None:
+    """Regression guard: duplicate legacy aliases are removed from code_repo_mcp tool list."""
     server = create_code_repo_mcp_server()
-    with bind_session_principal(eng_principal):
-        # grep_repo -> search_code_trigram
-        res_grep = await server.call_tool("grep_repo", {"query": "Kalman"})
-        data_grep = _extract_tool_payload(res_grep)
-        assert "matches" in data_grep
-
-        # search_ast_symbols -> lookup_ast_symbol
-        res_sym = await server.call_tool("search_ast_symbols", {"symbol_name": "GARCH11Model"})
-        data_sym = _extract_tool_payload(res_sym)
-        assert "symbols" in data_sym
-
-        # list_github_issues -> search_github_issues
-        res_iss = await server.call_tool("list_github_issues", {"query": "Kalman"})
-        data_iss = _extract_tool_payload(res_iss)
-        assert "issues" in data_iss
+    tools = await server.list_tools()
+    names = {t.name for t in tools}
+    for removed in (
+        "search_ast_symbols",
+        "get_symbol_definition",
+        "get_symbol_callers",
+        "grep_repo",
+        "list_github_issues",
+    ):
+        assert removed not in names, f"Duplicate legacy alias '{removed}' must not be registered"
+    for canonical in (
+        "search_code_trigram",
+        "lookup_ast_symbol",
+        "expand_ast_1hop_closure",
+        "slice_file_lines",
+        "search_github_issues",
+        "assemble_verified_context_pack",
+        "list_repo_branches_and_mrs",
+        "inspect_mr_overlay_diff",
+        "slice_branch_or_mr_file",
+    ):
+        tool = next(t for t in tools if t.name == canonical)
+        props = (tool.input_schema or {}).get("properties", {})
+        assert "domain_id" in props, f"Canonical tool '{canonical}' must accept optional domain_id"
+    slice_tool = next(t for t in tools if t.name == "slice_file_lines")
+    repo_prop = (slice_tool.input_schema or {}).get("properties", {}).get("repo_name", {})
+    assert repo_prop.get("default") != "enterprise-context-scout"
 
 
 @pytest.mark.postgres

@@ -179,9 +179,7 @@ class HydratedContext(_StrictModel):
 class PipelineConfig(_StrictModel):
     """Runtime configuration for RetrievalV3Pipeline (forbids gold labels/question_type)."""
 
-    domain_id_v1: str
-    domain_id_v2: str
-    whole_doc_domain_id: str
+    domain_id: str
     rrf_k: int = Field(default=60, ge=1)
     pool_top_k: int = Field(default=250, ge=1, le=500)
     stage2_top_k: int = Field(default=40, ge=1, le=250)

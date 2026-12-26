@@ -914,7 +914,7 @@ def test_gemini_executor_model_validation_and_budget_enforcement(
     assert exec_fast.model_id == "gemini-3.8-flash"
 
     exec_frontier = GeminiImplementationExecutor(model_id=FRONTIER_REASONING_MODEL_ID, api_key=None)
-    assert exec_frontier.model_id == "gemini-4-argon"
+    assert exec_frontier.model_id == "gemini-4-carbon"
 
     # Invalid unapproved model rejected
     with pytest.raises(ValueError, match="violates ModelGovernancePolicy"):

@@ -12,12 +12,13 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { applyHandoff, previewHandoff } from "../api/client";
+import { applyHandoff, fetchModelPricing, previewHandoff } from "../api/client";
 import {
   ContextPack,
   HandoffApplyResponse,
   HandoffExportFormat,
   HandoffPreviewResponse,
+  ModelPricingEntry,
   PrincipalContext,
   SliceFeedbackMap,
   SliceFeedbackStatus,
@@ -31,12 +32,9 @@ export interface FrontierHandoffModalProps {
   principal: PrincipalContext;
 }
 
-type FrontierModelChoice =
-  | "gemini-4-hydrogen"
-  | "gemini-4-neon"
-  | "gemini-4-carbon"
-  | "gemini-3.8-flash"
-  | "gemini-4-argon";
+type FrontierModelChoice = string;
+
+const DEFAULT_FRONTIER_MODEL_ID = "gemini-4-carbon";
 
 const EXPORT_FORMAT_OPTIONS: Array<{
   id: HandoffExportFormat;
@@ -261,7 +259,25 @@ export const FrontierHandoffModal: React.FC<FrontierHandoffModalProps> = ({
   principal,
 }) => {
   const [selectedModel, setSelectedModel] =
-    useState<FrontierModelChoice>("gemini-4-argon");
+    useState<FrontierModelChoice>(DEFAULT_FRONTIER_MODEL_ID);
+  const [frontierModels, setFrontierModels] = useState<ModelPricingEntry[]>([]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    void fetchModelPricing()
+      .then((catalog) => {
+        if (!active) return;
+        setFrontierModels(catalog.frontier_models);
+      })
+      .catch(() => {
+        if (!active) return;
+        setFrontierModels([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
   const [exportFormat, setExportFormat] =
     useState<HandoffExportFormat>("claude_xml");
   const [sliceFeedback, setSliceFeedback] = useState<SliceFeedbackMap>({});
@@ -457,61 +473,63 @@ export const FrontierHandoffModal: React.FC<FrontierHandoffModalProps> = ({
         <div className="modal-model-bar">
           <span className="field-label">Frontier Executor Model:</span>
           <div className="model-btn-group">
-            <button
-              type="button"
-              className={`model-choice-btn ${
-                selectedModel === "gemini-4-hydrogen" ? "model-choice-active" : ""
-              }`}
-              onClick={() => setSelectedModel("gemini-4-hydrogen")}
-              data-testid="select-model-hydrogen"
-              disabled={applying}
-            >
-              Gemini 4 Hydrogen
-            </button>
-            <button
-              type="button"
-              className={`model-choice-btn ${
-                selectedModel === "gemini-4-neon" ? "model-choice-active" : ""
-              }`}
-              onClick={() => setSelectedModel("gemini-4-neon")}
-              data-testid="select-model-neon"
-              disabled={applying}
-            >
-              Gemini 4 Neon
-            </button>
-            <button
-              type="button"
-              className={`model-choice-btn ${
-                selectedModel === "gemini-4-carbon" ? "model-choice-active" : ""
-              }`}
-              onClick={() => setSelectedModel("gemini-4-carbon")}
-              data-testid="select-model-carbon"
-              disabled={applying}
-            >
-              Gemini 4 Carbon
-            </button>
-            <button
-              type="button"
-              className={`model-choice-btn ${
-                selectedModel === "gemini-3.8-flash" ? "model-choice-active" : ""
-              }`}
-              onClick={() => setSelectedModel("gemini-3.8-flash")}
-              data-testid="select-model-flash"
-              disabled={applying}
-            >
-              Gemini 3.8 Flash
-            </button>
-            <button
-              type="button"
-              className={`model-choice-btn ${
-                selectedModel === "gemini-4-argon" ? "model-choice-active" : ""
-              }`}
-              onClick={() => setSelectedModel("gemini-4-argon")}
-              data-testid="select-model-argon"
-              disabled={applying}
-            >
-              Gemini 4 Argon
-            </button>
+            {(frontierModels.length > 0
+              ? frontierModels
+              : [
+                  {
+                    model_id: "gemini-3.8-flash",
+                    display_name: "Gemini 3.8 Flash",
+                  },
+                  {
+                    model_id: "gemini-3.1-pro-preview",
+                    display_name: "Gemini 3.1 Pro Preview",
+                  },
+                  {
+                    model_id: "gemini-4-hydrogen",
+                    display_name: "Gemini 4 Hydrogen",
+                  },
+                  {
+                    model_id: "gemini-4-neon",
+                    display_name: "Gemini 4 Neon",
+                  },
+                  {
+                    model_id: "gemini-4-carbon",
+                    display_name: "Gemini 4 Carbon",
+                  },
+                  {
+                    model_id: "claude-sonnet-5-5",
+                    display_name: "Claude Sonnet 5.5",
+                  },
+                  {
+                    model_id: "claude-opus-5-5",
+                    display_name: "Claude Opus 5.5",
+                  },
+                  {
+                    model_id: "gpt-6.2-sol",
+                    display_name: "GPT-6.2 Sol",
+                  },
+                  {
+                    model_id: "gpt-6.3-astra",
+                    display_name: "GPT-6.3 Astra",
+                  },
+                ]
+            ).map((model) => {
+              const shortTestKey = model.model_id.replace(/^gemini-(?:4|3\.\d)-/, "");
+              return (
+                <button
+                  key={model.model_id}
+                  type="button"
+                  className={`model-choice-btn ${
+                    selectedModel === model.model_id ? "model-choice-active" : ""
+                  }`}
+                  onClick={() => setSelectedModel(model.model_id)}
+                  data-testid={`select-model-${shortTestKey}`}
+                  disabled={applying}
+                >
+                  {model.display_name}
+                </button>
+              );
+            })}
           </div>
         </div>
 

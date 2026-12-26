@@ -159,9 +159,11 @@ def test_onboarding_embedding_fallback_without_hf_token(monkeypatch: pytest.Monk
     assert dims == 768
     assert space_id == "qwen3-embedding-0.6b-768"
 
-    # When embeddinggemma-2 IS cached locally or token is set, honor it at 768d.
+    # When embeddinggemma-2 is explicitly requested and cached locally, honor it at 768d.
     monkeypatch.setattr(onb_mod, "is_model_cached_locally", lambda _m: True)
-    g_model, g_dims, g_space = embedder_mod.resolve_onboarding_embedding_model()
+    g_model, g_dims, g_space = embedder_mod.resolve_onboarding_embedding_model(
+        "google/embeddinggemma-2"
+    )
     assert g_model == "google/embeddinggemma-2"
     assert g_dims == 768
     assert g_space == "embeddinggemma-2-768"
@@ -338,6 +340,7 @@ def test_v3_ingest_rls_isolation_api_and_mcp_roundtrip(
             dom_resp = client.get("/api/v1/domains")
             assert dom_resp.status_code == 200
             dom_entry = next(d for d in dom_resp.json()["domains"] if d["domain_id"] == domain_id)
+            assert dom_entry["doc_documents_count"] == 2
             assert dom_entry["v3_documents_count"] == 2
 
             # Offline synthesis fails closed ($0, MODEL_UNAVAILABLE) with retrieved doc hints.
@@ -354,7 +357,9 @@ def test_v3_ingest_rls_isolation_api_and_mcp_roundtrip(
             assert off_body["diagnostic"]["is_abstention"] is True
             assert off_body["diagnostic"]["paid_tokens_spent"] == 0
             assert off_body["diagnostic"]["failure_check"] == "MODEL_UNAVAILABLE"
-            assert off_body["trace_attributes"]["context_scout.retrieval_engine"] == "v3_whole_doc"
+            assert (
+                off_body["trace_attributes"]["context_scout.retrieval_engine"] == "whole_doc_hybrid"
+            )
 
             # Missing / unrelated evidence fails closed at $0 spend.
             app.dependency_overrides[get_local_gemma_client] = lambda: _StubSynthesisLLMClient(
@@ -394,7 +399,9 @@ def test_v3_ingest_rls_isolation_api_and_mcp_roundtrip(
             assert ok_body["citations"]
             assert ok_body["citations"][0]["doc_id"] == arch_doc_id
             assert ok_body["citations"][0]["verbatim_quote"] == quote_line
-            assert ok_body["trace_attributes"]["context_scout.retrieval_engine"] == "v3_whole_doc"
+            assert (
+                ok_body["trace_attributes"]["context_scout.retrieval_engine"] == "whole_doc_hybrid"
+            )
 
         # (d) LiveV3DocumentService always fuses PGWholeDocLexicalChannel
         svc = LiveV3DocumentService(

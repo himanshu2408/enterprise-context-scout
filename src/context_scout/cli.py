@@ -536,6 +536,9 @@ def cmd_seed_demo(
             conn.execute("DELETE FROM ast_symbols WHERE domain_id = %s", (target_dom,))
             conn.execute("DELETE FROM code_files WHERE domain_id = %s", (target_dom,))
             conn.execute("DELETE FROM doc_chunks WHERE domain_id = %s", (target_dom,))
+            from context_scout.retrieval_v3.sync_bridge import delete_domain_doc_v3_records
+
+            delete_domain_doc_v3_records(conn, target_dom)
             conn.execute("DELETE FROM repositories WHERE domain_id = %s", (target_dom,))
 
         # Purge stale execution_telemetry for built-in demo_* principals & reset in-memory tracker.
@@ -617,10 +620,14 @@ def cmd_seed_demo(
             ast_edges=poly_ast_edges,
         )
 
-        # Batch-insert doc chunks (500 per batch)
+        # Batch-insert doc chunks (500 per batch) and mirror whole docs to doc_documents_v3
+        from context_scout.retrieval_v3.sync_bridge import mirror_chunks_to_v3
+
         for chunk_list in (wiki_chunks, doc_chunk_records, de_chunk_records):
             for start in range(0, len(chunk_list), 500):
                 pg_repo.insert_doc_chunks_batch(conn, chunk_list[start : start + 500])
+            if chunk_list:
+                mirror_chunks_to_v3(conn, chunk_list, tenant_id=resolved_tid)
 
         now_dt = datetime.now(UTC)
         pg_repo.upsert_domain_sync_manifest(

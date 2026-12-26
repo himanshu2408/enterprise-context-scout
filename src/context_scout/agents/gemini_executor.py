@@ -55,7 +55,7 @@ from context_scout.telemetry.cost_governance import (
 
 logger = logging.getLogger(__name__)
 DEFAULT_FAST_MODEL_ID: Final[str] = "gemini-3.8-flash"
-FRONTIER_REASONING_MODEL_ID: Final[str] = "gemini-4-argon"
+FRONTIER_REASONING_MODEL_ID: Final[str] = "gemini-4-carbon"
 _DEFAULT_YAML_COST_ESTIMATOR: Final[PaidComputeCostEstimator] = PaidComputeCostEstimator()
 FRONTIER_COST_PER_MILLION_INPUT: Final[float] = _DEFAULT_YAML_COST_ESTIMATOR.get_pricing_record(
     FRONTIER_REASONING_MODEL_ID
@@ -153,9 +153,11 @@ class GeminiImplementationExecutor:
         self.allow_non_eu_regions = allow_non_eu_regions or os.environ.get(
             "SCOUT_ALLOW_NON_EU_REGIONS", ""
         ).strip().lower() in ("true", "1")
-        self.allow_uk_ch_adequacy_regions = allow_uk_ch_adequacy_regions or os.environ.get(
-            "SCOUT_ALLOW_UK_CH_ADEQUACY_REGIONS", ""
-        ).strip().lower() in ("true", "1", "yes")
+        from context_scout.config import ScoutSettings
+
+        self.allow_uk_ch_adequacy_regions = bool(
+            allow_uk_ch_adequacy_regions or ScoutSettings().allow_uk_ch_adequacy_regions
+        )
 
         # Resolve GCP Project
         self.project = (

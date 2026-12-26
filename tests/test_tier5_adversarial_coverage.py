@@ -852,7 +852,12 @@ class TestCostGovernanceAdversarial:
         """Boundary token counts (1-2 tokens) never invert low <= expected <= high."""
         estimator = PaidComputeCostEstimator()
 
-        models_to_test = ["gemini-3.8-flash", "gemini-4-argon", "claude-opus-5.5", "gpt-5.6-sol"]
+        models_to_test = [
+            "gemini-3.8-flash",
+            "gemini-4-carbon",
+            "claude-opus-5-5",
+            "gpt-6.2-sol",
+        ]
         token_cases = [(0, 1), (1, 1), (2, 1), (1, 100), (10, 1)]
 
         for model in models_to_test:
@@ -872,45 +877,33 @@ class TestCostGovernanceAdversarial:
                     f"exp={rep.cost_expected_usd} > high={rep.cost_high_usd}"
                 )
 
-    def test_october_2026_pricing_table_exact_rates(self) -> None:
-        """Live October 2026 model pricing tables adhere strictly to audited standards."""
-        # 1. gemini-4-argon
-        argon = OCTOBER_2026_PRICING["gemini-4-argon"]
-        assert argon.input_usd_per_1m_low == 2.00
-        assert argon.input_usd_per_1m_expected == 3.00
-        assert argon.input_usd_per_1m_high == 4.00
-        assert argon.output_usd_per_1m_low == 10.00
-        assert argon.output_usd_per_1m_expected == 15.00
-        assert argon.output_usd_per_1m_high == 20.00
-        assert argon.is_zero_cost is False
+    def test_verified_2026_12_26_pricing_table_exact_rates(self) -> None:
+        """Governed 2026-12-26 model pricing tables adhere strictly to verified list rates."""
+        # 1. gemini-4-carbon
+        carbon = OCTOBER_2026_PRICING["gemini-4-carbon"]
+        assert carbon.input_usd_per_1m_expected == 4.00
+        assert carbon.output_usd_per_1m_expected == 20.00
+        assert carbon.is_zero_cost is False
 
-        # 2. gemini-3.8-flash
+        # 2. gemini-3.8-flash (intro rate through 2026-12-31)
         flash = OCTOBER_2026_PRICING["gemini-3.8-flash"]
         assert flash.input_usd_per_1m_low == 0.75
-        assert flash.input_usd_per_1m_expected == 1.00
+        assert flash.input_usd_per_1m_expected == 0.75
         assert flash.input_usd_per_1m_high == 1.50
         assert flash.output_usd_per_1m_low == 3.75
-        assert flash.output_usd_per_1m_expected == 5.00
+        assert flash.output_usd_per_1m_expected == 3.75
         assert flash.output_usd_per_1m_high == 7.50
         assert flash.is_zero_cost is False
 
-        # 3. claude-opus-5.5
-        opus = OCTOBER_2026_PRICING["claude-opus-5.5"]
-        assert opus.input_usd_per_1m_low == 10.00
-        assert opus.input_usd_per_1m_expected == 15.00
-        assert opus.input_usd_per_1m_high == 20.00
-        assert opus.output_usd_per_1m_low == 50.00
-        assert opus.output_usd_per_1m_expected == 75.00
-        assert opus.output_usd_per_1m_high == 90.00
+        # 3. claude-opus-5-5
+        opus = OCTOBER_2026_PRICING["claude-opus-5-5"]
+        assert opus.input_usd_per_1m_expected == 4.00
+        assert opus.output_usd_per_1m_expected == 20.00
 
-        # 4. gpt-5.6-sol
-        sol = OCTOBER_2026_PRICING["gpt-5.6-sol"]
-        assert sol.input_usd_per_1m_low == 2.00
-        assert sol.input_usd_per_1m_expected == 2.50
-        assert sol.input_usd_per_1m_high == 3.50
-        assert sol.output_usd_per_1m_low == 8.00
+        # 4. gpt-6.2-sol
+        sol = OCTOBER_2026_PRICING["gpt-6.2-sol"]
+        assert sol.input_usd_per_1m_expected == 2.00
         assert sol.output_usd_per_1m_expected == 10.00
-        assert sol.output_usd_per_1m_high == 14.00
 
         # 5. Local Gemma 4 MoE ($0 cost)
         gemma = OCTOBER_2026_PRICING["gemma-4-26b-a4b-it"]

@@ -375,8 +375,8 @@ def test_open_weights_executor_rejects_retired_and_cloud_models() -> None:
         "codegemma-7b",
         "gemma-3-27b-it",
         "gemini-3.8-flash",
-        "claude-sonnet-5.5",
-        "gpt-5.6-sol",
+        "claude-sonnet-5-5",
+        "gpt-6.2-sol",
     ):
         with pytest.raises(ValueError):
             OpenWeightsVLLMExecutor(model_id=blocked)

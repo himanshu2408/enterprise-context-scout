@@ -3,7 +3,7 @@
 Provides typed read tools for any custom document, research, legal, medical, or
 enterprise knowledge corpus onboarded via `context-scout init-domain --kind knowledge|research`,
 enforcing out-of-band PrincipalContext authorization (SEC-04), Forced RLS, 3-Way Normalized
-RRF retrieval, VAL-02 NFKC verbatim quote verification, and hard payload caps (<=10 items, <=32 KB).
+RRF retrieval, VAL-02 NFKC verbatim quote verification, and hard caps (<=25 items, <=128 KB).
 """
 
 from __future__ import annotations
@@ -131,7 +131,7 @@ def create_doc_corpus_mcp_server(
                                 if linked
                                 else f"v3://{domain_id}/{d.doc_id}",
                                 "section_heading": linked[2] if linked else "full_document",
-                                "verbatim_content": d.content[:2000],
+                                "verbatim_content": d.content,
                                 "source_type": d.source_type,
                                 "date_hint": d.date_hint,
                                 "merged_row_count": d.merged_row_count,
@@ -332,6 +332,63 @@ def create_doc_corpus_mcp_server(
             )
             if is_pg_repo:
                 sync_custom_domain_corpus_if_needed(domain_id, require_manifest=True)
+
+            conn_mgr = getattr(effective_repo, "connection_manager", None)
+            if conn_mgr is not None:
+                from context_scout.retrieval_v3.channels import fetch_documents_v3_by_ids
+
+                with conn_mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as (
+                    conn
+                ):
+                    v3_rows = conn.execute(
+                        "SELECT doc_id FROM doc_documents_v3 "
+                        "WHERE domain_id = %s AND (doc_id = %s OR doc_title ILIKE %s) "
+                        "LIMIT %s;",
+                        (domain_id, doc_id, f"%{doc_id}%", MAX_PAYLOAD_ITEMS),
+                    ).fetchall()
+                v3_ids = [str(r[0]) for r in v3_rows if r and r[0]]
+                if v3_ids:
+                    docs_map = fetch_documents_v3_by_ids(
+                        conn_mgr,
+                        tenant_id=str(principal.tenant_id),
+                        principal_scopes=[str(s) for s in principal.allowed_scopes],
+                        domain_id=domain_id,
+                        doc_ids=v3_ids,
+                    )
+                    v3_items: list[dict[str, Any]] = []
+                    for did in v3_ids:
+                        drec = docs_map.get(did)
+                        if drec is None:
+                            continue
+                        content_txt = str(drec.get("content") or "")
+                        if section_query:
+                            sq_l = section_query.lower()
+                            blocks = [b.strip() for b in content_txt.split("\n\n") if b.strip()]
+                            hit_blocks = [b for b in blocks if sq_l in b.lower()]
+                            if hit_blocks:
+                                content_txt = "\n\n".join(hit_blocks)
+                        v3_items.append(
+                            {
+                                "chunk_id": did,
+                                "doc_id": did,
+                                "doc_title": str(drec.get("title") or did),
+                                "source_uri": f"v3://{domain_id}/{did}",
+                                "section_heading": section_query or "full_document",
+                                "verbatim_content": content_txt,
+                                "source_type": str(drec.get("source_type") or ""),
+                                "retrieval_engine": "whole_doc_hybrid",
+                            }
+                        )
+                    if v3_items:
+                        return bound_payload_dict(
+                            {
+                                "domain_id": domain_id,
+                                "doc_id": doc_id,
+                                "retrieval_engine": "whole_doc_hybrid",
+                                "count": len(v3_items),
+                                "items": v3_items,
+                            }
+                        )
 
             visible_chunks = [
                 c

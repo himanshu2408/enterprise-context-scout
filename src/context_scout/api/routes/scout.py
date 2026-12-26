@@ -39,6 +39,10 @@ from context_scout.api.dependencies import (
     get_telemetry_tracer,
     get_workflow_singleton,
 )
+from context_scout.api.routes.scout_v3_bridge import (
+    _emit_v3_stage_events,
+    _try_run_v3_document_query,
+)
 from context_scout.api.schemas import (
     ScoutQueryResponse,
     ScoutStreamRequest,
@@ -75,14 +79,14 @@ router = APIRouter(tags=["Scout"])
 _STAGE_TITLES: dict[int, str] = {
     1: "Stage 1: Auth, Guardrail & Query Plan",
     2: "Stage 2: Hybrid Retrieval & AST Closure",
-    3: "Stage 3: Local Gemma-4 Synthesis & Facet Grounding",
+    3: "Stage 3: Local Synthesis & Facet Grounding",
     4: "Stage 4: Pre-Flight Sufficiency Gate",
 }
 
 _FEDERATED_STAGE_TITLES: dict[int, str] = {
     1: "Stage 1: Auth, Guardrail & Query Plan",
     2: "Stage 2: Multi-Domain Hybrid Retrieval & AST Closure",
-    3: "Stage 3: Local Gemma-4 Synthesis & Facet Grounding",
+    3: "Stage 3: Local Synthesis & Facet Grounding",
     4: "Stage 4: Pre-Flight Sufficiency Gate",
 }
 
@@ -298,68 +302,6 @@ def _record_scout_metrics_and_audit(
         )
 
 
-def _resolve_v3_llm_backend(local_client: Any) -> Any | None:
-    """Returns a live V3 synthesis backend or None (fail-closed, never fabricates)."""
-    if local_client is None or getattr(local_client, "offline_mode", False):
-        return None
-    if hasattr(local_client, "generate") and callable(local_client.generate):
-        return local_client
-    endpoint = str(getattr(local_client, "endpoint_url", "") or "").rstrip("/")
-    if endpoint.endswith("/v1"):
-        endpoint = endpoint[:-3]
-    if endpoint and hasattr(local_client, "is_online"):
-        try:
-            if bool(local_client.is_online()):
-                from context_scout.retrieval_v3.verify import OpenAICompatibleLLMBackend
-
-                model_id = str(getattr(local_client, "model_id", "") or "google/gemma-4-26B-A4B-it")
-                return OpenAICompatibleLLMBackend(base_url=endpoint, model_id=model_id)
-        except Exception as exc:
-            logger.debug("V3 LLM backend online probe failed (%s): %s", type(exc).__name__, exc)
-    return None
-
-
-def _try_run_v3_document_query(
-    *,
-    repo: Any,
-    principal: PrincipalContext,
-    domain_id: str,
-    query: str,
-    trace_id: str,
-    source_filter: SourceFilter,
-    local_client: Any,
-) -> tuple[ImplementationContextPack | InsufficientContextDiagnostic, dict[str, Any]] | None:
-    """Routes doc_documents_v3-populated domains through LiveV3DocumentService under FORCE RLS."""
-    if domain_id == "federated_all" or source_filter not in {"all", "wiki"}:
-        return None
-    conn_mgr = getattr(repo, "connection_manager", None)
-    if conn_mgr is None:
-        return None
-    from context_scout.retrieval_v3.live_service import (
-        LiveV3DocumentService,
-        has_v3_documents,
-    )
-
-    if not has_v3_documents(conn_mgr, principal, domain_id):
-        return None
-    svc = LiveV3DocumentService(conn_mgr)
-    llm_backend = _resolve_v3_llm_backend(local_client)
-    res, v3_ret = svc.run_query_pack(
-        query,
-        principal=principal,
-        domain_id=domain_id,
-        trace_id=trace_id,
-        llm_backend=llm_backend,
-    )
-    meta: dict[str, Any] = {
-        "context_scout.retrieval_engine": "v3_whole_doc",
-        "context_scout.v3_route": v3_ret.hydrated.route,
-        "context_scout.v3_channels": v3_ret.channels_used,
-        "context_scout.v3_docs_retrieved": len(v3_ret.hydrated.documents),
-    }
-    return res, meta
-
-
 def _resolve_domain_manifest(
     registry: DomainRegistry,
     domain_id: str,
@@ -448,26 +390,59 @@ def query_scout(
                 emit_token_deltas=False,
             ):
                 if request.domain_id == "federated_all":
-                    coordinator = get_workflow_singleton(
-                        FederatedScoutCoordinator,
-                        http_request=http_request,
-                        registry=registry,
-                        repo=repo,
-                        local_client=local_client,
-                        federated_domain_id=request.domain_id,
+                    v3_fed_out = (
+                        _try_run_v3_document_query(
+                            repo=repo,
+                            principal=principal,
+                            domain_id=request.domain_id,
+                            query=request.query,
+                            trace_id=active_trace_id,
+                            source_filter=request.source_filter,
+                            local_client=local_client,
+                            registry=registry,
+                        )
+                        if request.source_filter == "wiki"
+                        else None
                     )
-                    result = coordinator.run(
-                        user_prompt=request.query,
-                        principal=principal,
-                        trace_id=active_trace_id,
-                        normalized_rrf_score=None,
-                        doc_chunks=None,
-                        max_bounce_backs=request.max_bounce_backs,
-                        source_filter=request.source_filter,
-                        session_id=request.session_id,
-                        branch_id=request.branch_id or request.snapshot_id,
-                        graph_mode=request.graph_mode,
-                    )
+                    if v3_fed_out is not None:
+                        result, v3_trace_meta = v3_fed_out
+                    else:
+                        coordinator = get_workflow_singleton(
+                            FederatedScoutCoordinator,
+                            http_request=http_request,
+                            registry=registry,
+                            repo=repo,
+                            local_client=local_client,
+                            federated_domain_id=request.domain_id,
+                        )
+                        result = coordinator.run(
+                            user_prompt=request.query,
+                            principal=principal,
+                            trace_id=active_trace_id,
+                            normalized_rrf_score=None,
+                            doc_chunks=None,
+                            max_bounce_backs=request.max_bounce_backs,
+                            source_filter=request.source_filter,
+                            session_id=request.session_id,
+                            branch_id=request.branch_id or request.snapshot_id,
+                            graph_mode=request.graph_mode,
+                        )
+                        if (
+                            not isinstance(result, ImplementationContextPack)
+                            and request.source_filter == "all"
+                        ):
+                            v3_fallback_out = _try_run_v3_document_query(
+                                repo=repo,
+                                principal=principal,
+                                domain_id=request.domain_id,
+                                query=request.query,
+                                trace_id=active_trace_id,
+                                source_filter=request.source_filter,
+                                local_client=local_client,
+                                registry=registry,
+                            )
+                            if v3_fallback_out is not None:
+                                result, v3_trace_meta = v3_fallback_out
                 else:
                     v3_out = _try_run_v3_document_query(
                         repo=repo,
@@ -477,6 +452,7 @@ def query_scout(
                         trace_id=active_trace_id,
                         source_filter=request.source_filter,
                         local_client=local_client,
+                        registry=registry,
                     )
                     if v3_out is not None:
                         result, v3_trace_meta = v3_out
@@ -518,8 +494,8 @@ def query_scout(
 
             safe_pid = pseudonymize_actor_if_enabled(principal.user_id, principal.tenant_id)
             trace_attrs: dict[str, Any] = {
-                "gen_ai.system": "gemma",
-                "gen_ai.request.model": "gemma-4-26B-A4B-it",
+                "gen_ai.system": api_provider,
+                "gen_ai.request.model": api_model_id,
                 "context_scout.principal_id": safe_pid,
                 "context_scout.principal_role": principal.role.value,
                 "context_scout.domain_id": result.domain_id,
@@ -695,7 +671,10 @@ async def stream_scout(
             except RuntimeError:
                 return
 
+        v3_stream_meta: dict[str, Any] = {}
+
         async def run_worker() -> ImplementationContextPack | InsufficientContextDiagnostic:
+            nonlocal v3_stream_meta
             try:
                 if request.normalized_rrf_score is not None:
                     logger.debug(
@@ -715,13 +694,35 @@ async def stream_scout(
                     )
 
                     def _run_fed() -> ImplementationContextPack | InsufficientContextDiagnostic:
+                        nonlocal v3_stream_meta
                         with stream_execution_context(
                             on_token_delta=push_stage_event,
                             principal=principal,
                             session_id=request.session_id,
                             speed_tier=request.speed_tier,
                         ):
-                            return cast(
+                            if request.source_filter == "wiki":
+                                v3_fed_out = _try_run_v3_document_query(
+                                    repo=repo,
+                                    principal=principal,
+                                    domain_id=request.domain_id,
+                                    query=request.query,
+                                    trace_id=active_trace_id,
+                                    source_filter=request.source_filter,
+                                    local_client=local_client,
+                                    registry=registry,
+                                )
+                                if v3_fed_out is not None:
+                                    v3_res, v3_meta = v3_fed_out
+                                    v3_stream_meta = v3_meta
+                                    _emit_v3_stage_events(
+                                        push_stage_event,
+                                        v3_res,
+                                        v3_meta,
+                                        principal.allowed_scopes,
+                                    )
+                                    return v3_res
+                            fed_res = cast(
                                 ImplementationContextPack | InsufficientContextDiagnostic,
                                 coordinator.run(
                                     user_prompt=request.query,
@@ -737,6 +738,31 @@ async def stream_scout(
                                     graph_mode=request.graph_mode,
                                 ),
                             )
+                            if (
+                                not isinstance(fed_res, ImplementationContextPack)
+                                and request.source_filter == "all"
+                            ):
+                                v3_fb = _try_run_v3_document_query(
+                                    repo=repo,
+                                    principal=principal,
+                                    domain_id=request.domain_id,
+                                    query=request.query,
+                                    trace_id=active_trace_id,
+                                    source_filter=request.source_filter,
+                                    local_client=local_client,
+                                    registry=registry,
+                                )
+                                if v3_fb is not None:
+                                    v3_res, v3_meta = v3_fb
+                                    v3_stream_meta = v3_meta
+                                    _emit_v3_stage_events(
+                                        push_stage_event,
+                                        v3_res,
+                                        v3_meta,
+                                        principal.allowed_scopes,
+                                    )
+                                    return v3_res
+                            return fed_res
 
                     return await asyncio.to_thread(_run_fed)
                 workflow = get_workflow_singleton(
@@ -748,6 +774,7 @@ async def stream_scout(
                 )
 
                 def _run_single() -> ImplementationContextPack | InsufficientContextDiagnostic:
+                    nonlocal v3_stream_meta
                     with stream_execution_context(
                         on_token_delta=push_stage_event,
                         principal=principal,
@@ -762,20 +789,16 @@ async def stream_scout(
                             trace_id=active_trace_id,
                             source_filter=request.source_filter,
                             local_client=local_client,
+                            registry=registry,
                         )
                         if v3_out is not None:
                             v3_res, v3_meta = v3_out
-                            push_stage_event(
-                                {
-                                    "event_type": "stage_update",
-                                    "stage": 2,
-                                    "stage_name": "Stage 2: V3 Whole-Doc Hybrid Retrieval",
-                                    "status": "completed",
-                                    "details": (
-                                        f"Retrieved {v3_meta['context_scout.v3_docs_retrieved']} "
-                                        f"whole docs ({v3_meta['context_scout.v3_route']})"
-                                    ),
-                                }
+                            v3_stream_meta = v3_meta
+                            _emit_v3_stage_events(
+                                push_stage_event,
+                                v3_res,
+                                v3_meta,
+                                principal.allowed_scopes,
                             )
                             return v3_res
                         return cast(
@@ -849,7 +872,7 @@ async def stream_scout(
                                 )
                             elif req_stage == 2:
                                 fill_detail = (
-                                    f"Local Gemma 4 synthesis completed for '{request.domain_id}' "
+                                    f"Hybrid retrieval completed for '{request.domain_id}' "
                                     f"at $0 paid tokens in {elapsed_ms} ms"
                                 )
                             else:
@@ -995,14 +1018,14 @@ async def stream_scout(
                 elif req_stage == 2:
                     if isinstance(result, ImplementationContextPack):
                         detail = (
-                            f"Local Gemma 4 synthesis for '{request.domain_id}' prepared "
+                            f"Hybrid retrieval for '{request.domain_id}' prepared "
                             f"{len(result.code_slices)} slice(s) and "
                             f"{len(result.supporting_doc_citations)} citation(s) "
                             f"at $0 paid tokens ({latency_ms} ms)"
                         )
                     else:
                         detail = (
-                            f"Local Gemma 4 synthesis for '{request.domain_id}' "
+                            f"Hybrid retrieval for '{request.domain_id}' "
                             f"evaluated query at $0 paid tokens ({latency_ms} ms)"
                         )
                 else:
@@ -1100,6 +1123,15 @@ async def stream_scout(
                 pack=result,
                 token_savings=savings,
                 stage_traces=list(result.stage_traces),
+                v3_route=(
+                    str(v3_stream_meta["context_scout.v3_route"])
+                    if v3_stream_meta.get("context_scout.v3_route") is not None
+                    else None
+                ),
+                v3_channels=[
+                    str(ch) for ch in (v3_stream_meta.get("context_scout.v3_channels") or [])
+                ],
+                v3_docs_retrieved=int(v3_stream_meta.get("context_scout.v3_docs_retrieved") or 0),
             )
             yield f"event: context_pack_ready\ndata: {ready_event.model_dump_json()}\n\n"
         else:

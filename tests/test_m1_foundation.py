@@ -49,7 +49,7 @@ def test_google_only_model_policy_enforcement() -> None:
     assert validate_model_id("google/embeddinggemma-2") == "google/embeddinggemma-2"
     assert validate_model_id("google/shieldgemma-2-2b-it") == "google/shieldgemma-2-2b-it"
     assert validate_model_id("gemini-3.8-flash") == "gemini-3.8-flash"
-    assert validate_model_id("gemini-4-argon") == "gemini-4-argon"
+    assert validate_model_id("gemini-4-carbon") == "gemini-4-carbon"
 
     # Approved BYO open-weights families from config/model_registry.yaml
     for approved_byo in [

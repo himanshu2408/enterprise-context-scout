@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
@@ -9,7 +10,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from context_scout.api.dependencies import get_principal_context, get_repository
+from context_scout.agents.domain_registry import DomainRegistry
+from context_scout.api.dependencies import (
+    get_domain_registry,
+    get_principal_context,
+    get_repo_root,
+    get_repository,
+)
 from context_scout.api.schemas import (
     _reject_nul_or_surrogate_str,
     reject_nul_and_surrogates_recursive,
@@ -25,6 +32,7 @@ from context_scout.security.audit_chain import (
 )
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
+logger = logging.getLogger(__name__)
 
 
 class AdminPurgeRequest(BaseModel):
@@ -260,9 +268,160 @@ def export_audit_events(
     return PlainTextResponse(content=body, media_type="application/x-ndjson")
 
 
+class AdapterValidationRequest(BaseModel):
+    """Optional parameters for real backend adapter & sidecar validation."""
+
+    probe_sidecar: bool = True
+
+
+class AdapterValidationResponse(BaseModel):
+    """Honest adapter artifact & live sidecar probe response (never simulates PASS)."""
+
+    domain_id: str
+    status: Literal[
+        "verified_live",
+        "config_valid_sidecar_offline",
+        "config_valid_sidecar_unprobed",
+        "failed",
+    ]
+    config_valid: bool
+    lora_enabled: bool
+    lora_rank: int | None = None
+    safetensors_bytes: int = 0
+    adapter_valid: bool = False
+    sidecar_probed: bool = False
+    sidecar_online: bool = False
+    sidecar_endpoint: str | None = None
+    summary: str
+    checks: list[str] = Field(default_factory=list)
+
+
+@router.post("/adapters/{domain_id}/validate", response_model=AdapterValidationResponse)
+def validate_domain_adapter(
+    domain_id: str,
+    principal: Annotated[PrincipalContext, Depends(get_principal_context)],
+    registry: Annotated[DomainRegistry, Depends(get_domain_registry)],
+    body: AdapterValidationRequest | None = None,
+) -> AdapterValidationResponse:
+    """Validates on-disk adapter config/weights and optionally probes the live inference sidecar.
+
+    Returns explicit `config_valid_sidecar_offline` or `config_valid_sidecar_unprobed` when
+    no live sidecar responds — never fabricates a passing live check.
+    """
+    _ = _reject_nul_or_surrogate_str(domain_id, "domain_id")
+    probe_sidecar = body.probe_sidecar if body is not None else True
+    repo_root = get_repo_root()
+    try:
+        manifest = registry.get(domain_id, principal=principal)
+    except KeyError:
+        try:
+            manifest = registry.get(domain_id)
+        except KeyError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Domain '{domain_id}' not found in DomainRegistry.",
+            ) from None
+
+    adapter_info: dict[str, Any] = registry.adapter_pool.verify_adapter(
+        domain_id, base_dir=repo_root
+    )
+    adapter_valid = bool(adapter_info.get("is_valid", False))
+    safetensors_bytes = int(adapter_info.get("safetensors_bytes") or 0)
+    raw_rank = adapter_info.get("rank")
+    rank_val = int(raw_rank) if isinstance(raw_rank, (int, float)) else None
+    is_zero_shot = not bool(manifest.lora_enabled) and adapter_valid
+    rank_ok = (
+        (rank_val is None or rank_val <= 32)
+        if is_zero_shot
+        else (rank_val is not None and 0 < rank_val <= 32)
+    )
+    weights_ok = is_zero_shot or safetensors_bytes > 0
+    config_valid = rank_ok and weights_ok and adapter_valid
+
+    checks = [
+        f"adapter_verified (is_valid): {adapter_valid}",
+        f"rank_bound (r <= 32): {rank_val if rank_val is not None else 'n/a'} "
+        f"({'OK' if rank_ok else 'INVALID'})",
+        f"safetensors_bytes: {safetensors_bytes} ({'OK' if weights_ok else 'MISSING'})",
+    ]
+
+    cfg = ScoutSettings()
+    sidecar_endpoint = (cfg.local_mlx_endpoint or "").strip().rstrip("/") or None
+    sidecar_probed = False
+    sidecar_online = False
+    if probe_sidecar and sidecar_endpoint:
+        import httpx
+
+        sidecar_probed = True
+        try:
+            resp = httpx.get(f"{sidecar_endpoint}/models", timeout=2.0)
+            sidecar_online = resp.status_code == 200
+            checks.append(
+                f"live_sidecar ({sidecar_endpoint}/models): "
+                f"{'ONLINE (HTTP 200)' if sidecar_online else f'OFFLINE (HTTP {resp.status_code})'}"
+            )
+        except Exception as exc:
+            sidecar_online = False
+            logger.warning(
+                "Adapter validation sidecar probe failed for '%s' (%s): %s",
+                domain_id,
+                type(exc).__name__,
+                exc,
+            )
+            checks.append(
+                f"live_sidecar ({sidecar_endpoint}/models): OFFLINE ({type(exc).__name__})"
+            )
+    elif not probe_sidecar:
+        checks.append("live_sidecar: UNPROBED (probe_sidecar=false)")
+    else:
+        checks.append("live_sidecar: UNPROBED (no sidecar endpoint configured)")
+
+    if not config_valid:
+        verdict: Literal[
+            "verified_live",
+            "config_valid_sidecar_offline",
+            "config_valid_sidecar_unprobed",
+            "failed",
+        ] = "failed"
+        summary = f"FAILED: Adapter validation failed for '{domain_id}'."
+    elif sidecar_probed and sidecar_online:
+        verdict = "verified_live"
+        summary = f"VERIFIED LIVE: Adapter config valid and sidecar online for '{domain_id}'."
+    elif sidecar_probed:
+        verdict = "config_valid_sidecar_offline"
+        summary = (
+            f"OFFLINE (Config Valid): On-disk config valid for '{domain_id}', "
+            "but live inference sidecar is offline/unreachable."
+        )
+    else:
+        verdict = "config_valid_sidecar_unprobed"
+        summary = (
+            f"UNPROBED (Config Valid): On-disk config valid for '{domain_id}'; "
+            "live inference sidecar was not probed."
+        )
+
+    return AdapterValidationResponse(
+        domain_id=domain_id,
+        status=verdict,
+        config_valid=config_valid,
+        lora_enabled=bool(manifest.lora_enabled),
+        lora_rank=rank_val,
+        safetensors_bytes=safetensors_bytes,
+        adapter_valid=adapter_valid,
+        sidecar_probed=sidecar_probed,
+        sidecar_online=sidecar_online,
+        sidecar_endpoint=sidecar_endpoint,
+        summary=summary,
+        checks=checks,
+    )
+
+
 __all__ = [
+    "AdapterValidationRequest",
+    "AdapterValidationResponse",
     "AdminPurgeRequest",
     "AdminPurgeResponse",
     "get_admin_purge_coordinator",
     "router",
+    "validate_domain_adapter",
 ]

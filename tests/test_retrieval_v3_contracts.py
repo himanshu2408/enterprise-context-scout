@@ -45,11 +45,7 @@ def test_rule_constants_include_colliding_and_anti_hedging_guard() -> None:
 def test_pipeline_config_forbids_gold_labels_and_question_type() -> None:
     from context_scout.retrieval_v3.contracts import PipelineConfig
 
-    cfg = PipelineConfig(
-        domain_id_v1="bench_redwood_512k",
-        domain_id_v2="bench_redwood_512k_v2",
-        whole_doc_domain_id="bench_redwood_512k_v3",
-    )
+    cfg = PipelineConfig(domain_id="bench_redwood_512k")
     assert cfg.single_top_k == 15
     assert cfg.multi_base_top_k == 25
     assert cfg.heavy_doc_token_budget == 54_000
@@ -59,9 +55,7 @@ def test_pipeline_config_forbids_gold_labels_and_question_type() -> None:
         assert forbidden not in PipelineConfig.model_fields
         with pytest.raises(ValidationError):
             PipelineConfig(
-                domain_id_v1="d1",
-                domain_id_v2="d2",
-                whole_doc_domain_id="d3",
+                domain_id="d1",
                 **{forbidden: "secret_label"},  # type: ignore[arg-type]
             )
 

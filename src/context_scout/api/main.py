@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -91,11 +90,7 @@ def create_app() -> FastAPI:
     )
 
     # 1. CORS Middleware for enterprise web UI (restricted to explicit frontend origins)
-    raw_origins = os.environ.get(
-        "SCOUT_CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000",
-    )
-    allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+    allowed_origins = list(ScoutSettings().cors_origins)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,

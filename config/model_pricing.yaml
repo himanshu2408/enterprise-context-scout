@@ -1,12 +1,14 @@
 # Enterprise Context Scout — Model Pricing Table (USD per 1M tokens)
 # Local & self-hosted open-weights models are $0.00 API cost.
+# Verified live frontier list rates as of 2026-12-26.
 
-schema_version: "1.0"
+schema_version: "1.1"
+verified_date: "2026-12-26"
 currency: "USD"
 unit: "per_1m_tokens"
 
 models:
-  # Default local Gemma 4 stack ($0 API cost)
+  # Default local Gemma 4 & zero-key embedding stack ($0 API cost)
   "google/gemma-4-26B-A4B-it":
     input: 0.0
     output: 0.0
@@ -31,6 +33,10 @@ models:
     input: 0.0
     output: 0.0
     self_hosted: true
+  "Qwen/Qwen3-Embedding-0.6B":
+    input: 0.0
+    output: 0.0
+    self_hosted: true
   "google/embeddinggemma-2":
     input: 0.0
     output: 0.0
@@ -46,95 +52,119 @@ models:
     output: 0.0
     self_hosted: true
 
-  # Active Gemini 4 cloud handoff models + legacy compatibility entries
-  # (requires allow_external_cloud_egress: true)
-  "gemini-4-hydrogen":
+  # Governed frontier cloud handoff models (verified 2026-12-26; requires allow_external_cloud_egress: true)
+  # Note: gemini-3.8-flash $0.75/$3.75 introductory rate runs through 2026-12-31 ($1.50/$7.50 from 2027-01-01).
+  "gemini-3.8-flash":
+    display_name: "Gemini 3.8 Flash"
+    provider: "google"
     input: 0.75
     output: 3.75
-    input_low: 0.50
-    input_expected: 0.75
-    input_high: 1.00
-    output_low: 2.50
-    output_expected: 3.75
-    output_high: 5.00
-    self_hosted: false
-  "gemini-4-neon":
-    input: 1.75
-    output: 8.75
-    input_low: 1.25
-    input_expected: 1.75
-    input_high: 2.50
-    output_low: 6.00
-    output_expected: 8.75
-    output_high: 12.50
-    self_hosted: false
-  "gemini-4-carbon":
-    input: 3.50
-    output: 17.50
-    input_low: 2.50
-    input_expected: 3.50
-    input_high: 5.00
-    output_low: 12.00
-    output_expected: 17.50
-    output_high: 25.00
-    self_hosted: false
-  "gemini-3.8-flash":
-    input: 1.00
-    output: 5.00
     input_low: 0.75
-    input_expected: 1.00
+    input_expected: 0.75
     input_high: 1.50
     output_low: 3.75
-    output_expected: 5.00
+    output_expected: 3.75
     output_high: 7.50
+    effective_until: "2026-12-31"
+    note: "Introductory rate through 2026-12-31; standard $1.50/$7.50 from 2027-01-01."
     self_hosted: false
-  "gemini-4-argon":
-    input: 3.00
-    output: 15.00
+  "gemini-3.1-pro-preview":
+    display_name: "Gemini 3.1 Pro Preview"
+    provider: "google"
+    input: 2.00
+    output: 12.00
     input_low: 2.00
-    input_expected: 3.00
+    input_expected: 2.00
     input_high: 4.00
-    output_low: 10.00
-    output_expected: 15.00
-    output_high: 20.00
+    output_low: 12.00
+    output_expected: 12.00
+    output_high: 18.00
+    note: "<=200K input tier; >200K is $4.00/$18.00."
     self_hosted: false
-  "claude-sonnet-5.5":
+  "gemini-4-hydrogen":
+    display_name: "Gemini 4 Hydrogen"
+    provider: "google"
+    input: 1.50
+    output: 7.50
+    input_low: 1.50
+    input_expected: 1.50
+    input_high: 1.50
+    output_low: 7.50
+    output_expected: 7.50
+    output_high: 15.00
+    self_hosted: false
+  "gemini-4-neon":
+    display_name: "Gemini 4 Neon"
+    provider: "google"
     input: 3.00
     output: 15.00
     input_low: 3.00
     input_expected: 3.00
-    input_high: 3.00
+    input_high: 3.30
     output_low: 15.00
     output_expected: 15.00
-    output_high: 15.00
+    output_high: 16.50
+    note: "Global endpoint; regional EU/US is $3.30/$16.50."
     self_hosted: false
-  "claude-opus-5.5":
-    input: 15.00
-    output: 75.00
-    input_low: 10.00
-    input_expected: 15.00
-    input_high: 20.00
-    output_low: 50.00
-    output_expected: 75.00
-    output_high: 90.00
+  "gemini-4-carbon":
+    display_name: "Gemini 4 Carbon"
+    provider: "google"
+    input: 4.00
+    output: 20.00
+    input_low: 4.00
+    input_expected: 4.00
+    input_high: 4.00
+    output_low: 20.00
+    output_expected: 20.00
+    output_high: 20.00
     self_hosted: false
-  "gpt-5.6-sol":
-    input: 2.50
+  "claude-sonnet-5-5":
+    display_name: "Claude Sonnet 5.5"
+    provider: "anthropic"
+    input: 2.00
     output: 10.00
     input_low: 2.00
-    input_expected: 2.50
-    input_high: 3.50
-    output_low: 8.00
+    input_expected: 2.00
+    input_high: 2.00
+    output_low: 10.00
     output_expected: 10.00
-    output_high: 14.00
+    output_high: 10.00
     self_hosted: false
-  "gpt-6-astra":
-    input: 10.00
-    output: 30.00
+  "claude-opus-5-5":
+    display_name: "Claude Opus 5.5"
+    provider: "anthropic"
+    input: 4.00
+    output: 20.00
+    input_low: 4.00
+    input_expected: 4.00
+    input_high: 4.00
+    output_low: 20.00
+    output_expected: 20.00
+    output_high: 20.00
+    self_hosted: false
+  "gpt-6.2-sol":
+    display_name: "GPT-6.2 Sol"
+    provider: "openai"
+    input: 2.00
+    output: 10.00
+    input_low: 2.00
+    input_expected: 2.00
+    input_high: 4.00
+    output_low: 10.00
+    output_expected: 10.00
+    output_high: 15.00
+    note: "Standard tier; extended context tier is $4.00/$15.00."
+    self_hosted: false
+  "gpt-6.3-astra":
+    display_name: "GPT-6.3 Astra"
+    provider: "openai"
+    input: 8.00
+    output: 40.00
     input_low: 8.00
-    input_expected: 10.00
-    input_high: 12.00
-    output_low: 24.00
-    output_expected: 30.00
-    output_high: 36.00
+    input_expected: 8.00
+    input_high: 16.00
+    output_low: 40.00
+    output_expected: 40.00
+    output_high: 60.00
+    note: "<=272K context tier; >272K is $16.00/$60.00."
     self_hosted: false

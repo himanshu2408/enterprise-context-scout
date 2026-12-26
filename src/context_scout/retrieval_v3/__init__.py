@@ -64,6 +64,12 @@ from context_scout.retrieval_v3.rerank import (
     rank_logit_cascade,
     sigmoid,
 )
+from context_scout.retrieval_v3.sync_bridge import (
+    delete_doc_v3_records,
+    delete_domain_doc_v3_records,
+    mirror_chunks_to_v3,
+    sync_doc_v3_allowed_scopes,
+)
 from context_scout.retrieval_v3.verify import (
     MLXLLMBackend,
     OpenAICompatibleLLMBackend,
@@ -114,6 +120,8 @@ __all__ = [
     "build_pointwise_verify_prompt",
     "calibrate_q06_bf16_to_4bit_prob",
     "compress_text_head_mid_tail",
+    "delete_doc_v3_records",
+    "delete_domain_doc_v3_records",
     "detect_domain_dense_space",
     "extract_date_hint",
     "fetch_allowed_doc_ids",
@@ -123,11 +131,13 @@ __all__ = [
     "is_multidoc_query_p57",
     "logit",
     "merge_duplicate_rows",
+    "mirror_chunks_to_v3",
     "parse_synthesis_response",
     "query_v3_document_counts",
     "rank_logit_cascade",
     "rrf_fuse",
     "sigmoid",
+    "sync_doc_v3_allowed_scopes",
     "verify_quote_verbatim",
     "verify_v3_doc_quote",
 ]

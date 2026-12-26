@@ -34,7 +34,11 @@ from context_scout.retrieval_v3.contracts import (
 )
 from context_scout.retrieval_v3.hydrate import build_hydrated_context, parse_synthesis_response
 from context_scout.retrieval_v3.pool import rrf_fuse
-from context_scout.retrieval_v3.rerank import LogitCascadeReranker
+from context_scout.retrieval_v3.rerank import (
+    LogitCascadeReranker,
+    MLXQwenRerankBackend,
+    OpenAICompatibleRerankBackend,
+)
 from context_scout.retrieval_v3.verify import verify_quote_verbatim
 from context_scout.schemas.contracts import (
     DocCitationSpan,
@@ -236,6 +240,99 @@ class V3RetrievalResponse:
     warnings: list[str] = field(default_factory=list)
 
 
+def build_configured_v3_reranker(
+    settings: ScoutSettings | None = None,
+    *,
+    preserve_tail_after_k: int = 25,
+) -> tuple[LogitCascadeReranker | None, list[str]]:
+    """Builds the configured V3 cross-encoder reranker with fail-closed warnings.
+
+    Never silently drops an explicitly configured reranker endpoint/provider.
+    """
+    cfg = settings or ScoutSettings()
+    warnings: list[str] = []
+    provider = str(cfg.reranker_provider or "auto").strip().lower()
+    model_id = str(cfg.reranker_model_id or "").strip()
+    endpoint = str(cfg.reranker_endpoint_url or "").strip()
+
+    if endpoint:
+        try:
+            s1 = OpenAICompatibleRerankBackend(
+                base_url=endpoint,
+                model_id=model_id or "BAAI/bge-reranker-v2-m3",
+                api_key=cfg.reranker_api_key,
+                timeout_s=float(cfg.reranker_timeout_seconds),
+            )
+            s2 = None
+            if cfg.reranker_stage2_model_id:
+                s2 = OpenAICompatibleRerankBackend(
+                    base_url=endpoint,
+                    model_id=cfg.reranker_stage2_model_id,
+                    api_key=cfg.reranker_api_key,
+                    timeout_s=float(cfg.reranker_timeout_seconds),
+                )
+            return (
+                LogitCascadeReranker(
+                    stage1_scorers=[s1],
+                    stage2_scorer=s2,
+                    stage2_top_k=cfg.reranker_stage2_top_n,
+                    preserve_tail_after_k=preserve_tail_after_k,
+                ),
+                warnings,
+            )
+        except Exception as exc:
+            msg = f"reranker_unavailable:{type(exc).__name__}:{exc}"
+            logger.warning("Configured V3 reranker endpoint failed init: %s", msg)
+            warnings.append(msg)
+            return None, warnings
+
+    if provider in {"mlx", "mlx-cascade"} and "qwen3-reranker" in model_id.lower():
+        try:
+            s1_mlx = MLXQwenRerankBackend(
+                model_id=model_id,
+                max_length=cfg.reranker_stage1_max_length,
+            )
+            s2_mlx = None
+            if cfg.reranker_stage2_model_id and "qwen3-reranker" in (
+                cfg.reranker_stage2_model_id.lower()
+            ):
+                s2_mlx = MLXQwenRerankBackend(
+                    model_id=cfg.reranker_stage2_model_id,
+                    max_length=cfg.reranker_stage2_max_length,
+                )
+            return (
+                LogitCascadeReranker(
+                    stage1_scorers=[s1_mlx],
+                    stage2_scorer=s2_mlx,
+                    stage2_top_k=cfg.reranker_stage2_top_n,
+                    preserve_tail_after_k=preserve_tail_after_k,
+                ),
+                warnings,
+            )
+        except Exception as exc:
+            msg = f"reranker_unavailable:{type(exc).__name__}:{exc}"
+            logger.warning("Configured MLX V3 reranker failed init: %s", msg)
+            warnings.append(msg)
+            return None, warnings
+
+    if provider in {"vllm", "tei", "mlx", "mlx-cascade"}:
+        msg = f"reranker_unavailable:provider_{provider}_missing_endpoint_or_model"
+        logger.warning("Configured V3 reranker unavailable: %s", msg)
+        warnings.append(msg)
+        return None, warnings
+
+    warnings.append("reranker_not_configured_using_rrf")
+    return None, warnings
+
+
+def _effective_v3_doc_ids_for_federated(
+    rls_pool: RLSConnectionManager,
+    principal: PrincipalContext,
+) -> list[str]:
+    counts = query_v3_document_counts(rls_pool, principal)
+    return sorted(dom for dom, cnt in counts.items() if cnt > 0)
+
+
 class LiveV3DocumentService:
     """Coordinates SQL-scoped V3 whole-document retrieval, citation verification, and synthesis."""
 
@@ -259,11 +356,7 @@ class LiveV3DocumentService:
     def _effective_config(self, domain_id: str) -> PipelineConfig:
         if self._cfg is not None:
             return self._cfg
-        return PipelineConfig(
-            domain_id_v1=domain_id,
-            domain_id_v2=domain_id,
-            whole_doc_domain_id=domain_id,
-        )
+        return PipelineConfig(domain_id=domain_id)
 
     def _resolve_bm25s_dir(self, domain_id: str, override: Path | None) -> Path | None:
         if override is not None:
@@ -389,10 +482,30 @@ class LiveV3DocumentService:
         lat["hydrate_load_ms"] = round((time.perf_counter() - t1) * 1000.0, 2)
 
         t2 = time.perf_counter()
-        if reranker is not None and pool_ids:
+        active_reranker = reranker
+        if active_reranker is None and pool_ids:
+            active_reranker, rerank_warnings = build_configured_v3_reranker(
+                self._settings, preserve_tail_after_k=25
+            )
+            warnings.extend(rerank_warnings)
+        if active_reranker is not None and pool_ids:
             doc_texts = {did: str(d.get("content") or "") for did, d in docs_map.items()}
             src_map = {did: str(d.get("source_type") or "") for did, d in docs_map.items()}
-            candidates = reranker.rerank(query, pool_ids, doc_texts, doc_sources=src_map)
+            try:
+                candidates = active_reranker.rerank(query, pool_ids, doc_texts, doc_sources=src_map)
+            except Exception as exc:
+                warn_msg = f"reranker_unavailable:{type(exc).__name__}"
+                logger.warning("V3 reranker failed closed (%s): %s", type(exc).__name__, exc)
+                warnings.append(warn_msg)
+                candidates = [
+                    CandidateRef(
+                        doc_id=did,
+                        rank=idx,
+                        source_type=str(docs_map[did].get("source_type") or ""),
+                    )
+                    for idx, did in enumerate(pool_ids, start=1)
+                    if did in docs_map
+                ]
         else:
             candidates = [
                 CandidateRef(
@@ -694,6 +807,7 @@ class LiveV3DocumentService:
 __all__ = [
     "LiveV3DocumentService",
     "V3RetrievalResponse",
+    "build_configured_v3_reranker",
     "detect_domain_dense_space",
     "fetch_allowed_doc_ids",
     "has_v3_documents",
