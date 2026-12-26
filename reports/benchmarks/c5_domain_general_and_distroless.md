@@ -4,7 +4,7 @@
 - **Base Commit:** `main` @ `cb5fbe0e` (post-`C4` PR `#147`)
 - **Branch:** `feat/v4-domain-general-and-distroless`
 - **Scope Rule:** Zero dataset hacks, zero finance/domain hardcoding in `src/`, `sql/`, or `web-ui/src/`. Every adopted retrieval change was evaluated across `EnterpriseRAG-Bench` and the external `C4` benchmarks (`BRIGHT`, `FRAMES`, `MultiHopRAG`).
-- **Release Status:** `v1.3.0` release manifests prepared on this branch (tag held pending final PR merge approval). Prior `v1.2.0` (`P57c_dense27b_token_routed`) baseline on public `EnterpriseRAG-Bench` 500q (not blind) remains **`76.99%` raw / `75.18%` adj** (`Test-350`: `77.23%` raw / `75.42%` adj; secondary `Gemma-4-26B`: `84.37%` [`334` GPU `bf16` + `166` MLX `4bit` disclosed]).
+- **Release Status:** resolved on main post-v1.2.0 (queued for v1.3.0). Prior `v1.2.0` (`P57c_dense27b_token_routed`) baseline on public `EnterpriseRAG-Bench` 500q (not blind) remains **`76.99%` raw / `75.18%` adj** (`Test-350`: `77.23%` raw / `75.42%` adj; secondary `Gemma-4-26B`: `84.37%` [`334` GPU `bf16` + `166` MLX `4bit` disclosed]).
 
 ---
 

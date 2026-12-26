@@ -121,7 +121,7 @@ api:
   tmpSizeLimit: "128Mi"
   image:
     repository: ghcr.io/enterprise-context-scout/api
-    tag: "1.3.0"
+    tag: "1.2.0"
   port: 8080
   service:
     type: ClusterIP
@@ -144,7 +144,7 @@ worker:
   tmpSizeLimit: "256Mi"
   image:
     repository: ghcr.io/enterprise-context-scout/worker
-    tag: "1.3.0"
+    tag: "1.2.0"
   command: ["/usr/bin/python3", "-m", "context_scout.cli"]
   args: ["worker"]
   resources:
@@ -163,7 +163,7 @@ webui:
   terminationGracePeriodSeconds: 60
   image:
     repository: ghcr.io/enterprise-context-scout/webui
-    tag: "1.3.0"
+    tag: "1.2.0"
   port: 8080
   service:
     type: ClusterIP
@@ -225,7 +225,7 @@ vllm:
     enabled: false
     image:
       repository: ghcr.io/enterprise-context-scout/adapter-sidecar
-      tag: "1.3.0"
+      tag: "1.2.0"
     stagingDir: "/var/run/scout/adapters"
     baseModelRevisionSha256: ""
     maxLoraRank: 32

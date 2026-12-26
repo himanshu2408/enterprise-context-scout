@@ -84,7 +84,7 @@ def create_app() -> FastAPI:
             "FastAPI SSE Streaming Backend & OpenTelemetry "
             "instrumentation for Enterprise Context Scout"
         ),
-        version="1.3.0",
+        version="1.2.0",
         docs_url="/docs",
         redoc_url="/redoc",
         lifespan=lifespan,
