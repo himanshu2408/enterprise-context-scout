@@ -67,24 +67,34 @@ jobs:
           rm -rf /tmp/helm.tar.gz /tmp/linux-amd64 /tmp/terraform.zip /tmp/kubeconform.tar.gz /tmp/trivy.tar.gz
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Cache kubeconform JSON schemas
+      - name: Cache k8s-json-schema (master-standalone-strict)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: ~/.cache/kubeconform
-          key: kubeconform-schemas-v1-${{ runner.os }}
+          path: ~/.cache/k8s-json-schema
+          key: k8s-json-schema-master-strict-v2-${{ runner.os }}
 
       - name: Verify Helm, Kubeconform, Trivy IaC, Multi-Cloud Terraform, Compose & CycloneDX AI-BOM
         run: |
           export PATH="$HOME/.local/bin:$PATH"
-          mkdir -p "$HOME/.cache/kubeconform"
+          SCHEMA_ROOT="$HOME/.cache/k8s-json-schema"
+          if [[ ! -f "$SCHEMA_ROOT/master-standalone-strict/_definitions.json" ]]; then
+            rm -rf /tmp/k8s-schema-git "$SCHEMA_ROOT/master-standalone-strict"
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/yannh/kubernetes-json-schema.git /tmp/k8s-schema-git
+            git -C /tmp/k8s-schema-git sparse-checkout set master-standalone-strict
+            mkdir -p "$SCHEMA_ROOT"
+            mv /tmp/k8s-schema-git/master-standalone-strict "$SCHEMA_ROOT/master-standalone-strict"
+            rm -rf /tmp/k8s-schema-git
+          fi
           helm lint deploy/helm/context-scout
           helm lint deploy/helm/context-scout -f deploy/helm/context-scout/values-gcp-gke.yaml
-          run_kubeconform() {
-            helm template "$@" | kubeconform -strict -ignore-missing-schemas -cache "$HOME/.cache/kubeconform" -n 2 -summary \
-              || (sleep 5 && helm template "$@" | kubeconform -strict -ignore-missing-schemas -cache "$HOME/.cache/kubeconform" -n 2 -summary)
-          }
-          run_kubeconform context-scout deploy/helm/context-scout
-          run_kubeconform prod-scout deploy/helm/context-scout -f deploy/helm/context-scout/values-gcp-gke.yaml
+          helm template context-scout deploy/helm/context-scout \
+            | kubeconform -strict -ignore-missing-schemas \
+              -schema-location "$SCHEMA_ROOT/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json" \
+              -summary
+          helm template prod-scout deploy/helm/context-scout -f deploy/helm/context-scout/values-gcp-gke.yaml \
+            | kubeconform -strict -ignore-missing-schemas \
+              -schema-location "$SCHEMA_ROOT/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json" \
+              -summary
           trivy config --exit-code 1 --severity CRITICAL deploy/
           for mod in gcp-gke aws-eks azure-aks onprem-k8s; do
             terraform -chdir="deploy/terraform/$mod" fmt -check

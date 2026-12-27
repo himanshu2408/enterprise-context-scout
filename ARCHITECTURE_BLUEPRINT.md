@@ -274,5 +274,5 @@ enterprise-context-scout/
 │   ├── storage/                        # Keyless GCS (ADC/WIF) & S3 object stores
 │   └── tuning/                         # SpecializationCompiler, TeacherDistiller v2, PEFTRsLoRATrainer, CanaryGate
 ├── tests/                              # 133 zero-skip Python suites / 1,483 collected tests (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
-└── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 84 tests, WCAG 2.2 AA)
+└── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 87 tests, WCAG 2.2 AA)
 ```
