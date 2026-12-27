@@ -6,7 +6,7 @@
 [![MCP](https://img.shields.io/badge/MCP-Stateless%20HTTP%202026--07--28-6B4FBB.svg)](https://github.com/himanshu2408/enterprise-context-scout/wiki/MCP-and-API-Integration)
 [![OWASP](https://img.shields.io/badge/OWASP%20Agentic-ASI01%E2%80%93ASI10%20Verified-2E8540.svg)](reports/v1_ga_release_scorecard.md)
 
-**Enterprise Context Scout** is a self-hosted, permission-aware context server that lets coding agents, IDE MCP clients, and internal engineering assistants search polyglot codebases, Confluence wikis, Jira issues, and local documentation without sending your data to third-party RAG services or burning frontier API tokens on multi-turn grep loops. Built for platform, security, and engineering teams operating in private VPCs or air-gapped Kubernetes clusters (`v1.2.0`), it enforces tenant and ACL permissions inside PostgreSQL 17, verifies every cited file slice and document quote before returning context, and abstains at `$0.00` external API spend when evidence is missing.
+**Enterprise Context Scout** is a self-hosted, permission-aware context server that lets coding agents, IDE MCP clients, and internal engineering assistants search polyglot codebases, Confluence wikis, Jira issues, and local documentation without sending data to third-party RAG services or burning frontier API tokens on multi-turn grep loops. Built for platform, security, and engineering teams operating in private VPCs or air-gapped Kubernetes clusters (`v1.3.0`), it enforces tenant and ACL permissions inside PostgreSQL 17, verifies every cited file slice and document quote before returning context, and abstains at `$0.00` external API spend when evidence is missing.
 
 ![Seeded React Workbench executing a 4-stage federated query with zero external network egress](docs/assets/workbench-query.png)
 ![Air-gapped inline SVG Architecture Dependency Map rendered from PostgreSQL 17 AST edges](docs/assets/workbench-architecture.png)
@@ -25,8 +25,8 @@ The default `.env.example` pairs **`SCOUT_EMBEDDING_MODEL_ID=Qwen/Qwen3-Embeddin
 # 1. Install dependencies and copy default local configuration
 uv sync --extra dev --extra retrieval-v3 && npm --prefix web-ui ci && cp .env.example .env
 
-# 2. Start PostgreSQL 17 (:54329), apply migrations (0001–0037), and seed 4 demo corpora
-docker compose up -d postgres && uv run context-scout seed-demo
+# 2. Start PostgreSQL 17 (:54329), apply Alembic 0001–0037, and seed 4 demo corpora
+docker compose up -d postgres && uv run context-scout init
 
 # 3. Start the FastAPI + Stateless Streamable HTTP MCP server (:8080)
 uv run uvicorn context_scout.api.main:app --env-file .env --host 127.0.0.1 --port 8080
@@ -37,18 +37,18 @@ uv run uvicorn context_scout.api.main:app --env-file .env --host 127.0.0.1 --por
 
 ---
 
-## Index Your Own Repo or Docs Folder in 60 Seconds
+## 5-Command CLI (`context-scout`)
 
 ```bash
-# Index a folder or single file of docs (.md, .pdf, .html, .txt, ...) into whole-doc hybrid search
-uv run context-scout ingest-docs ./examples/sample_corpora/data_engineering --domain my_docs_v3
-
-# Or register and incrementally index a local code repository (Git Merkle + polyglot AST)
-uv run context-scout init-domain --domain-id my_service --kind code --source-dir /path/to/repo
-uv run context-scout sync --domain-id my_service
+uv run context-scout init                                                         # Hardware check + Alembic 0001–0037 + seed demo
+uv run context-scout index docs ./examples/sample_corpora/data_engineering --domain my_docs_v3
+uv run context-scout index repo --domain-id my_service --kind code --source-dir /path/to/repo --sync
+uv run context-scout query --domain-id code_architecture_scout --prompt "How is FORCE RLS enforced?"
+uv run context-scout ops verify --postgres                                        # 60-case authenticity suite (also: worker, db, benchmark, purge, reconcile)
+uv run context-scout lora distill --domain-id my_service                          # Also: train, migrate
 ```
 
-*(Add `--build-bm25s` to `ingest-docs` for the optional SQL-scoped `bm25s` lexical channel, or `--scope` to override default ACL scopes.)*
+*(Add `--build-bm25s` to `index docs` for the optional SQL-scoped `bm25s` lexical channel. Legacy flat aliases such as `seed-demo` and `ingest-docs` remain supported as hidden aliases.)*
 
 ### Connect Cursor, Claude Code, or VS Code via MCP (`2026-07-28`)
 
@@ -85,23 +85,25 @@ export CONTEXT_SCOUT_TOKEN=$(curl -sf -X POST http://127.0.0.1:8080/api/v1/auth/
 curl -sf -X POST http://127.0.0.1:8080/api/v1/scout/query \
   -H "Authorization: Bearer ${CONTEXT_SCOUT_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"domain_id":"code_architecture_scout","prompt":"How does RLSConnectionManager enforce PostgreSQL 17 FORCE RLS?"}'
+  -d '{"domain_id":"code_architecture_scout","query":"How does RLSConnectionManager enforce PostgreSQL 17 FORCE RLS?"}'
 ```
 
 </details>
 
 ---
 
-## Measured Results Snapshot
+## Measured Results (`v1.3.0` Unified Evaluation Matrix)
 
 | Benchmark | Headline Result | Scope & Disclosure | Details |
 | :--- | :--- | :--- | :--- |
-| **Unseen Multi-Repo PR A/B** | **`81.96%` median input token savings** (`4,898` vs `26,509`); **`30/30`** File & Symbol `Recall@5` | `N=30` real merged PRs (`httpx`, `click`), `0` repo overlap with training | [`unseen_repo_ab_report.md`](reports/unseen_repo_ab_report.md) |
-| **Enterprise RAG at `512k` Scale** | **`76.99%` raw / `75.18%` adj** (All-500); **`0` live ACL leaks** | `EnterpriseRAG-Bench` public `N=500` (not blind), `511,958` PG17 docs, GPU synthesis | [`BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md) |
-| **10,000-Page Enterprise Wiki** | **`10/10`** conflicts; **`27/27`** freshness supersession; **`0/51`** wrongful refusals; **`12/12`** RBAC zero-leak (`541.16 ms` p50) | `N=71` queries across 4 roles over `10,000` PG17 pages (`67,270` sections, `76` tables) | [`enterprise_wiki_10k_qualification.md`](reports/enterprise_wiki_10k_qualification.md) |
-| **Security & Zero-Skip Gates** | **`30/30`** PG17 `FORCE RLS`; **`21/21`** OWASP `ASI01–ASI10`; **`1,307/1,307`** `pytest` (`0` skipped); **`84/84`** live `vitest` | `HEAD` Alembic `0001–0037`; live `npm --prefix web-ui test` (`83/83` in frozen `v1.1.1` scorecard) | [`v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) |
+| **`EnterpriseRAG-Bench`** | **`P57c` `500q`: `76.99%` raw / `75.18%` adj** (`+/- 3.54 pp` LOSO RMSE; `Test-350`: `77.23%` / `75.42%`); **`Pilot-100`:** `73.42% -> 74.75%` (`+1.33 pp`, `R1 90.26% -> R2 91.13%`) | `511,962` docs, `public-500` **NOT blind**; full `500q` was not re-run in `v1.3.0` | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
+| **`SWE-bench Verified`** | File `R@5 = 70.33%`, `R@10 = 80.17%`, `MRR = 0.5805`; **AST Func `R@5 = 38.79%` (`+9.55 pp`), `R@10 = 44.51%` (`+7.51 pp`), `any@10 = 53.1%` (`51/96`), `MRR = 0.3484` (`+51.9%` rel)** | `100q`, `$0` zero-LLM local Zoekt + Tree-Sitter AST + 1-hop graph | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
+| **`BRIGHT`** | **`biology = 23.39`** (`+3.24`), **`stackoverflow = 22.05`** (`+2.53`, pre-rerank RRF `24.82`), **`leetcode = 36.44`** (`+0.50`) | `362q` official splits, unified `768d` MRL + adaptive `robertson` `bm25s` + neutral `0.6B+4B` cascade | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
+| **`FRAMES-100`** | **`nDCG@10 = 90.71`**, `R@10 = 91.06%`, `R@25 = 93.13%`, `R@100 = 97.50%`, `all@25 = 84/100`, `MRR = 0.9758` | `2,521`-doc pre-`2024-09-19` snap, `768d` MRL `2m_t25` | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
+| **`MultiHopRAG` (`MH-160`)** | **`nDCG@10 = 76.88`**, `R@10 = 83.89%`, `R@20 = 97.15%`, `R@100 = 99.58%`, `all@25 = 112/120`, `MRR = 0.8740` | `120` gold / `609` docs, `768d` MRL `2m_t25` (PG17 `:54330` BM25 `R@10 = 76.39%`, `0` ACL leaks) | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
+| **Security & Zero-Skip Gates** | **`30/30`** PG17 `FORCE RLS`; **`21/21`** OWASP `ASI01–ASI10`; **`0`** fixable `HIGH`/`CRITICAL` CVEs; **`1,483`** `pytest` (`0` skipped); **`87/87`** `vitest` | `HEAD` Alembic `0001–0037`; Debian 13 distroless images (`< 2.0 GiB`) | [`v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) |
 
-Full per-category tables, 95% Wilson confidence intervals, blind holdout scores (`Test-350`, `MultiHopRAG`), frontier cost savings projections, and Apple Silicon vs. GPU `vLLM` trade-offs live in **[`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md)** and **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)**.
+Full methodology, SHA-256 manifests, and 5 engineering failure-mode lessons (including `U2_gap54k` `NO-GO`) live in **[`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md)** and **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)**.
 
 ---
 
@@ -109,7 +111,7 @@ Full per-category tables, 95% Wilson confidence intervals, blind holdout scores 
 
 ```mermaid
 flowchart LR
-  Clients["IDE MCP · REST/SSE · React UI"] --> Auth["Auth, RBAC & Prompt Guardrails"]
+  Clients["IDE MCP · REST/SSE · React UI (Light/Dark)"] --> Auth["Auth, RBAC & Prompt Guardrails"]
   Auth --> Workflow["Query Planner & Multi-Hop Orchestrator"]
   Sources["GitHub · GitLab · Confluence · Jira · Local Git · Offline Bundles"] --> Store["PostgreSQL 17 (30/30 FORCE RLS) + Code Graph + Hybrid Search"]
   Workflow <--> Store
@@ -119,39 +121,32 @@ flowchart LR
   Gate -->|"Missing or stale evidence"| Abstain["Abstain ($0.00 Cloud API Spend)"]
 ```
 
+- **Database Kernel Security:** Every table (`30/30`) enforces `tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS` (`0001`–`0037`).
+- **Fail-Closed Grounding:** Exact Unicode NFKC normalized substring quote checks (`claim_verifier.py`), byte-exact AST code slicing (`git_commit_sha` + `git_blob_sha`), and `$0.00` abstention on weak or missing evidence.
+- **No Vendor Lock-In:** Default zero-key `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL), optional `google/embeddinggemma-2` & `gemma-4-*`, plus governed BYO open-weights (`Qwen3`, `Mistral`/`Devstral`, `DeepSeek`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`).
+
 ---
 
-## What It Is / What It Isn't
+## Scope & Documentation
 
-| What It Is | What It Isn't |
+| What it IS | What it is NOT |
 | :--- | :--- |
-| A **self-hosted context control plane** with kernel-level `FORCE RLS` tenant & ACL isolation across code and docs | Not a hosted SaaS RAG product or vector-DB-only wrapper |
-| **Model-agnostic:** zero-key `Qwen3-Embedding-0.6B` default, `Gemma 4` defaults, and BYO `Qwen3`, `Devstral`, `DeepSeek`, `Llama 4`, `Phi-4`, `Granite`, or `bge-m3` | Not an inline sub-200ms IDE autocomplete (FIM) engine or greenfield code generator |
-| **Built-in connectors:** GitHub / GitHub Enterprise, GitLab, Confluence, Jira, local Git, offline air-gap bundles, and local docs (`ingest-docs`) | Not a Slack, Gmail, Linear, Google Drive, or SharePoint connector suite |
-| **Fail-closed verification:** abstains at `$0.00` external API spend when evidence is missing or unverified | Never executes untrusted patches or `pytest` on the API host (`OWASP ASI05`) |
+| **Built-in connectors:** GitHub / GitHub Enterprise, GitLab, Confluence, Jira, local Git, offline air-gap bundles, and local docs (`index docs`) | Not a Slack, Gmail, Linear, Google Drive, or SharePoint connector suite |
+| **Polyglot AST (`15` built-in plugins):** Python, TS/JS, React/Redux, Storybook, C#, Java/Spring, Kotlin, Go, Rust, SQL/dbt, Terraform/HCL, OpenAPI/GraphQL, Protobuf/gRPC, Templates/i18n, SCIP | Not a host code-execution sandbox (`OWASP ASI05`: zero host repo edits or `pytest` runs) |
 
----
-
-## Documentation & Known Limits
-
-- **Key limits:** Long-context V3 synthesis (`54k` doc budget) targets NVIDIA GPU (`vLLM`), whereas Apple Silicon (`mlx-lm`) runs retrieval, reranking, verification, and hydration locally. Prose `rsLoRA` remains quarantined (`lora_enabled: false`) after an out-of-domain regression; code-pointer `rsLoRA` is supported for structured JSON domains. See [`docs/ROADMAP_AND_KNOWN_LIMITS.md`](docs/ROADMAP_AND_KNOWN_LIMITS.md) for the full list.
-- **Operational Wiki:** [Getting Started](https://github.com/himanshu2408/enterprise-context-scout/wiki/Getting-Started) · [Local Models & BYO Open Weights](https://github.com/himanshu2408/enterprise-context-scout/wiki/Local-Models-and-BYO-Open-Weights) · [Custom Domains & `rsLoRA`](https://github.com/himanshu2408/enterprise-context-scout/wiki/Custom-Domains-and-rsLoRA-Training) · [MCP & API Integration](https://github.com/himanshu2408/enterprise-context-scout/wiki/MCP-and-API-Integration) · [Operations, Deployment & DR](https://github.com/himanshu2408/enterprise-context-scout/wiki/Operations-Deployment-and-DR) · [Troubleshooting](https://github.com/himanshu2408/enterprise-context-scout/wiki/Troubleshooting-and-FAQ)
-
-| Document | Purpose |
+| Document | Contents |
 | :--- | :--- |
-| [`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md) | Full architecture, 30-table PG17 schema (`0001`–`0037`), and deployment topology |
-| [`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md) | Out-of-band auth, `FORCE RLS`, `OWASP ASI01–ASI10`, `<60s` secret purge, WORM audit |
-| [`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md) | Complete benchmark tables, Wilson CIs, cost savings, trade-offs, and Stage 1–11 log |
-| [`docs/CUSTOM_DOMAINS_AND_TRAINING.md`](docs/CUSTOM_DOMAINS_AND_TRAINING.md) | Custom domain manifests, `ingest-docs`, distillation, and `rsLoRA` training |
-| [`docs/ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md) | Pipeline internals, AST closure, hybrid retrieval, and local GPU memory design |
-| [`docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md`](docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md) | Writing custom `LanguagePlugin`, `DomainPlugin`, and `SourceConnectorPlugin` extensions |
-| [`docs/M4_DESIGN.md`](docs/M4_DESIGN.md) | Deterministic abstention and claim-verification design spec |
-| [`docs/ROADMAP_AND_KNOWN_LIMITS.md`](docs/ROADMAP_AND_KNOWN_LIMITS.md) | Product scope, operational boundaries, and post-GA roadmap (`< 5 KB`) |
-| [`TEST_INFRA.md`](TEST_INFRA.md) | Dual-track test architecture, statistical bounds, and verification gates |
-| [`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) | Release qualification scorecard (`L1`–`L12`) and environment disclosures |
-
----
+| [`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md) | System blueprint, 30-table PG17 schema (`0001`–`0037`), and deployment topology |
+| [`docs/ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md) | Unified whole-doc + AST pipeline, Light/Dark UI, and inference topology |
+| [`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md) | Unified `v1.3.0` benchmark matrix and 5 engineering failure-mode lessons |
+| [`docs/CUSTOM_DOMAINS_AND_TRAINING.md`](docs/CUSTOM_DOMAINS_AND_TRAINING.md) | Custom domain manifests, `index docs`/`repo`, distillation, and `rsLoRA` training |
+| [`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md) | `FORCE RLS`, OWASP `ASI01`–`ASI10`, purge SLA, and threat model |
+| [`docs/ROADMAP_AND_KNOWN_LIMITS.md`](docs/ROADMAP_AND_KNOWN_LIMITS.md) | Concise product scope, operational limits, and roadmap |
+| [`docs/M4_DESIGN.md`](docs/M4_DESIGN.md) | Deterministic abstention, 6-check Pre-Flight gate, and exact claim verification |
+| [`docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md`](docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md) | Authoring custom source connectors and AST language plugins |
+| [`TEST_INFRA.md`](TEST_INFRA.md) | Dual-track test infrastructure (`133` `pytest` modules, `11` `vitest` files) |
+| [`SECURITY.md`](SECURITY.md) | Supported versions and vulnerability reporting policy |
 
 ## License
 
-Copyright 2026 Himanshu Singh. Licensed under the [Apache License, Version 2.0](LICENSE) (see [`NOTICE`](NOTICE)).
+Licensed under the [Apache License, Version 2.0](LICENSE).

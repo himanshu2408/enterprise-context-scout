@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 describe("TokenSavingsMeter", () => {
-  it("renders empty query state rather than fake baseline savings before any query runs", () => {
+  it("renders empty query state rather than fake baseline savings before any query runs", async () => {
     render(
       <TokenSavingsMeter
         currentQuerySavings={null}
@@ -38,6 +38,11 @@ describe("TokenSavingsMeter", () => {
     expect(screen.getByTestId("cumulative-roi-card")).toHaveTextContent(
       "$40.11 saved"
     );
+    await waitFor(() => {
+      expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
+        "Gemini 4 Carbon"
+      );
+    });
   });
 
   it("renders exact live query token savings breakdown and 2026-12-26 governed rates", async () => {
@@ -108,7 +113,7 @@ describe("TokenSavingsMeter", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("clamps progress bar width safely for zero and >100% boundary ratios", () => {
+  it("clamps progress bar width safely for zero and >100% boundary ratios", async () => {
     const { container, rerender } = render(
       <TokenSavingsMeter
         currentQuerySavings={{
@@ -144,9 +149,14 @@ describe("TokenSavingsMeter", () => {
     expect(container.querySelector(".progress-bar-fill")).toHaveStyle({
       width: "100%",
     });
+    await waitFor(() => {
+      expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
+        "Gemini 4 Carbon"
+      );
+    });
   });
 
-  it("renders loading state while ROI telemetry is pending", () => {
+  it("renders loading state while ROI telemetry is pending", async () => {
     render(
       <TokenSavingsMeter
         currentQuerySavings={null}
@@ -158,9 +168,14 @@ describe("TokenSavingsMeter", () => {
     expect(
       screen.getByText("Loading cumulative PostgreSQL ROI...")
     ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
+        "Gemini 4 Carbon"
+      );
+    });
   });
 
-  it("renders explicit error banner when cumulative ROI fetch fails", () => {
+  it("renders explicit error banner when cumulative ROI fetch fails", async () => {
     render(
       <TokenSavingsMeter
         currentQuerySavings={null}
@@ -175,5 +190,10 @@ describe("TokenSavingsMeter", () => {
     expect(
       screen.queryByTestId("cumulative-roi-card")
     ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("token-savings-meter")).toHaveTextContent(
+        "Gemini 4 Carbon"
+      );
+    });
   });
 });

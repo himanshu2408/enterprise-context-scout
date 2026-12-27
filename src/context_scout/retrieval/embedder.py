@@ -413,9 +413,21 @@ class LocalSemanticEmbedder:
         gov = policy or ModelGovernancePolicy.default()
         raw_id = model_id or self.settings.embedding_model_id or DEFAULT_GOOGLE_EMBEDDING_MODEL
         self._model_id = gov.validate_local_model_id(raw_id)
+        explicit_settings_dim = (
+            settings is not None and "embedding_dimensions" in self.settings.model_fields_set
+        )
+        req_dim = (
+            dimensions
+            if dimensions is not None
+            else (
+                self.settings.embedding_dimensions
+                if (model_id is None or explicit_settings_dim)
+                else None
+            )
+        )
         spec, resolved_dim = resolve_embedding_model_spec(
             self._model_id,
-            requested_dimensions=dimensions,
+            requested_dimensions=req_dim,
         )
         self._spec = spec
         self._dimensions = resolved_dim
@@ -1048,15 +1060,13 @@ def get_embedding_provider(
         (provider_backend or cfg.embedding_provider or "sentence-transformers").strip().lower()
     )
     resolved_model = model_id or cfg.embedding_model_id or DEFAULT_GOOGLE_EMBEDDING_MODEL
-    explicit_cfg_dim = (
-        settings is not None and "embedding_dimensions" in cfg.model_fields_set
-    ) or ("SCOUT_EMBEDDING_DIMENSIONS" in os.environ)
-    if dimensions is not None:
-        resolved_dim = dimensions
-    elif explicit_cfg_dim:
-        resolved_dim = cfg.embedding_dimensions
-    else:
-        _, resolved_dim = resolve_embedding_model_spec(resolved_model, requested_dimensions=None)
+    explicit_settings_dim = settings is not None and "embedding_dimensions" in cfg.model_fields_set
+    req_dim = (
+        dimensions
+        if dimensions is not None
+        else (cfg.embedding_dimensions if (model_id is None or explicit_settings_dim) else None)
+    )
+    _, resolved_dim = resolve_embedding_model_spec(resolved_model, requested_dimensions=req_dim)
 
     if backend in {"mlx", "mlx_fast"}:
         from context_scout.retrieval.mlx_fast_embedder import MLXFastEmbedder

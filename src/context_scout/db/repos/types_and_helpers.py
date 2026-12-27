@@ -502,6 +502,18 @@ def _compute_calibrated_relevance(
         cap_factor = 0.88 if cos_clamped >= 0.70 else 0.68
         calibrated = min(calibrated, cos_clamped * cap_factor)
 
+    if is_code_symbol:
+        explicit_idents = {
+            w.lower()
+            for w in re.findall(r"[A-Za-z0-9_]{4,}", query_text)
+            if "_" in w or (any("a" <= c <= "z" for c in w) and any("A" <= c <= "Z" for c in w[1:]))
+        }
+        q_parts = [p.lower() for p in re.split(r"[.:/]", title) if p]
+        if q_parts and q_parts[-1] in explicit_idents:
+            calibrated += 0.22
+        elif any(p in explicit_idents for p in q_parts[:-1]):
+            calibrated += 0.10
+
     auth_factor = 0.85 + 0.15 * min(2.0, max(0.0, authority_weight))
     calibrated = round(min(1.0, max(0.0, calibrated * auth_factor)), 6)
     return calibrated, round(lexical_coverage, 4), False

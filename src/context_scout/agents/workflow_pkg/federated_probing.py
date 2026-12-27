@@ -133,7 +133,7 @@ class FederatedProbingMixin:
                 principal=dom_principal,
                 domain_id=dom_id,
                 query_text=user_prompt,
-                limit=8,
+                limit=16,
             )
 
         all_hits = [*doc_hits, *sym_hits]
@@ -549,9 +549,7 @@ class FederatedProbingMixin:
                         qname = str(getattr(h, "qualified_name_or_title", "") or "").lower()
                         parts = [p for p in re.split(r"[.:/]", qname) if p]
                         for tok in q_tokens:
-                            if tok in parts[:2] or (
-                                parts and tok == parts[-1] and tok in explicit_ident_tokens
-                            ):
+                            if tok in parts[:2] or (tok in parts and tok in explicit_ident_tokens):
                                 matched_toks.add(tok)
                     if matched_toks:
                         direct_code_tokens[dom_id] = matched_toks

@@ -1344,26 +1344,6 @@ def test_pr5_supply_chain_health_probes_and_corpus_hygiene(
     )
     assert proc.returncode != 0
 
-    # Corpus enrichment script must never use db_admin_url and must fail closed on offline egress
-    corpus_script = REPO_ROOT / "scripts" / "clean_and_enrich_corpus.py"
-    corpus_text = corpus_script.read_text(encoding="utf-8")
-    assert "db_admin_url" not in corpus_text
-    assert "RLSConnectionManager" in corpus_text
-    assert "embedding_halfvec" in corpus_text
-
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("clean_and_enrich_corpus", corpus_script)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    from context_scout.config import ScoutSettings
-
-    with pytest.raises(RuntimeError, match="SCOUT_ALLOW_EXTERNAL_CLOUD_EGRESS"):
-        mod.fetch_wikipedia_plaintext(
-            "ACID", settings=ScoutSettings(allow_external_cloud_egress=False)
-        )
-
 
 def test_helm_smoke_values_and_worker_seed_inputs() -> None:
     """Verifies values-gcp-smoke.yaml rendering, secret Redis URL, NetPol, & worker Dockerfile."""

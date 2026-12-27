@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -561,6 +562,9 @@ describe("App Integration", () => {
     );
     fireEvent.click(screen.getByTestId("options-popover-btn"));
     expect(screen.getByTestId("scope-chip-public_bio")).toBeInTheDocument();
+    await act(async () => {
+      await Promise.resolve();
+    });
   });
 
   it("hydrates extended engineer default_scopes from /api/v1/workspace-config on initial mount without manual click", async () => {

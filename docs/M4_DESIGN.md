@@ -3,7 +3,7 @@
 **Target System:** `enterprise-context-scout`  
 **Milestone:** M4 (Features F19–F22)  
 **Author:** Architecture Review & Project Orchestrator  
-**Status:** IMPLEMENTED (`v1.1` baseline; current release `v1.2.0` — All 9 User Directives Verified)  
+**Status:** IMPLEMENTED (`v1.3.0` — All 9 User Directives Verified)  
 **Document Path:** `enterprise-context-scout/docs/M4_DESIGN.md`  
 **Authoritative Reference:** `docs/ROADMAP_AND_KNOWN_LIMITS.md` & User Directives (2026-11-10T10:25:02Z)  
 
@@ -121,7 +121,7 @@ Default production policy: `STRICT_ABSTAIN_ON_ANY_UNVERIFIED`. Every unverified 
 ### Requirement 8: Decoupled Multi-Tenant Configuration (Zero Hardcoded Stacks)
 All Jira terminal statuses, Confluence version rules, retrieval confidence thresholds, and claim policies are defined via configuration or plugin registries:
 - `ScoutConfig` / `DomainConfig`:
-  - `jira_terminal_statuses: list[str] = ["Closed", "Resolved", "Done"]`
+  - `jira_terminal_statuses: list[str] = ["Closed", "Resolved", "Archived"]`
   - `jira_negative_resolutions: list[str] = ["Won't Fix", "Duplicate", "Cannot Reproduce", "Abandoned", "Won't Do"]`
   - `min_retrieval_confidence: float = 0.65`
   - `claim_policy: ClaimVerificationPolicy = ClaimVerificationPolicy.STRICT_ABSTAIN_ON_ANY_UNVERIFIED`

@@ -888,7 +888,11 @@ class Graph1RetrievalMixin:
                                         edge_kind=str(edge_rec.edge_kind),
                                     )
                                 )
-                        except Exception:
+                        except Exception as exc:
+                            logger.debug(
+                                "AST edge lookup skipped during workflow symbol ranking: %s",
+                                exc,
+                            )
                             wf_edges = []
                     ranked_wf = rank_symbols(
                         ranked_files=sorted(file_scores_wf.items(), key=lambda kv: (-kv[1], kv[0])),

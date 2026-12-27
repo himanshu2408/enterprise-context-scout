@@ -67,13 +67,24 @@ jobs:
           rm -rf /tmp/helm.tar.gz /tmp/linux-amd64 /tmp/terraform.zip /tmp/kubeconform.tar.gz /tmp/trivy.tar.gz
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Cache kubeconform JSON schemas
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/kubeconform
+          key: kubeconform-schemas-v1-${{ runner.os }}
+
       - name: Verify Helm, Kubeconform, Trivy IaC, Multi-Cloud Terraform, Compose & CycloneDX AI-BOM
         run: |
           export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p "$HOME/.cache/kubeconform"
           helm lint deploy/helm/context-scout
           helm lint deploy/helm/context-scout -f deploy/helm/context-scout/values-gcp-gke.yaml
-          helm template context-scout deploy/helm/context-scout | kubeconform -strict -ignore-missing-schemas -summary
-          helm template prod-scout deploy/helm/context-scout -f deploy/helm/context-scout/values-gcp-gke.yaml | kubeconform -strict -ignore-missing-schemas -summary
+          run_kubeconform() {
+            helm template "$@" | kubeconform -strict -ignore-missing-schemas -cache "$HOME/.cache/kubeconform" -n 2 -summary \
+              || (sleep 5 && helm template "$@" | kubeconform -strict -ignore-missing-schemas -cache "$HOME/.cache/kubeconform" -n 2 -summary)
+          }
+          run_kubeconform context-scout deploy/helm/context-scout
+          run_kubeconform prod-scout deploy/helm/context-scout -f deploy/helm/context-scout/values-gcp-gke.yaml
           trivy config --exit-code 1 --severity CRITICAL deploy/
           for mod in gcp-gke aws-eks azure-aks onprem-k8s; do
             terraform -chdir="deploy/terraform/$mod" fmt -check
@@ -109,7 +120,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/huggingface/hub
-          key: hf-hub-embeddinggemma-v2-${{ runner.os }}
+          key: hf-hub-qwen3-emb-06b-v1-${{ runner.os }}
           restore-keys: |
             hf-hub-embeddinggemma-v2-
 
@@ -160,7 +171,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/huggingface/hub
-          key: hf-hub-embeddinggemma-v2-${{ runner.os }}
+          key: hf-hub-qwen3-emb-06b-v1-${{ runner.os }}
           restore-keys: |
             hf-hub-embeddinggemma-v2-
 
@@ -264,7 +275,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/huggingface/hub
-          key: hf-hub-embeddinggemma-v2-${{ runner.os }}
+          key: hf-hub-qwen3-emb-06b-v1-${{ runner.os }}
           restore-keys: |
             hf-hub-embeddinggemma-v2-
 

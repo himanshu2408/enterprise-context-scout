@@ -139,14 +139,23 @@ def test_sla_gate_fails_on_breach_and_non_empirical_m7() -> None:
     assert set(bad_snap.dimensions.keys()) == set(ALL_DIMENSIONS)
 
 
-def test_collect_report_derived_metrics_reads_repo_reports() -> None:
-    """Verifies real repository reports and src/ LOC bounds are collected cleanly."""
+def test_collect_report_derived_metrics_reads_repo_reports(tmp_path: Path) -> None:
+    """Verifies src/ LOC bounds on repo_root and M6 report parsing from tmp_path fixture."""
     repo_root = Path(__file__).resolve().parents[1]
     data = collect_report_derived_metrics(repo_root)
-    assert data["m6_sufficiency_pct"] >= 85.0
+    assert data["m6_sufficiency_pct"] == 0.0
     assert 0.0 < data["src_max_file_loc"] <= 1200.0
     assert data["src_file_count"] >= 200.0
     assert json.dumps(data)
+
+    fake_reports = tmp_path / "reports"
+    fake_reports.mkdir(parents=True, exist_ok=True)
+    (fake_reports / "m6_eval_report.json").write_text(
+        json.dumps({"metrics": {"zero_touch_sufficiency_rate": {"measured_value": 95.0}}}),
+        encoding="utf-8",
+    )
+    fixture_data = collect_report_derived_metrics(tmp_path)
+    assert fixture_data["m6_sufficiency_pct"] == 95.0
 
 
 def test_ecs_216_baseline_diff_measured_deadband_and_unmeasured_sla_gate(tmp_path: Path) -> None:

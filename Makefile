@@ -64,7 +64,7 @@ endef
 export _TEST_FULL_PY
 
 install:
-	uv sync --extra dev
+	uv sync --extra dev --extra retrieval-v3
 	cd web-ui && npm ci
 
 lint:
@@ -98,7 +98,7 @@ test-ui:
 	cd web-ui && npm run test && npm run build
 
 demo-seed:
-	SCOUT_EMBEDDING_DEVICE=auto uv run context-scout seed-demo
+	SCOUT_EMBEDDING_DEVICE=cpu uv run context-scout seed-demo
 
 verify-backend:
 	uv run context-scout verify-backend --postgres --fail-under-threshold

@@ -1,8 +1,8 @@
-# Enterprise Context Scout (`v1.2.0`)
+# Enterprise Context Scout (`v1.3.0`)
 ## Principal Architecture Blueprint, Trade-Off Defense & Implementation Specification
 
 **Project Repository:** `enterprise-context-scout`  
-**Release Version:** `1.2.0` (`v1.2.0 GA` + V3 whole-doc hybrid retrieval & scale hardening, Apache-2.0)  
+**Release Version:** `1.3.0` (`v1.3.0 GA` — unified `768d` MRL whole-doc + AST retrieval, 5-command CLI, Debian 13 distroless, Apache-2.0)  
 **Last Updated:** 2026-12-23  
 **Deployment Model:** 100% self-hosted, cloud- and model-agnostic Enterprise Context Control Plane for private VPCs and air-gapped Kubernetes clusters  
 **Default Model Stack (`$0` API Cost) + Governed BYO Open-Weights:** `google/gemma-4-26B-A4B-it` (`mlx-community/gemma-4-26b-a4b-it-4bit` on Apple Silicon), `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL, zero-key default; `google/embeddinggemma-2` optional with `HF_TOKEN`), `google/shieldgemma-2-2b-it` as defaults, plus governed enterprise BYO open-weights (`Qwen3`/`Qwen3-Coder`, `Mistral`/`Devstral`, `DeepSeek-V3`/`R1`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`) via `vLLM`/`SGLang`/`mlx-lm`  
@@ -255,7 +255,7 @@ enterprise-context-scout/
 ├── examples/quant_dogfood/             # Isolated finance dogfooding example (zero core coupling)
 ├── reports/
 │   ├── baselines/                      # Versioned 10-dimension EnterpriseBaselineSnapshot ledger & comparisons
-│   └── v1_ga_release_scorecard.md      # Authoritative L1–L12 release verification scorecard (frozen v1.1.1 snapshot + v1.2.0 notes)
+│   └── v1_ga_release_scorecard.md      # Authoritative L1–L12 release verification scorecard (v1.3.0 updated L11b & links)
 ├── scripts/enterprise_baseline.py      # 10-dimension baseline capture, diff & SLA enforcement CLI
 ├── scripts/generate_aibom.py           # Signed CycloneDX 1.6 AI-BOM + Sigstore Cosign verification
 ├── scripts/smoke_e2e_live_stack.py     # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 & CDP browser smoke
@@ -273,6 +273,6 @@ enterprise-context-scout/
 │   ├── serving/                        # Pruned per-pod AdapterSyncSidecar (gs:// & s3://)
 │   ├── storage/                        # Keyless GCS (ADC/WIF) & S3 object stores
 │   └── tuning/                         # SpecializationCompiler, TeacherDistiller v2, PEFTRsLoRATrainer, CanaryGate
-├── tests/                              # 109 zero-skip Python suites / 1,307 tests (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
+├── tests/                              # 133 zero-skip Python suites / 1,483 collected tests (PG17 FORCE RLS, OWASP, Schemathesis, L9, fuzz, e2e/)
 └── web-ui/                             # Air-Gapped strict TypeScript + React Workbench (11 Vitest suites / 84 tests, WCAG 2.2 AA)
 ```
