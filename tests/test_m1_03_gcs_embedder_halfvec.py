@@ -32,7 +32,7 @@ from context_scout.plugins.connectors.gitlab import GitLabConnectorPlugin
 from context_scout.plugins.connectors.jira import JiraConnectorPlugin, JiraIssueDTO
 from context_scout.queue.task_queue import QueueTask
 from context_scout.retrieval.embedder import (
-    DEFAULT_GOOGLE_EMBEDDING_MODEL,
+    DEFAULT_UNGATED_EMBEDDING_MODEL,
     EmbeddingProviderSPI,
     LocalSemanticEmbedder,
     OpenAICompatibleEmbeddingProvider,
@@ -305,13 +305,17 @@ def test_gcs_object_store_requester_pays_header_scoping() -> None:
     assert "x-goog-user-project" not in seen_headers[-1]
 
 
-def test_embedding_provider_spi_local_vllm_tei_and_vertex_governance() -> None:
-    """Verifies EmbeddingProviderSPI across local Gemma-2, vLLM/TEI Qwen3/bge-m3, and Vertex ADC."""
-    # 1. Local default google/embeddinggemma-2 (768d + 256d Matryoshka)
+def test_embedding_provider_spi_local_vllm_tei_and_vertex_governance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies EmbeddingProviderSPI across local Qwen3/Gemma-2, vLLM/TEI bge-m3, and Vertex ADC."""
+    # 1. Local default ungated Qwen/Qwen3-Embedding-0.6B (768d MRL) + explicit Gemma-2 256d MRL
+    monkeypatch.setenv("SCOUT_EMBEDDING_MODEL_ID", DEFAULT_UNGATED_EMBEDDING_MODEL)
+    monkeypatch.delenv("SCOUT_EMBEDDING_DIMENSIONS", raising=False)
     local_default = get_embedding_provider()
     assert isinstance(local_default, EmbeddingProviderSPI)
     assert isinstance(local_default, LocalSemanticEmbedder)
-    assert local_default.model_id == DEFAULT_GOOGLE_EMBEDDING_MODEL
+    assert local_default.model_id == DEFAULT_UNGATED_EMBEDDING_MODEL
     assert local_default.dimensions == 768
     assert local_default.supports_matryoshka is True
 
@@ -450,6 +454,27 @@ def test_embedding_provider_spi_local_vllm_tei_and_vertex_governance() -> None:
     v_emb = vertex_provider.embed_query("Vertex AI keyless ADC test")
     assert len(v_emb) == 768
     assert math.isclose(math.sqrt(sum(x * x for x in v_emb)), 1.0, abs_tol=1e-3)
+
+
+@pytest.mark.parametrize("env_dim", [None, "768"])
+def test_default_embedding_dims_respect_cfg_and_explicit_model_id(
+    monkeypatch: pytest.MonkeyPatch, env_dim: str | None
+) -> None:
+    """Default embedder uses 768d MRL; explicit model_id without dimensions keeps 1024d."""
+    from context_scout.retrieval.embedder import clear_local_embedder_caches
+
+    clear_local_embedder_caches()
+    if env_dim is None:
+        monkeypatch.delenv("SCOUT_EMBEDDING_DIMENSIONS", raising=False)
+    else:
+        monkeypatch.setenv("SCOUT_EMBEDDING_DIMENSIONS", env_dim)
+    monkeypatch.delenv("SCOUT_EMBEDDING_MODEL_ID", raising=False)
+
+    assert LocalSemanticEmbedder().dimensions == 768
+    assert get_embedding_provider().dimensions == 768
+    assert LocalSemanticEmbedder(model_id="Qwen/Qwen3-Embedding-0.6B").dimensions == 1024
+    assert get_embedding_provider(model_id="Qwen/Qwen3-Embedding-0.6B").dimensions == 1024
+    clear_local_embedder_caches()
 
 
 @pytest.mark.postgres

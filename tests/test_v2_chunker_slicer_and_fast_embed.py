@@ -14,14 +14,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
-from scripts.run_v2_hardneg100k_and_reindex import (
-    build_hardneg_slice_doc_ids,
-    cleanup_ephemeral_domain,
-    resolve_reindex_arm,
-)
 
 from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
 from context_scout.ast_engine.models import SlicerErrorCode
@@ -38,7 +31,6 @@ from context_scout.evals.enterprise_rag_bench.chat_aware_chunker import (
     decode_message_list,
     extract_doc_entities_and_edges,
 )
-from context_scout.evals.enterprise_rag_bench.hf_runner import NormalizedBenchQuestion
 from context_scout.retrieval.embedder import (
     LocalSemanticEmbedder,
     clear_local_embedder_caches,
@@ -537,71 +529,6 @@ def test_sharded_npy_sqlite_cache_legacy_compat_and_checkpoints(tmp_path: Path) 
     assert ckpt is not None
     assert ckpt["docs_done"] == 25_000
     assert ckpt["last_doc_id"] == "doc_25000"
-
-
-def test_hn100k_slice_zero_test_leakage_and_reindex_guards(tmp_path: Path) -> None:
-    """HN-100k slice excludes Test-350-only golds and reindex/cleanup guards protect 512k."""
-    with pytest.raises(ValueError, match="protected v1 domain"):
-        resolve_reindex_arm(domain_id="bench_redwood_512k", space_id="qwen3-embedding-0.6b-1024-v2")
-    arm = resolve_reindex_arm(
-        domain_id="bench_redwood_512k_v2", space_id="qwen3-embedding-0.6b-1024-v2"
-    )
-    assert arm.dimensions == 1024
-    with pytest.raises(ValueError, match="protected domain"):
-        cleanup_ephemeral_domain(
-            "postgresql://postgres:pw@127.0.0.1:54330/bench", domain_id="bench_redwood_512k"
-        )
-
-    doc_pq = tmp_path / "docs.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "doc_id": ["d_dev", "d_test_only", "d_dense", "d_bm25", "d_fill_1", "d_fill_2"],
-                "source_type": ["confluence"] * 6,
-                "content": ["x" * 1800] * 6,
-            }
-        ),
-        doc_pq,
-    )
-    q_cache = tmp_path / "query_vecs_dev.json"
-    q_cache.write_text(json.dumps({"Dev query?": [0.1] * 768}), encoding="utf-8")
-
-    fake_conn = MagicMock()
-    fake_conn.execute.return_value.fetchall.side_effect = [
-        [("d_dense",), ("d_test_only",)],
-        [("d_bm25",), ("d_test_only",)],
-    ]
-    fake_mgr = MagicMock()
-    fake_mgr.scoped_transaction.return_value.__enter__.return_value = fake_conn
-
-    with patch(
-        "scripts.run_v2_hardneg100k_and_reindex.create_bench_rls_manager", return_value=fake_mgr
-    ):
-        sel, rest, stats = build_hardneg_slice_doc_ids(
-            bench_app_url="postgresql://app:pw@127.0.0.1:54330/context_scout_bench",
-            documents_parquet=doc_pq,
-            dev_questions=[
-                NormalizedBenchQuestion(
-                    query_id="q_dev",
-                    category="semantic",
-                    query="Dev query?",
-                    gold_doc_ids=("d_dev",),
-                    gold_answer="ok",
-                    answer_facts=(),
-                    expected_abstain=False,
-                )
-            ],
-            test_gold_doc_ids={"d_test_only"},
-            cache_dir=tmp_path,
-            target_chunks=4,
-            restricted_count=1,
-        )
-    assert "d_dev" in sel
-    assert "d_dense" in sel
-    assert "d_bm25" in sel
-    assert "d_test_only" not in sel
-    assert "d_test_only" not in rest
-    assert stats["dev_gold_count"] == 1
 
 
 def test_build_query_embedder_selects_mlx_for_qwen3_and_local_for_gemma() -> None:

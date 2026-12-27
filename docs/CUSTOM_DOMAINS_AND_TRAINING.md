@@ -12,7 +12,7 @@ To ingest a local folder of Markdown, PDF, HTML, DOCX, PPTX, or text files direc
 
 ```bash
 # Ingest into PG17 under NOBYPASSRLS scout_app_user (add --build-bm25s if retrieval-v3 extra is installed)
-uv run context-scout ingest-docs ./examples/sample_corpora/data_engineering --domain my_docs_v3
+uv run context-scout index docs ./examples/sample_corpora/data_engineering --domain my_docs_v3
 
 # Start API (:8080) and React Workbench (:5173)
 uv run uvicorn context_scout.api.main:app --env-file .env --host 127.0.0.1 --port 8080
@@ -78,7 +78,7 @@ authority_rules:
 # Output schema contract: "ImplementationContextPack" | "DomainKnowledgeBrief" | custom JSON schema contract
 output_contract: "ImplementationContextPack"
 
-# Optional source directory for CLI sync / benchmark-domain
+# Optional source directory for CLI index repo --sync / ops benchmark
 source_dir: "data/platform_infra"
 
 # Surfaced dynamically in GET /api/v1/workspace-config as quick-pick prompts
@@ -102,7 +102,7 @@ The CLI (`src/context_scout/cli.py`) manages hardware inspection, domain scaffol
 uv run context-scout hardware
 
 # 1. Scaffold a new DomainPack (--domain-type code | knowledge | document | research)
-uv run context-scout init-domain \
+uv run context-scout index repo \
   --domain-id platform_infra_scout \
   --domain-type code \
   --display-name "Platform Infrastructure Scout" \
@@ -168,14 +168,14 @@ uv run context-scout query \
   --prompt "Localize the Terraform VPC peering module and check CIDR validation"
 
 # 6. Run the multi-tier domain readiness benchmark
-uv run context-scout benchmark-domain \
+uv run context-scout ops benchmark \
   --domain-id platform_infra_scout \
   --max-queries 60 \
   --output-json reports/platform_infra_benchmark.json \
   --output-md reports/platform_infra_benchmark.md
 
 # 7. Replay distillation/rsLoRA DAG when upgrading to a new governed base model
-uv run context-scout migrate-base-model \
+uv run context-scout lora migrate \
   --target-base-model-id Qwen/Qwen3-Coder-30B-A3B-Instruct \
   --domain-id platform_infra_scout \
   --steps 16 --dpo-steps 4 --min-eval-f1 0.85 --activate

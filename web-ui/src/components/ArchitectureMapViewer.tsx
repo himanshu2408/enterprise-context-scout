@@ -390,7 +390,7 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
 
   const nodeW = 200;
   const nodeH = 56;
-  const headerBand = 32;
+  const headerBand = 38;
 
   const nodePositions = new Map<string, { x: number; y: number }>();
   const groupHeaders: Array<{ x: number; y: number; title: string; count: number }> = [];
@@ -402,14 +402,14 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
     const colGap = 64;
     const rowGap = 20;
     const padX = 24;
-    const padY = 20;
+    const padY = 34;
     let maxRows = 1;
 
     activeGroups.forEach((group, gIdx) => {
       const colX = padX + gIdx * (nodeW + colGap);
       groupHeaders.push({
         x: colX,
-        y: padY + 12,
+        y: padY + 14,
         title: group.title,
         count: group.nodes.length,
       });
@@ -436,14 +436,14 @@ export const ArchitectureMapViewer: React.FC<ArchitectureMapViewerProps> = ({
     const colGap = 24;
     const rowGap = 54;
     const padX = 24;
-    const padY = 20;
+    const padY = 34;
     let maxCols = 1;
 
     activeGroups.forEach((group, gIdx) => {
       const rowY = padY + gIdx * (headerBand + nodeH + rowGap);
       groupHeaders.push({
         x: padX,
-        y: rowY + 12,
+        y: rowY + 14,
         title: group.title,
         count: group.nodes.length,
       });

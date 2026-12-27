@@ -18,8 +18,6 @@ services:
       - "54329:5432"
     volumes:
       - ./.postgres_data:/var/lib/postgresql/data
-      - ./sql/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
-      - ./sql/002_production_enterprise_schema.sql:/docker-entrypoint-initdb.d/002_production_enterprise_schema.sql:ro
     command:
       - "postgres"
       - "-c"
@@ -46,8 +44,6 @@ services:
       - "54330:5432"
     volumes:
       - scout_bench_pgdata:/var/lib/postgresql/data
-      - ./sql/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
-      - ./sql/002_production_enterprise_schema.sql:/docker-entrypoint-initdb.d/002_production_enterprise_schema.sql:ro
     command:
       - "postgres"
       - "-c"

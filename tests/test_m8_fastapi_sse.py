@@ -19,6 +19,7 @@ import json
 import subprocess
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -797,7 +798,7 @@ def test_handoff_apply_accepts_indented_slice_with_multiline_closing_paren(
 
 
 @pytest.mark.postgres
-def test_telemetry_roi_metrics_and_eval_reports(client: TestClient) -> None:
+def test_telemetry_roi_metrics_and_eval_reports(client: TestClient, tmp_path: Path) -> None:
     """Verifies RBAC + RLS /api/v1/telemetry/roi removes fake baselines and serves real ROI."""
     import psycopg
 
@@ -871,18 +872,40 @@ def test_telemetry_roi_metrics_and_eval_reports(client: TestClient) -> None:
         assert summary["qlora_overhead_eliminated_per_query"] == 0.0
         assert summary["total_qlora_overhead_eliminated"] == 0.0
 
-        # Milestone 6 evaluation report
-        m6 = data["m6_evaluation_report"]
-        assert m6 is not None
-        assert "metrics" in m6
-        assert m6.get("all_passed") is True
+        # Optional M6/M7 historical reports return None cleanly when absent from reports/
+        assert data["m6_evaluation_report"] is None
+        assert data["m7_qlora_benchmark_report"] is None
 
-        # Milestone 7 QLoRA benchmark report (PR-10/ECS-200: empirical Apple Silicon Metal GPU)
-        m7 = data["m7_qlora_benchmark_report"]
-        assert m7 is not None
-        assert "metrics" in m7 or "results" in m7 or "benchmarks" in m7
-        assert m7.get("benchmark_mode") == "empirical_mlx_metal_gpu"
-        assert m7.get("is_empirical") is True
+        # And load cleanly when present in repo_root/reports/
+        fake_root = tmp_path / "fake_repo"
+        fake_reports = fake_root / "reports"
+        fake_reports.mkdir(parents=True, exist_ok=True)
+        (fake_reports / "m6_eval_report.json").write_text(
+            json.dumps({"all_passed": True, "metrics": {"recall_at_5": 1.0}}),
+            encoding="utf-8",
+        )
+        (fake_reports / "m7_qlora_benchmark_report.json").write_text(
+            json.dumps(
+                {
+                    "benchmark_mode": "empirical_mlx_metal_gpu",
+                    "is_empirical": True,
+                    "metrics": {"schema_validity": 1.0},
+                }
+            ),
+            encoding="utf-8",
+        )
+        from unittest.mock import patch
+
+        with patch("context_scout.api.routes.telemetry.get_repo_root", return_value=fake_root):
+            resp_with_reports = client.get("/api/v1/telemetry/roi", headers=isolated_headers)
+        assert resp_with_reports.status_code == 200
+        with_reports_data = resp_with_reports.json()
+        assert with_reports_data["m6_evaluation_report"]["all_passed"] is True
+        assert with_reports_data["m7_qlora_benchmark_report"]["is_empirical"] is True
+        assert (
+            with_reports_data["m7_qlora_benchmark_report"]["benchmark_mode"]
+            == "empirical_mlx_metal_gpu"
+        )
     finally:
         if is_in_memory:
             repo._telemetry.pop(trace_id, None)

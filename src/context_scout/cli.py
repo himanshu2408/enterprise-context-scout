@@ -741,9 +741,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_cli_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "hardware":
-        return cmd_hardware()
-    if args.command == "seed-demo":
+    cmd = args.command
+    if cmd == "init":
+        if args.hardware_only:
+            return cmd_hardware()
+        if not args.skip_hardware:
+            cmd_hardware()
         out = cmd_seed_demo(
             repo_root=args.repo_root,
             domains_dir=args.domains_dir,
@@ -753,7 +756,63 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "ingest-docs":
+    if cmd == "index":
+        if args.index_command == "docs":
+            cmd = "ingest-docs"
+        elif args.index_command == "repo":
+            if args.sync_only:
+                cmd = "sync"
+            else:
+                init_out = cmd_init_domain(
+                    domain_id=args.domain_id,
+                    kind=args.kind,
+                    display_name=args.display_name,
+                    domains_dir=args.domains_dir,
+                    source_dir=args.source_dir,
+                )
+                if args.sync:
+                    sync_out = cmd_sync_domain(
+                        domain_id=args.domain_id,
+                        domains_dir=args.domains_dir,
+                        force=True,
+                    )
+                    print(json.dumps({"init": init_out, "sync": sync_out}, indent=2))
+                else:
+                    print(json.dumps(init_out, indent=2))
+                return 0
+        elif args.index_command == "bundle":
+            cmd = "import-bundle"
+    elif cmd == "ops":
+        ops_map = {
+            "worker": "worker",
+            "db": "db",
+            "verify": "verify-backend",
+            "benchmark": "benchmark-domain",
+            "purge": "purge-artifact",
+            "reconcile": "reconcile-state",
+        }
+        cmd = ops_map[args.ops_command]
+    elif cmd == "lora":
+        lora_map = {
+            "distill": "distill",
+            "train": "train",
+            "migrate": "migrate-base-model",
+        }
+        cmd = lora_map[args.lora_command]
+
+    if cmd == "hardware":
+        return cmd_hardware()
+    if cmd == "seed-demo":
+        out = cmd_seed_demo(
+            repo_root=args.repo_root,
+            domains_dir=args.domains_dir,
+            tenant_id=args.tenant_id,
+            skip_migrations=args.skip_migrations,
+            quick=args.quick,
+        )
+        print(json.dumps(out, indent=2))
+        return 0
+    if cmd == "ingest-docs":
         from context_scout.retrieval_v3.ingest import ingest_docs_to_v3
 
         out = ingest_docs_to_v3(
@@ -770,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "verify-backend":
+    if cmd == "verify-backend":
         from context_scout.evals.backend_authenticity_suite import (
             run_backend_authenticity_suite,
         )
@@ -806,13 +865,13 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(summary_out, indent=2))
         return 0 if report.passed_threshold else 2
-    if args.command == "worker":
+    if cmd == "worker":
         return cmd_worker(
             poll_interval_seconds=args.poll_interval,
             max_idle_backoff_seconds=args.max_idle_backoff,
             once=args.once,
         )
-    if args.command == "init-domain":
+    if cmd == "init-domain":
         out = cmd_init_domain(
             domain_id=args.domain_id,
             kind=args.kind,
@@ -822,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "distill":
+    if cmd == "distill":
         out = cmd_distill_custom_domain(
             domain_id=args.domain_id,
             source_dir=args.source_dir,
@@ -832,7 +891,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "train":
+    if cmd == "train":
         out = cmd_train_domain(
             domain_id=args.domain_id,
             steps=args.steps,
@@ -842,7 +901,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "query":
+    if cmd == "query":
         out = cmd_query_domain(
             domain_id=args.domain_id,
             prompt=args.prompt,
@@ -852,7 +911,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "sync":
+    if cmd == "sync":
         out = cmd_sync_domain(
             domain_id=args.domain_id,
             domains_dir=args.domains_dir,
@@ -860,7 +919,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "benchmark-domain":
+    if cmd == "benchmark-domain":
         out = cmd_benchmark_domain(
             domain_id=args.domain_id,
             domains_dir=args.domains_dir,
@@ -871,7 +930,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "db" and args.db_command == "upgrade":
+    if cmd == "db" and args.db_command == "upgrade":
         if args.from_postgres_env:
             admin_url = build_admin_url_from_postgres_env()
             app_db_url: str | None = None
@@ -882,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         run_alembic_upgrade(admin_url, target_revision=args.revision, app_db_url=app_db_url)
         print(json.dumps({"status": "ok", "target_revision": args.revision}, indent=2))
         return 0
-    if args.command == "db" and args.db_command == "downgrade":
+    if cmd == "db" and args.db_command == "downgrade":
         admin_url = (
             build_admin_url_from_postgres_env()
             if args.from_postgres_env
@@ -891,7 +950,7 @@ def main(argv: list[str] | None = None) -> int:
         run_alembic_downgrade(admin_url, target_revision=args.revision)
         print(json.dumps({"status": "ok", "downgraded_to": args.revision}, indent=2))
         return 0
-    if args.command == "import-bundle":
+    if cmd == "import-bundle":
         out = cmd_import_bundle(
             domain_id=args.domain_id,
             bundle_path=args.bundle_path,
@@ -900,7 +959,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0
-    if args.command == "purge-artifact":
+    if cmd == "purge-artifact":
         out = cmd_purge_artifact(
             domain_id=args.domain_id,
             tenant_id=args.tenant_id,
@@ -916,7 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0 if out.get("sla_met") else 2
-    if args.command == "reconcile-state":
+    if cmd == "reconcile-state":
         out = cmd_reconcile_state(
             domain_id=args.domain_id,
             tenant_id=args.tenant_id,
@@ -925,7 +984,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, indent=2))
         return 0 if out.get("healed") else 2
-    if args.command == "migrate-base-model":
+    if cmd == "migrate-base-model":
         out = cmd_migrate_base_model(
             target_base_model_id=args.target_base_model_id,
             target_revision_sha256=args.target_revision_sha256,

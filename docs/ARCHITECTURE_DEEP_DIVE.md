@@ -1,6 +1,6 @@
 # System Architecture Deep Dive: Dual Retrieval Engines, 4-Stage Pipeline & Inference Topology
 
-This document details the internal architecture of **Enterprise Context Scout**: the 4-stage discovery and verification pipeline, the dual code and document retrieval engines, local Apple Silicon / GPU inference memory management, and the FastAPI SSE + dark-mode React workbench.
+This document details the internal architecture of **Enterprise Context Scout**: the unified whole-document + AST discovery and verification pipeline, local Apple Silicon / GPU inference memory management, and the FastAPI SSE + Light/Dark React workbench.
 
 ---
 
@@ -8,19 +8,19 @@ This document details the internal architecture of **Enterprise Context Scout**:
 
 ```mermaid
 flowchart TD
-    Req["User Query + Signed Bearer Session (API / CLI)"] --> S1["Stage 1: Auth, Guardrail & Query Plan"]
+    Req["User Query + Signed Bearer Session (API / CLI / MCP)"] --> S1["Stage 1: Auth, Guardrail & Query Plan"]
     S1 -->|"RBAC empty or injection"| Block["Abstain / Block ($0 paid tokens)"]
-    S1 -->|"Authorized QueryPlan"| S2["Stage 2: Multi-Domain Hybrid Retrieval & AST Closure"]
-    S2 -->|"Probe authorized DomainPacks"| CodePath["Code Engine: pg_trgm + AST 1-2 Hop + CrossBoundary"]
-    S2 -->|"Probe authorized DomainPacks"| DocPath["Doc Engine: 3-Way RRF + Calibrated Floor (>= 0.34)"]
-    CodePath --> S3["Stage 3: Local Gemma-4 Synthesis & Facet Grounding"]
+    S1 -->|"Authorized QueryPlan"| S2["Stage 2: Unified Whole-Doc + AST Retrieval"]
+    S2 -->|"Code DomainPacks"| CodePath["Code Engine: Zoekt / pg_trgm + Tree-Sitter AST + 1-Hop Ranker"]
+    S2 -->|"Document DomainPacks"| DocPath["Doc Engine: doc_documents_v3 + 768d MRL + Adaptive bm25s / True-IDF PG17 BM25"]
+    CodePath --> S3["Stage 3: Local Synthesis & Facet Grounding"]
     DocPath --> S3
-    S3 -->|"Full-chunk evidence"| S4{"Stage 4: Pre-Flight Sufficiency Gate"}
+    S3 -->|"Full-chunk / whole-doc evidence"| S4{"Stage 4: Pre-Flight Sufficiency & Claim Gate"}
     S4 -->|"Fail (retry 0 -> 1)"| Bounce["$0 Local Bounce-Back to Stage 3"]
     Bounce --> S3
     S4 -->|"Fail after retries / below floor"| Abstain["InsufficientContextDiagnostic ($0 paid tokens)"]
     S4 -->|"Pass"| Ready["SSE context_pack_ready (ImplementationContextPack)"]
-    Ready -->|"Optional Implementation Handoff (Zero Host RCE)"| S5["Stage 5: IDE / MCP Export or Opt-In Keyless Vertex AI Handoff (HITL Confirmation)"]
+    Ready -->|"Optional Implementation Handoff (Zero Host RCE)"| S5["Stage 5: IDE / MCP Export or Opt-In Vertex AI Handoff (HITL Confirmation)"]
 ```
 
 ### 1.1 Stage-by-Stage Execution & `StageExecutionTrace` Telemetry
@@ -43,7 +43,7 @@ Every query emits structured `StageExecutionTrace` and `StageConfidence` objects
      - **Check 1 (Internal Symbol Resolution):** All referenced internal symbols in `code_slices` must resolve in the AST symbol graph.
      - **Check 2 (Target Identifier Grounding):** Target modification symbols must exist in the indexed repository AST.
      - **Check 3 (Retrieval Quality Floor):** Requires `normalized_rrf_score >= 0.65` (`PreFlightValidator.DEFAULT_MIN_RRF_SCORE` / `ScoutSettings.min_retrieval_confidence`) and calibrated retrieval score `>= CALIBRATED_RELEVANCE_FLOOR` (`0.34`), with zero hardcoded API request defaults.
-     - **Check 4 (Verbatim Quote Faithfulness):** Every `DocCitationSpan.verbatim_quote` must match the source chunk with `>= 0.98` NFKC + whitespace-normalized token overlap.
+     - **Check 4 (Exact Verbatim Quote Faithfulness):** Every `DocCitationSpan.verbatim_quote` must pass exact Unicode NFKC + whitespace-normalized substring matching in `src/context_scout/agents/claim_verifier.py` (case-sensitive, zero fuzzy tolerance; homoglyph spoofing rejected).
      - **Freshness & Scepticism Checks:** Rejects superseded Confluence pages, terminal Jira resolutions (`Won't Fix`, `Duplicate`), and pluggable domain-plugin validation checks (for example, isolated extensions under `examples/`).
    - **Bounce-Back & Abstention:** On failure, bounces structured remediation feedback back to Stage 3 (`max_bounce_backs = 1` local retry turn at `$0`). If still insufficient or ungrounded, emits `InsufficientContextDiagnostic(paid_tokens_spent=0)` and `final_decision="abstain_zero_paid"`.
 5. **Optional Stage 5 — Single-Shot Export & Opt-In Cloud Handoff (`src/context_scout/agents/gemini_executor.py`):**
@@ -116,7 +116,7 @@ flowchart LR
 
 ---
 
-## 5. FastAPI SSE Backend & Dark React Workbench (`web-ui/`)
+## 5. FastAPI SSE Backend & Light/Dark React Workbench (`web-ui/`)
 
 - **`GET /api/v1/workspace-config` (`src/context_scout/api/routes/workspace.py`):** Dynamically returns all registered `DomainPack`s, live PostgreSQL 17 RLS document/symbol counts per domain, `federated_all` auto-route metadata, role presets (`DEFAULT_ROLE_SCOPES`), and the 4 `PipelineStageSpec` definitions.
 - **`POST /api/v1/auth/session` & `GET /api/v1/auth/me` (`src/context_scout/api/routes/auth.py`):** Mints short-lived (`3600s`) HMAC-SHA256 Bearer tokens bound to `PrincipalContext` in non-production environments (returns `HTTP 403` when `is_production_environment()` is true).
@@ -126,7 +126,7 @@ flowchart LR
   - `context_pack_ready`: Delivers the final `ImplementationContextPack` (answer synthesis, byte-exact `code_slices`, `research_citations`, `query_facets`, `missing_or_unverified_aspects`, or `$0` abstention diagnostic).
   - `error`: Emits structured guardrail, auth, or runtime errors.
 - **`GET /api/v1/health` (`src/context_scout/api/routes/health.py`):** Probes live PostgreSQL 17 connectivity, `AdapterPool` integrity, `lora_enabled` slot count, host CPU/memory hardware profile, and active runtime mode.
-- **Dark React Workbench (`web-ui/`):** Strict TypeScript (`"strict": true`, zero `any`) dark-mode UI (`#0B0E14` / `#111620`) driven entirely by `/api/v1/workspace-config` and `/api/v1/scout/stream`—no mock stream fallbacks in production components.
+- **Light/Dark React Workbench (`web-ui/`):** Strict TypeScript (`"strict": true`, zero `any`) Light/Dark-mode UI driven entirely by `/api/v1/workspace-config` and `/api/v1/scout/stream`—no mock stream fallbacks in production components.
 
 ---
 
@@ -139,7 +139,7 @@ flowchart LR
 
 ---
 
-## 6. Tier-1 Agentic Multi-Hop Recall, Cross-Family Official Evaluation & `rsLoRA` Quarantine (`PR #88`–`#131`)
+## 7. Tier-1 Agentic Multi-Hop Recall, Cross-Family Official Evaluation & `rsLoRA` Quarantine (`PR #88`–`#150`)
 
 - **`AgenticDocRetriever` (`src/context_scout/agents/workflow_pkg/agentic_doc_retriever.py`, `agentic_doc_tools.py`, `pg_doc_agentic_tools.py`):** Bounded iterative retrieval (`max_hops=3`, `top_docs=20`, `max_chunks_total=32`) combining LLM Hop-1 probe planning (`plan_hop1_probes_with_llm`, `max_tokens=384`) and Hop-1/2 gap analysis (`analyze_gaps_with_llm`, `max_tokens=512`, thought-stripped JSON parsing, `0/100` parser/gap/reranker failures) with Quorum Anchor-Conjunction PG17 FTS (`MATERIALIZED` `plainto_tsquery` `query_fts_gin_scan_limit=3000`, Alembic `0029` `source_type` index & `0030_m8_leakproof_arrayoverlap`) + HNSW `UNION ALL` candidate pooling (`fetch_agentic_candidate_pool`), deterministic cross-document reference extraction (`[A-Z]{2,10}-\d+`, `#PR`, URLs, thread/parent links), `FORCE RLS` sibling-window & hit-ordinal hydration (`fetch_doc_chunk_windows` on `idx_doc_chunks_natural_lookup`), Option-1 multi-doc promotion, metadata timestamps, `ECS-307` same-entity supersession, `BAAI/bge-reranker-v2-m3` / opt-in 4-bit MLX `Qwen3-Reranker` cascade (`reranker_provider="mlx-cascade"`), and 3-way `(CE, Vec, Lex)` score fusion.
 - **Official Onyx Parity & Cross-Family Local Judge (`official_bench_exporter.py`, `fast_loop_subsets.py`, `multihop_external_eval.py`):** Fail-closed `:54330` benchmark DB guard (`EmptyBenchmarkDomainError`), Onyx `answers.jsonl` export (`multi_doc_mode`-gated `select_export_document_ids`), and independent cross-family local judging (`Qwen3.8-27B-4bit` synthesis judged by `$0` `Gemma-4-26B` on `512k`, and `Gemma-4-26B` synthesis judged by `Qwen3.8-27B-4bit` on `MH-160`, never same-family self-judging) across `EnterpriseRAG-Bench` `512k` (`511,962` raw HF / `511,957` PG17 indexed docs, `2,105,629` chunks, `4,110 MB` HNSW) and unseen `yixuantt/MultiHopRAG` (`609` raw HF / `629` PG17 indexed docs, `5,502` chunks).

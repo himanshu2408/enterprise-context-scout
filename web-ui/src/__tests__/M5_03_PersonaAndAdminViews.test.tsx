@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -527,6 +528,9 @@ describe("M5-03 Persona, Admin, Production OIDC & Air-Gap Suite", () => {
       String(url).endsWith("/api/v1/auth/me")
     );
     expect(meCalls.length).toBeGreaterThanOrEqual(1);
+    await act(async () => {
+      await Promise.resolve();
+    });
   });
 
   it("enforces air-gapped index.html CSP, 127.0.0.1 Vite binding, and valid wOF2 self-hosted fonts", async () => {
