@@ -85,3 +85,25 @@ def test_compose_uses_alembic_only_and_makefile_installs_retrieval_v3() -> None:
     makefile_text = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     assert "uv sync --extra dev --extra retrieval-v3" in makefile_text
     assert "SCOUT_EMBEDDING_DEVICE=cpu uv run context-scout seed-demo" in makefile_text
+
+
+def test_documented_scout_curl_payloads_match_request_schema() -> None:
+    """Every documented curl JSON payload for /api/v1/scout/(query|stream) validates cleanly."""
+    import re
+
+    from context_scout.api.schemas import ScoutStreamRequest
+
+    curl_re = re.compile(
+        r"curl\b[^\n]*?/api/v1/scout/(?:query|stream)\b"
+        r"(?:\\\n|[^\n])*?\n(?:\s+-[^\n]*\n)*?\s+-d\s+'(\{[^']*\})'",
+    )
+    md_files = [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").glob("*.md"))]
+    validated_count = 0
+    for md_path in md_files:
+        text = md_path.read_text(encoding="utf-8")
+        for match in curl_re.finditer(text):
+            raw_json = match.group(1)
+            parsed = ScoutStreamRequest.model_validate_json(raw_json)
+            assert parsed.query
+            validated_count += 1
+    assert validated_count >= 1

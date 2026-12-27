@@ -85,7 +85,7 @@ export CONTEXT_SCOUT_TOKEN=$(curl -sf -X POST http://127.0.0.1:8080/api/v1/auth/
 curl -sf -X POST http://127.0.0.1:8080/api/v1/scout/query \
   -H "Authorization: Bearer ${CONTEXT_SCOUT_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"domain_id":"code_architecture_scout","prompt":"How does RLSConnectionManager enforce PostgreSQL 17 FORCE RLS?"}'
+  -d '{"domain_id":"code_architecture_scout","query":"How does RLSConnectionManager enforce PostgreSQL 17 FORCE RLS?"}'
 ```
 
 </details>
