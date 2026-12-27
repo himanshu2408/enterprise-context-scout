@@ -35,6 +35,7 @@ __all__ = [
     "is_multidoc_query_p57",
     "merge_duplicate_rows",
     "parse_synthesis_response",
+    "select_round2_nondestructive",
 ]
 
 _DATE_HEADER_RE = re.compile(
@@ -58,6 +59,87 @@ _MULTIDOC_CUE_RE = re.compile(
     r"milestones?|risks?|blockers?|actions?|items?|themes?|topics?|stakeholders?)\b",
     re.IGNORECASE,
 )
+_GAP_TERM_RE = re.compile(r"[a-z0-9]{3,}", re.IGNORECASE)
+_GAP_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "not",
+        "but",
+        "what",
+        "which",
+        "who",
+        "when",
+        "where",
+        "why",
+        "how",
+        "all",
+        "any",
+        "can",
+        "will",
+        "about",
+        "into",
+        "their",
+        "there",
+    }
+)
+
+
+def select_round2_nondestructive(
+    r1_pool: Sequence[str],
+    docs_map: Mapping[str, Mapping[str, Any]],
+    gap_queries: Sequence[str],
+    *,
+    is_multidoc: bool,
+    single_top_k: int = 15,
+    preserve_k: int = 25,
+    append_max: int = 5,
+    scan_limit: int = 100,
+) -> list[str]:
+    """Selects Round-2 docs without evicting Round-1 head ranks or over-stuffing single-doc."""
+    deduped = list(dict.fromkeys(str(did) for did in r1_pool))
+    if not is_multidoc:
+        return deduped[: max(0, single_top_k)]
+
+    head = deduped[: max(0, preserve_k)]
+    if append_max <= 0:
+        return head
+
+    scan_end = max(len(head), scan_limit)
+    tail = deduped[len(head) : scan_end]
+    if not tail:
+        return head
+
+    terms = {
+        low
+        for q in gap_queries
+        for tok in _GAP_TERM_RE.findall(str(q))
+        if (low := tok.lower()) not in _GAP_STOPWORDS
+    }
+    if not terms:
+        return head
+
+    scored: list[tuple[int, int, str]] = []
+    for pos, did in enumerate(tail):
+        doc = docs_map.get(did) or {}
+        blob = (str(doc.get("title") or "") + " " + str(doc.get("content") or "")[:6000]).lower()
+        hits = sum(1 for t in terms if t in blob)
+        if hits > 0:
+            scored.append((-hits, pos, did))
+    scored.sort()
+    appended = [did for _neg_hits, _pos, did in scored[:append_max]]
+    return head + appended
 
 
 def extract_date_hint(content: str) -> str:

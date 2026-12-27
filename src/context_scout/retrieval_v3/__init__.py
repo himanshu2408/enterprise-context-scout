@@ -37,6 +37,7 @@ from context_scout.retrieval_v3.hydrate import (
     is_multidoc_query_p57,
     merge_duplicate_rows,
     parse_synthesis_response,
+    select_round2_nondestructive,
 )
 from context_scout.retrieval_v3.ingest import ingest_docs_to_v3
 from context_scout.retrieval_v3.live_service import (
@@ -136,6 +137,7 @@ __all__ = [
     "query_v3_document_counts",
     "rank_logit_cascade",
     "rrf_fuse",
+    "select_round2_nondestructive",
     "sigmoid",
     "sync_doc_v3_allowed_scopes",
     "verify_quote_verbatim",

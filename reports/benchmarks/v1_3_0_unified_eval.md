@@ -1,11 +1,11 @@
-# Task U2 — Unified `v1.3.0` Evaluation Report (AST Localization, `C4 768d`, & `ERB Pilot-100`)
+# Task U2/U3 — Unified `v1.3.0` Evaluation Report (AST Localization, `C4 768d`, `ERB Pilot-100`, & `ERB-500 Selective-R2`)
 
 - **Date:** `2026-12-27`
-- **Base Commit:** `main` @ `e77e659a` (post-`U1` PR `#149`)
-- **Branch:** `feat/u2-ast-func-loc-and-unified-evals`
+- **Base Commit:** `main` @ `9b5a36b3` (initial U2 AST/`C4`/`Pilot-100` runs from `e77e659a`; full `ERB-500 Selective-R2` added on `feat/u3-erb500-selective-r2-v130`)
+- **Branch:** `feat/u3-erb500-selective-r2-v130`
 - **Honesty & Scope Disclosure:**
   - Zero dataset-specific hacks, zero hardcoded repo/symbol priors, and zero finance/domain hardcoding in `src/`, `sql/`, or `web-ui/src/`.
-  - `EnterpriseRAG-Bench` (`ERB`) results are on **`public-500` / `Pilot-100` (NOT a blind holdout)**. Full `ERB public-500` was **not** re-run in this PR; the verified `v1.2.0` `P57c` `public-500` baseline (`Qwen/Qwen3.8-27B-FP8` reader + `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` `onyx_2stage` judge) remains **`76.99%` raw / `75.18%` bias-adjusted** (`+/- 3.54 pp` LOSO RMSE; `Test-350` subset: `77.23%` raw / `75.42%` adj).
+  - `EnterpriseRAG-Bench` (`ERB`) results are on **`public-500` / `Pilot-100` (NOT a blind holdout)**. Both the `v1.2.0` `P57c` single-pass baseline (`76.99%` raw / `75.18%` bias-adjusted, `Test-350`: `77.23%` / `75.42%`) and the **`v1.3.0` full `500/500` `Selective-R2` run (`78.23%` raw / `76.42%` bias-adjusted, `Test-350`: `79.01%` / `77.20%`)** use the identical frozen `Qwen/Qwen3.8-27B-FP8` reader + `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` `onyx_2stage` judge (`+1.81 pp` global bias, `+/- 3.54 pp` LOSO RMSE). Paired `Selective-R2` vs `P57c` delta is `+1.24 pp` (`95% CI [-1.78, +4.31] pp`, `80W / 61L / 359T`, `p_non_pos = 0.2123`).
   - `BRIGHT` uses the full official short-doc splits (`362/362` queries, `578,372` docs, `excluded_ids` masked per `arXiv:2407.12883` Table 2). `FRAMES-100` uses the semi-open `2,521`-doc pre-`2024-09-19` Wikipedia snapshot (`khoaguin/frames-wikipedia-2024-09-19`), not full 6M Wikipedia.
   - All `C4` unified retrieval runs use the **production `768d` MRL default** (`ScoutSettings.embedding_dimensions=768`, matching PG17 `halfvec(768)`), neutral `Qwen3-Embedding` & `Qwen3-Reranker` instructions, adaptive `robertson` `bm25s`, and `preserve_tail_after_k=25`.
   - Live PG17 `:54330` `MH-160` true-IDF BM25 was not re-queried in this non-interactive shell because `SCOUT_BENCH_DB_APP_URL` was unset; verified `C5` live PG17 `:54330` results remain `nDCG@10 = 63.47`, `R@10 = 76.39%`, `R@20 = 90.00%`, `R@100 = 98.33%`, `0` ACL leaks.
@@ -77,7 +77,34 @@ Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`:
   - **Retrieval recall (Fix A non-destructive append past rank 25):** `R1 = 90.26% → R2 = 91.13%` (`+0.87 pp`, zero eviction)
   - **Score:** `P57c = 73.42%` → **`U2_r2 = 74.75%`** (**`delta = +1.33 pp`, `95% CI [-7.27, +9.78]`, `16W / 17L / 67T`, `p_non_pos = 0.3825`**)
   - **Comparison vs. prior `C5` `U2_gap54k` collapse (`-10.96 pp`):** `project_related` (`n=8`): `28.20% → 43.07%` (`+14.87 pp`); `high_level` (`n=2`): `50.00% → 100.00%` (`+50.00 pp`); `info_not_found` (`n=4`): `100.00% → 100.00%`; `semantic` (`n=25`): `70.33% → 74.00%` (`+3.67 pp`); `basic` (`n=35`): `77.76% → 77.29%` (`-0.48 pp`); `constrained` (`n=6`): `81.01% → 66.67%` (`-14.34 pp`); `conflicting_info` (`n=4`): `62.50% → 50.00%` (`-12.50 pp`).
-  - **Decision:** Reversed the `C5` regression (`-10.96 → +1.33 pp` swing) with positive point estimate, though CI crosses `0` at `n=100` and full `ERB-500` was not re-run. Keep `P57c` single-pass as the verified `public-500` baseline (`76.99%` raw / `75.18%` adj, `+/- 3.54 pp` LOSO RMSE).
+  - **Decision:** Reversed the `C5` regression (`-10.96 → +1.33 pp` swing) with positive point estimate, though CI crosses `0` at `n=100`. Followed by the full `500/500` `Selective-R2` evaluation below (Section 2.4).
+
+### 2.4 Full `ERB-500 Selective-R2` (`n=500`, `public-500`, NOT blind) vs. `P57c` Baseline
+- **Setup:** `NVIDIA A100-SXM4-80GB` (`85.1 GB` VRAM), `B1` top-100 candidate pool + production `select_round2_nondestructive` rule (`src/context_scout/retrieval_v3/hydrate.py`): `is_multidoc=False` strictly keeps deduplicated `top-15` (zero Round-2 tail promotion); `is_multidoc=True` preserves ranks `1..25` intact and appends `<= 5` gap-term hits from `26..100`. Same reader (`Qwen/Qwen3.8-27B-FP8`, 3-way `P57c` router) and frozen judge (`Qwen/Qwen3.5-35B-A3B-GPTQ-Int4`, `onyx_2stage`, `+1.81 pp` bias, `+/- 3.54 pp` LOSO RMSE).
+- **Headline Scores (`n=500`, `10,000` paired bootstrap resamples):**
+  - **All-500 (`n=500`):** **`78.23%` raw / `76.42%` bias-adjusted** (`+/- 3.54 pp` LOSO RMSE interval `[72.88%, 79.96%]`) vs. `v1.2.0` `P57c` `76.99%` raw / `75.18%` adj (**`+1.24 pp`, `95% CI [-1.78, +4.31] pp`, `80W / 61L / 359T`, `p_non_pos = 0.2123`**).
+  - `correctness = 82.40%` (vs `81.80%`), `completeness = 84.12%` (vs `84.53%`), `micro_cited_recall = 76.38%` (`566/741`), `macro_cited_recall = 84.97%` (`n=470`), `mean_cited = 2.90`, `R1 = 87.00% -> R2 = 87.43%` (`+0.43 pp`).
+  - **`Test-350` subset (`n=350`, public, not blind):** **`79.01%` raw / `77.20%` adj** (vs `P57c` `77.23%` / `75.42%`, **`+1.78 pp`**; `corr = 82.86%`, `comp = 85.33%`, `micro = 76.70%` [`395/515`], `macro = 85.85%` [`n=329`], `mean_cited = 3.01`).
+  - **`Dev-150` subset (`n=150`):** `76.42%` raw / `74.61%` adj (vs `P57c` `76.44%`, `-0.01 pp`).
+  - **Parse-error disclosure (`parse_errors = 6`):** All 6 `parse_ok == False` rows (`qst_0251`, `qst_0352`, `qst_0368`, `qst_0374`, `qst_0476`, `qst_0493`) are non-empty truncated `27.6k–33.4k` char outputs that hit the token generation budget before closing XML tags (`0` empty answers; `4` scored `0.00%`, `qst_0368` scored `90.00%`, `qst_0476` scored `100.00%`).
+- **By Route:** `single_no_think` (`n=336`): `78.71% -> 80.36%` (`+1.64 pp`); `light_md_think` (`n=19`): `78.95% -> 83.46%` (`+4.51 pp`); `heavy_54k` (`n=145`): `72.74% -> 72.63%` (`-0.11 pp`).
+- **Per-Category Breakdown (`Selective-R2` vs. `P57c`):**
+
+| Category | `n` | `P57c` Raw | `Selective-R2` Raw | Delta | Correctness | Completeness | Micro Cited | Macro Cited | Mean Cited |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `basic` | `175` | `87.44%` | **`89.68%`** | `+2.23 pp` | `92.57%` | `90.58%` | `93.71%` | `93.71%` | `1.67` |
+| `completeness` | `20` | `39.23%` | **`38.46%`** | `-0.77 pp` | `45.00%` | `57.41%` | `46.92%` | `52.42%` | `8.35` |
+| `conflicting_info` | `20` | `81.42%` | **`93.72%`** | `+12.30 pp` | `100.00%` | `93.72%` | `84.62%` | `85.00%` | `2.20` |
+| `constrained` | `30` | `78.30%` | **`81.41%`** | `+3.12 pp` | `83.33%` | `93.40%` | `95.35%` | `95.00%` | `2.13` |
+| `high_level` | `10` | `80.00%` | **`87.50%`** | `+7.50 pp` | `90.00%` | `87.50%` | `—` | `—` | `9.00` |
+| `info_not_found` | `20` | `100.00%` | **`95.00%`** | `-5.00 pp` | `95.00%` | `95.00%` | `—` | `—` | `5.55` |
+| `intra_document_reasoning` | `40` | `92.92%` | **`95.06%`** | `+2.14 pp` | `97.50%` | `95.06%` | `97.50%` | `97.50%` | `1.00` |
+| `miscellaneous` | `20` | `90.00%` | **`84.17%`** | `-5.83 pp` | `90.00%` | `84.17%` | `95.00%` | `95.00%` | `1.10` |
+| `project_related` | `40` | `34.49%` | **`45.69%`** | `+11.19 pp` | `57.50%` | `75.02%` | `70.41%` | `78.49%` | `7.50` |
+| `semantic` | `125` | `69.88%` | **`65.99%`** | `-3.89 pp` | `70.40%` | `72.99%` | `72.00%` | `72.00%` | `2.54` |
+| **ALL-500** | **`500`** | **`76.99%`** | **`78.23%`** | **`+1.24 pp`** | **`82.40%`** | **`84.12%`** | **`76.38%`** | **`84.97%`** | **`2.90`** |
+
+*(Honest note: `Selective-R2` improves multi-doc `project_related` `+11.19 pp` and `conflicting_info` `+12.30 pp`, while `semantic` dipped `-3.89 pp` and the paired 95% CI `[-1.78, +4.31] pp` crosses zero; both `P57c` and `Selective-R2` are reported side by side.)*
 
 ---
 
@@ -99,3 +126,7 @@ Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`:
 | `smoke5_v2_judged.jsonl.gz` | `a375c088e5219938b0b319490e22e56ea6dfbc22ba325f440d4332f5158f45e6` |
 | `pilot100_u2r2_ans.jsonl.gz` | `a35bc5f42851f68b6b4b720b772812df58f8eb9a48697242a6a207d8a7e9993f` |
 | `pilot100_u2r2_judged.jsonl.gz` | `f199c0eddc8210d687fab8018faa0b18ffb640b1bf2964dba062fc4dbfc0b3c0` |
+| `erb500_selective_r2_ans.jsonl.gz` | `cf980aba9b4c1b16f22cb5bfd398ecf03790636b0f6e43c70246da4bd97fb324` |
+| `erb500_selective_r2_judged.jsonl.gz` | `e8e75d9b47bcb80c7a470f2b87598bedad91c34df8797267398f0c65ca6b9e01` |
+| `answers_enterprise_context_scout_selective_r2.jsonl` | `4842a710b82dd674959f796817957b71783df2a1f20e5bfac07554c84ffbd647` |
+| `erb500_selective_r2_summary.json` | `7d04a843110f8265188d808a3c4c181c3c0d4c35547656bfa14764ab7fc071c3` |
