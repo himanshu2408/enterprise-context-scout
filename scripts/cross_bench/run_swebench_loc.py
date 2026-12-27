@@ -46,6 +46,12 @@ from scripts.cross_bench.metrics import (  # noqa: E402
     write_json_atomic,
 )
 
+from context_scout.ast_engine.symbol_ranker import (  # noqa: E402
+    RankableEdge,
+    RankableSymbol,
+    rank_symbols,
+    resolve_dotted_module_paths,
+)
 from context_scout.plugins.registry import PluginRegistry  # noqa: E402
 from context_scout.retrieval.zoekt.local_trigram_index import LocalTrigramZoektIndex  # noqa: E402
 from context_scout.schemas.contracts import PrincipalContext, RoleType  # noqa: E402
@@ -197,6 +203,38 @@ def _extract_query_terms(problem_statement: str) -> dict[str, list[str]]:
             seen_s.add(tok)
             symbols.append(tok)
 
+    # Also capture verbatim 1-2 char dotted/backticked identifiers (e.g. DateFormat.Y vs .y).
+    for m_short in re.finditer(r"(?:\.([A-Za-z][A-Za-z0-9]?)\b|`([A-Za-z][A-Za-z0-9]?)`)", text):
+        st = m_short.group(1) or m_short.group(2)
+        if (
+            st
+            and st not in seen_s
+            and st.lower()
+            not in {
+                "py",
+                "id",
+                "in",
+                "is",
+                "or",
+                "if",
+                "to",
+                "of",
+                "on",
+                "at",
+                "by",
+                "as",
+                "an",
+                "no",
+                "be",
+                "do",
+                "it",
+                "we",
+                "me",
+            }
+        ):
+            seen_s.add(st)
+            symbols.append(st)
+
     # Also collect top rare prose tokens as lower-weight backup.
     rare_tokens: list[str] = []
     seen_r: set[str] = set()
@@ -287,22 +325,24 @@ def _read_single_file_at_commit(bare_dir: Path, commit: str, rel_path: str) -> s
     return proc.stdout.decode("utf-8", errors="replace")
 
 
-def _extract_symbols_for_file(rel_path: str, content: str) -> list[dict[str, Any]]:
+def _extract_symbols_and_edges_for_file(
+    rel_path: str, content: str
+) -> tuple[list[dict[str, Any]], list[RankableEdge]]:
     plugin = PluginRegistry.get_language_plugin("python")
     if plugin is None or not plugin.can_handle(rel_path):
-        return []
+        return [], []
     try:
-        symbols, _edges = plugin.extract_ast(content, rel_path)
+        symbols, edges = plugin.extract_ast(content, rel_path)
     except Exception:
-        return []
-    out: list[dict[str, Any]] = []
+        return [], []
+    out_syms: list[dict[str, Any]] = []
     for sym in symbols:
         kind = str(getattr(sym, "symbol_kind", "") or "")
         if kind not in ("function", "method", "class", "async_function"):
             continue
         short_name = str(getattr(sym, "name", "") or "")
         qname = str(getattr(sym, "qualified_name", "") or short_name)
-        out.append(
+        out_syms.append(
             {
                 "symbol_id": f"{rel_path}::{qname}",
                 "short_name": short_name,
@@ -311,9 +351,26 @@ def _extract_symbols_for_file(rel_path: str, content: str) -> list[dict[str, Any
                 "start_line": int(sym.start_line),
                 "end_line": int(sym.end_line),
                 "file_path": rel_path,
+                "signature": str(
+                    getattr(sym, "signature_skeleton", "") or getattr(sym, "signature", "") or ""
+                ),
+                "docstring": str(getattr(sym, "docstring", "") or ""),
             }
         )
-    return out
+    out_edges: list[RankableEdge] = []
+    for ed in edges:
+        src_q = str(getattr(ed, "source_qualified_name", "") or "")
+        tgt_q = str(getattr(ed, "target_qualified_name", "") or "")
+        ekind = str(getattr(ed, "edge_kind", "") or "CALLS")
+        if src_q and tgt_q:
+            out_edges.append(
+                RankableEdge(
+                    source_id=f"{rel_path}::{src_q}",
+                    target_id=tgt_q,
+                    edge_kind=ekind,
+                )
+            )
+    return out_syms, out_edges
 
 
 def _gold_functions_by_ast_intersection(
@@ -335,7 +392,7 @@ def _gold_functions_by_ast_intersection(
             content = repo_files.get(fpath) or _read_single_file_at_commit(bare_dir, commit, fpath)
             if content is None:
                 continue
-            syms = _extract_symbols_for_file(fpath, content)
+            syms, _ = _extract_symbols_and_edges_for_file(fpath, content)
             file_symbols_cache[fpath] = syms
 
         # Prefer innermost function/method spanning each modified line; fall back to class.
@@ -357,12 +414,14 @@ def _rank_files_and_functions(
     symbols_by_name: dict[str, list[dict[str, Any]]],
     all_files: list[str],
     symbols_by_file: dict[str, list[dict[str, Any]]],
+    ast_edges: list[RankableEdge],
 ) -> tuple[list[str], list[str]]:
     file_scores: dict[str, float] = defaultdict(float)
-    func_scores: dict[str, float] = defaultdict(float)
+    exact_def_idf: dict[str, float] = defaultdict(float)
+    term_idf_map: dict[str, float] = {}
 
     n_files = max(len(all_files), 1)
-    # Track matched line numbers per file for AST function span boosting
+    # Track ALL matched line numbers per file (no :16 truncation).
     matched_lines: dict[str, list[tuple[int, float]]] = defaultdict(list)
 
     # 1. Explicit file path mentions in problem_statement
@@ -376,9 +435,14 @@ def _rank_files_and_functions(
             elif Path(fl).name == qbase and qbase != "__init__.py":
                 file_scores[fpath] += 7.0
 
+    # 1b. Domain-general dotted module/symbol path resolution
+    dotted_hits = resolve_dotted_module_paths(query_terms["symbols"], all_files)
+    for fpath, w_dot in dotted_hits.items():
+        pen = 0.25 if _is_test_path(fpath) else 1.0
+        file_scores[fpath] += w_dot * pen
+
     # 2. Zoekt trigram search for extracted code identifiers & symbols
     for sym_idx, term in enumerate(query_terms["symbols"]):
-        # Dotted terms: also query final segment if full dotted string misses
         search_term = term
         w_base = 3.5 if sym_idx < 10 else 2.2
         if len(search_term) < 3:
@@ -394,16 +458,19 @@ def _rank_files_and_functions(
         if df == 0:
             continue
         idf = math.log((n_files + 1.0) / (df + 1.0)) + 1.0
+        term_idf_map[term.split(".")[-1].lower()] = max(
+            term_idf_map.get(term.split(".")[-1].lower(), 0.0), idf
+        )
         for fm in resp.file_matches:
             fpath = fm.file_path
             pen = 0.25 if _is_test_path(fpath) else 1.0
             hit_boost = min(len(fm.line_matches), 8) * 0.25 + 1.0
             sc = w_base * idf * hit_boost * pen
             file_scores[fpath] += sc
-            for lm in fm.line_matches[:16]:
+            for lm in fm.line_matches:
                 matched_lines[fpath].append((lm.line_number, w_base * idf * pen))
 
-        # Exact AST symbol definition bonus
+        # Exact AST symbol definition evidence (fed to file-rank-anchored symbol_ranker)
         short = term.split(".")[-1]
         def_hits = symbols_by_name.get(short, [])
         if def_hits:
@@ -411,8 +478,10 @@ def _rank_files_and_functions(
             for sym in def_hits[:40]:
                 pen = 0.25 if _is_test_path(sym["file_path"]) else 1.0
                 file_scores[sym["file_path"]] += 2.8 * def_idf * pen
-                if sym["kind"] in ("function", "method", "async_function"):
-                    func_scores[sym["symbol_id"]] += 5.5 * def_idf * pen
+                if sym["kind"] in ("function", "method", "async_function", "class"):
+                    exact_def_idf[sym["symbol_id"]] = max(
+                        exact_def_idf.get(sym["symbol_id"], 0.0), def_idf * pen
+                    )
 
     # 3. Rare prose tokens via Zoekt (lower weight)
     for term in query_terms["rare_tokens"]:
@@ -427,10 +496,11 @@ def _rank_files_and_functions(
         if df == 0 or df > max(120, int(n_files * 0.25)):
             continue
         idf = math.log((n_files + 1.0) / (df + 1.0)) + 1.0
+        term_idf_map[term.lower()] = max(term_idf_map.get(term.lower(), 0.0), idf)
         for fm in resp.file_matches:
             pen = 0.25 if _is_test_path(fm.file_path) else 1.0
             file_scores[fm.file_path] += 0.8 * idf * pen
-            for lm in fm.line_matches[:8]:
+            for lm in fm.line_matches:
                 matched_lines[fm.file_path].append((lm.line_number, 0.8 * idf * pen))
 
     # 4. Path-segment token overlap bonus
@@ -441,29 +511,43 @@ def _rank_files_and_functions(
             if tok in fl:
                 file_scores[fpath] += 1.2 * (0.25 if _is_test_path(fpath) else 1.0)
 
-    ranked_files = [f for f, _s in sorted(file_scores.items(), key=lambda x: (-x[1], x[0]))]
+    ranked_file_pairs = sorted(file_scores.items(), key=lambda x: (-x[1], x[0]))
+    ranked_files = [f for f, _s in ranked_file_pairs]
 
-    # 5. Rank functions inside top-25 files by line-level hit overlap + file score prior
-    for rank_idx, fpath in enumerate(ranked_files[:25]):
-        f_prior = 1.0 / (rank_idx + 2.0)
-        syms = [
-            s
-            for s in symbols_by_file.get(fpath, [])
-            if s["kind"] in ("function", "method", "async_function")
+    # 5. Domain-general intra-file & 1-hop AST symbol ranking anchored to top-25 files
+    top_file_set = {f for f, _ in ranked_file_pairs[:25]}
+    rankable_by_file: dict[str, list[RankableSymbol]] = {}
+    for fpath in top_file_set:
+        rankable_by_file[fpath] = [
+            RankableSymbol(
+                symbol_id=s["symbol_id"],
+                short_name=s["short_name"],
+                qualified_name=s["qualified_name"],
+                kind=s["kind"],
+                file_path=s["file_path"],
+                start_line=s["start_line"],
+                end_line=s["end_line"],
+                signature=s.get("signature", ""),
+                docstring=s.get("docstring", ""),
+            )
+            for s in symbols_by_file.get(fpath, ())
         ]
-        if not syms:
-            continue
-        for ln, w in matched_lines.get(fpath, ()):
-            covering = [s for s in syms if s["start_line"] <= ln <= s["end_line"]]
-            if covering:
-                inner = min(covering, key=lambda s: s["end_line"] - s["start_line"])
-                func_scores[inner["symbol_id"]] += w
-        for sym in syms:
-            # Tiny tie-break prior from enclosing file rank
-            if sym["symbol_id"] in func_scores:
-                func_scores[sym["symbol_id"]] += 1.5 * f_prior
-
-    ranked_funcs = [sid for sid, _s in sorted(func_scores.items(), key=lambda x: (-x[1], x[0]))]
+    # Keep edges whose source or target touches top-ranked files for fast 1-hop propagation.
+    top_edges = [e for e in ast_edges if e.source_id.split("::", 1)[0] in top_file_set]
+    all_qterms = [*query_terms["symbols"], *query_terms["rare_tokens"]]
+    ranked_sym_scores = rank_symbols(
+        ranked_files=ranked_file_pairs,
+        symbols_by_file=rankable_by_file,
+        edges=top_edges,
+        matched_lines_by_file=matched_lines,
+        query_terms=all_qterms,
+        exact_def_idf=exact_def_idf,
+        term_idf=term_idf_map,
+        top_k_files=25,
+        include_classes=False,
+        max_results=50,
+    )
+    ranked_funcs = [rs.symbol_id for rs in ranked_sym_scores]
     return ranked_files, ranked_funcs
 
 
@@ -478,6 +562,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--total", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out-tag", type=str, default="")
     args = ap.parse_args()
 
     t0 = time.monotonic()
@@ -546,6 +631,7 @@ def main() -> int:
         )
         symbols_by_file: dict[str, list[dict[str, Any]]] = {}
         symbols_by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        all_ast_edges: list[RankableEdge] = []
 
         for rel_path, content in repo_files.items():
             zoekt.index_file(
@@ -557,8 +643,9 @@ def main() -> int:
                 allowed_scopes=SCOPES,
                 language="python",
             )
-            syms = _extract_symbols_for_file(rel_path, content)
+            syms, edges = _extract_symbols_and_edges_for_file(rel_path, content)
             symbols_by_file[rel_path] = syms
+            all_ast_edges.extend(edges)
             for s in syms:
                 if s["short_name"]:
                     symbols_by_name[s["short_name"]].append(s)
@@ -577,6 +664,7 @@ def main() -> int:
             symbols_by_name=symbols_by_name,
             all_files=sorted(repo_files.keys()),
             symbols_by_file=symbols_by_file,
+            ast_edges=all_ast_edges,
         )
 
         fr5 = recall_at_k(ranked_files, gold_files, 5)
@@ -650,7 +738,8 @@ def main() -> int:
             }
         )
 
-    out_jsonl = OUT_DIR / f"swebench_loc_{len(selected)}.jsonl"
+    suffix = f"_{args.out_tag.strip()}" if args.out_tag.strip() else ""
+    out_jsonl = OUT_DIR / f"swebench_loc_{len(selected)}{suffix}.jsonl"
     with out_jsonl.open("w", encoding="utf-8") as fh:
         for r in records:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -699,7 +788,7 @@ def main() -> int:
             "results_jsonl": sha256_file(out_jsonl),
         },
     }
-    metrics_path = OUT_DIR / f"swebench_loc_{len(selected)}_metrics.json"
+    metrics_path = OUT_DIR / f"swebench_loc_{len(selected)}{suffix}_metrics.json"
     write_json_atomic(metrics_path, summary)
     print(json.dumps(summary, indent=2))
     return 0

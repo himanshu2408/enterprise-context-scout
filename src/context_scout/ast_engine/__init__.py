@@ -27,6 +27,13 @@ if TYPE_CHECKING:
         SlicerErrorCode,
         TruncatedLineError,
     )
+    from context_scout.ast_engine.symbol_ranker import (
+        RankableEdge,
+        RankableSymbol,
+        RankedSymbolScore,
+        rank_symbols,
+        resolve_dotted_module_paths,
+    )
 
 _LAZY_EXPORTS: dict[str, str] = {
     "ASTDependencyExpander": "context_scout.ast_engine.dependency_expander",
@@ -46,6 +53,11 @@ _LAZY_EXPORTS: dict[str, str] = {
     "SlicerError": "context_scout.ast_engine.models",
     "SlicerErrorCode": "context_scout.ast_engine.models",
     "TruncatedLineError": "context_scout.ast_engine.models",
+    "RankableEdge": "context_scout.ast_engine.symbol_ranker",
+    "RankableSymbol": "context_scout.ast_engine.symbol_ranker",
+    "RankedSymbolScore": "context_scout.ast_engine.symbol_ranker",
+    "rank_symbols": "context_scout.ast_engine.symbol_ranker",
+    "resolve_dotted_module_paths": "context_scout.ast_engine.symbol_ranker",
 }
 
 __all__ = [
@@ -62,10 +74,15 @@ __all__ = [
     "ParsedSymbol",
     "QuoteVerificationError",
     "QuoteVerificationResult",
+    "RankableEdge",
+    "RankableSymbol",
+    "RankedSymbolScore",
     "ScoutGraphRepository",
     "SlicerError",
     "SlicerErrorCode",
     "TruncatedLineError",
+    "rank_symbols",
+    "resolve_dotted_module_paths",
 ]
 
 

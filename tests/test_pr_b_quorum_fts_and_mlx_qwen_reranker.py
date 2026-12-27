@@ -322,6 +322,9 @@ def test_pr_b_quorum_and_title_tsquery_builders() -> None:
 
 def test_pr_b_qwen3_untrained_head_guard_and_auto_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     """CrossEncoder guard blocks Qwen3-Reranker; auto-routing picks MLX on Apple Silicon."""
+    monkeypatch.delenv("SCOUT_RERANKER_MODEL_ID", raising=False)
+    monkeypatch.delenv("SCOUT_RERANKER_PROVIDER", raising=False)
+    monkeypatch.delenv("SCOUT_RERANKER_ENDPOINT_URL", raising=False)
     st_qwen = SentenceTransformersRerankerProvider(model_id="Qwen/Qwen3-Reranker-0.6B")
     with pytest.raises(ValueError, match="untrained classification head"):
         st_qwen._get_model()

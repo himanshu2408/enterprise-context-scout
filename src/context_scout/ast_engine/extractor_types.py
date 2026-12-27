@@ -34,13 +34,13 @@ def inspect_tree_errors(root_node: Node) -> tuple[bool, int, int]:
     stack: list[Node] = [root_node]
     while stack:
         node = stack.pop()
-        if not node.has_error:
-            continue
-        if node.is_error or node.type == "ERROR":
+        is_err = node.is_error or node.type == "ERROR"
+        if is_err:
             error_count += 1
         if node.is_missing:
             missing_count += 1
-        stack.extend(reversed(node.children))
+        if node.has_error or is_err:
+            stack.extend(reversed(node.children))
     return True, error_count, missing_count
 
 
