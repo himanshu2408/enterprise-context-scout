@@ -40,5 +40,5 @@ Every result below comes from reproducible local or single-GPU runs against real
 
 - **Database Kernel Security:** `30/30` PostgreSQL 17 tables enforce `tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS` (single Alembic bootstrap path `0001`–`0037`).
 - **Container Footprint & CVEs:** All `4/4` production images (`api`, `worker`, `sidecar`, `webui`) migrated to Debian 13 Trixie distroless (`< 2.0 GiB`, **`0` fixable `HIGH`/`CRITICAL` Trivy CVEs**).
-- **Test Suites:** `133` `pytest` modules (`1,480` collected tests, `0` skipped) + `11` `vitest` files (`87/87` tests, `0` React `act(...)` / jsdom stderr warnings).
+- **Test Suites:** `133` `pytest` modules (`1,483` collected tests, `0` skipped) + `11` `vitest` files (`87/87` tests, `0` React `act(...)` / jsdom stderr warnings).
 - **OWASP Agentic Coverage:** `21/21` checks verified across `ASI01`–`ASI10` (see [`reports/v1_ga_release_scorecard.md`](../reports/v1_ga_release_scorecard.md)).

@@ -16,7 +16,7 @@ Enterprise Context Scout enforces a zero-skip, multi-layer verification pyramid 
 1. **Zero-Skip & Zero-Fake-Fallback Integrity:** Tests never bypass PostgreSQL RLS via mocks in live database gates, never skip suites via `-k "not ..."`, and never weaken assertions to turn CI green.
 2. **Strict Tenant Isolation in Shared-State Tests:** Every database integration test provisions unique per-test `tenant_id` UUIDs (never mutating `DEFAULT_TENANT_ID`) and runs canary checks confirming cleanup leaves unrelated rows untouched.
 3. **Dual-Track Methodology:**
-   - **Deterministic Engineering Track:** `133` Python `pytest` modules (`1,480` total collected tests, `0` skipped) + `11` TypeScript `vitest` files (`87/87` tests, `0` React `act(...)` / jsdom stderr warnings) covering `30/30` PG17 `FORCE RLS` tables (`0001`–`0037`, `36` forward revisions `0002`–`0037`), `15` built-in `LanguagePlugin`s (6 Tree-sitter + 9 structural/contract/SCIP extractors), transitive connector ACLs, `<60s` artifact purge, 3-graph ADK orchestration, BYO-LLM/multi-LoRA safety, 60-case `ops verify` middleware authenticity, `OWASP ASI01`–`ASI10`, Schemathesis & Hypothesis fuzzing, live 4-container + headless Chromium CDP smoke (`scripts/smoke_e2e_live_stack.py`), concurrent soak & PITR DR.
+   - **Deterministic Engineering Track:** `133` Python `pytest` modules (`1,483` total collected tests, `0` skipped) + `11` TypeScript `vitest` files (`87/87` tests, `0` React `act(...)` / jsdom stderr warnings) covering `30/30` PG17 `FORCE RLS` tables (`0001`–`0037`, `36` forward revisions `0002`–`0037`), `15` built-in `LanguagePlugin`s (6 Tree-sitter + 9 structural/contract/SCIP extractors), transitive connector ACLs, `<60s` artifact purge, 3-graph ADK orchestration, BYO-LLM/multi-LoRA safety, 60-case `ops verify` middleware authenticity, `OWASP ASI01`–`ASI10`, Schemathesis & Hypothesis fuzzing, live 4-container + headless Chromium CDP smoke (`scripts/smoke_e2e_live_stack.py`), concurrent soak & PITR DR.
    - **Statistical Evaluation Track:** Exact 95% Wilson and Clopper-Pearson confidence bounds across retrieval recall, citation faithfulness, 10K-page wiki freshness/conflict resolution, token economics, and mutation kill rates.
 4. **Claim Hygiene:** Every reported rate includes raw counts ($k / N$), confidence interval, execution environment, and explicit disclosure of synthetic vs. real public corpora.
 
@@ -38,7 +38,7 @@ enterprise-context-scout/
 │   ├── enterprise_baseline.py                     # 10-dimension baseline capture, longitudinal diff & SLA CLI
 │   ├── run_test_batches.py                        # Parallel 18-batch full pytest orchestrator
 │   └── smoke_e2e_live_stack.py                    # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 & CDP smoke
-├── tests/                                         # 133 Python test modules (1,480 total collected tests, 0 failed / 0 skipped)
+├── tests/                                         # 133 Python test modules (1,483 total collected tests, 0 failed / 0 skipped)
 │   ├── e2e/                                       # Live CLI/worker E2E & concurrent soak + chaos failover suites
 │   ├── test_backend_middleware_authenticity.py    # 60-case 5-category backend & Stateless HTTP MCP middleware suite
 │   ├── test_m1_alembic_rls_pools.py               # Alembic 0001–0037, Squawk PG17, 30/30 FORCE RLS
