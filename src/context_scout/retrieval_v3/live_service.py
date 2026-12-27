@@ -360,9 +360,18 @@ class LiveV3DocumentService:
 
     def _resolve_bm25s_dir(self, domain_id: str, override: Path | None) -> Path | None:
         if override is not None:
-            cand_real = os.path.realpath(str(override))
+            raw_override = str(override)
+            if "\x00" in raw_override:
+                return None
+            doc_ids_path = override / "doc_ids.json"
+            if doc_ids_path.is_symlink():
+                return None
+            cand_real = os.path.realpath(raw_override)
             cand = Path(cand_real)
-            return cand if cand.is_dir() and (cand / "doc_ids.json").is_file() else None
+            cand_doc_ids = cand / "doc_ids.json"
+            if not cand.is_dir() or cand_doc_ids.is_symlink() or not cand_doc_ids.is_file():
+                return None
+            return cand
         try:
             safe_domain = _validate_domain_slug(domain_id)
         except ValueError:

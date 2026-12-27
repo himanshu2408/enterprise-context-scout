@@ -844,6 +844,62 @@ class Graph1RetrievalMixin:
                     ),
                     None,
                 )
+                if sym_rec is None and (pushed_syms or visible_symbols):
+                    from context_scout.ast_engine.symbol_ranker import (
+                        RankableEdge,
+                        RankableSymbol,
+                        rank_symbols,
+                    )
+
+                    cand_pool = list(
+                        {str(s.symbol_id): s for s in [*pushed_syms, *visible_symbols]}.values()
+                    )
+                    file_scores_wf: dict[str, float] = {slice_item.file_path: 10.0}
+                    syms_by_file_wf: dict[str, list[RankableSymbol]] = {}
+                    by_sid_wf: dict[str, Any] = {}
+                    for s in cand_pool:
+                        sid = str(s.symbol_id)
+                        by_sid_wf[sid] = s
+                        fp = str(getattr(s, "file_path", "") or slice_item.file_path)
+                        file_scores_wf.setdefault(fp, 1.0)
+                        syms_by_file_wf.setdefault(fp, []).append(
+                            RankableSymbol(
+                                symbol_id=sid,
+                                short_name=s.qualified_name.split("::")[-1].split(".")[-1],
+                                qualified_name=s.qualified_name,
+                                kind=str(getattr(s, "symbol_kind", "function")),
+                                file_path=fp,
+                                start_line=int(s.start_line),
+                                end_line=int(s.end_line),
+                                signature=str(getattr(s, "signature_skeleton", "") or ""),
+                                docstring=str(getattr(s, "contextual_summary", "") or ""),
+                            )
+                        )
+                    wf_edges: list[RankableEdge] = []
+                    if hasattr(bound_repo, "list_visible_ast_edges_for_symbols"):
+                        try:
+                            for edge_rec in bound_repo.list_visible_ast_edges_for_symbols(
+                                principal, domain_id, [s.symbol_id for s in cand_pool[:40]]
+                            ):
+                                wf_edges.append(
+                                    RankableEdge(
+                                        source_id=str(edge_rec.source_symbol_id),
+                                        target_id=str(edge_rec.target_symbol_id),
+                                        edge_kind=str(edge_rec.edge_kind),
+                                    )
+                                )
+                        except Exception:
+                            wf_edges = []
+                    ranked_wf = rank_symbols(
+                        ranked_files=sorted(file_scores_wf.items(), key=lambda kv: (-kv[1], kv[0])),
+                        symbols_by_file=syms_by_file_wf,
+                        edges=wf_edges,
+                        query_terms=[slice_item.qualified_symbol],
+                        include_classes=True,
+                        max_results=1,
+                    )
+                    if ranked_wf and ranked_wf[0].symbol_id in by_sid_wf:
+                        sym_rec = by_sid_wf[ranked_wf[0].symbol_id]
                 if sym_rec is not None:
                     exp_result = self.expander.expand_1hop(
                         focus_symbol=sym_rec,

@@ -230,6 +230,7 @@ def create_code_repo_mcp_server(
             )
 
             clamped_limit = min(max(1, limit), MAX_PAYLOAD_ITEMS)
+            fetch_limit = min(max(clamped_limit * 4, 20), 60)
             clean_name = symbol_name.strip()
             wildcard_name = f"%{_escape_sql_like(clean_name)}%"
 
@@ -260,7 +261,7 @@ def create_code_repo_mcp_server(
                         clean_name,
                         clean_name,
                         clean_name,
-                        clamped_limit,
+                        fetch_limit,
                     ),
                 ).fetchall()
 
@@ -279,6 +280,78 @@ def create_code_repo_mcp_server(
                             "similarity": round(float(str(r[8])), 4),
                         }
                     )
+
+                if len(symbols) > 1:
+                    from context_scout.ast_engine.symbol_ranker import (
+                        RankableEdge,
+                        RankableSymbol,
+                        rank_symbols,
+                    )
+
+                    cand_ids = [s["symbol_id"] for s in symbols]
+                    file_scores: dict[str, float] = {}
+                    syms_by_file: dict[str, list[RankableSymbol]] = {}
+                    sym_by_id: dict[str, dict[str, Any]] = {}
+                    for s in symbols:
+                        sid = s["symbol_id"]
+                        sym_by_id[sid] = s
+                        fp = s["file_path"]
+                        exact_boost = 1.0 if s["qualified_name"] == clean_name else 0.0
+                        fscore = float(s["similarity"]) + exact_boost
+                        if fscore > file_scores.get(fp, -1.0):
+                            file_scores[fp] = fscore
+                        syms_by_file.setdefault(fp, []).append(
+                            RankableSymbol(
+                                symbol_id=sid,
+                                short_name=s["qualified_name"].split("::")[-1].split(".")[-1],
+                                qualified_name=s["qualified_name"],
+                                kind=s["symbol_kind"],
+                                file_path=fp,
+                                start_line=s["start_line"],
+                                end_line=s["end_line"],
+                                signature=s["signature_skeleton"],
+                                docstring=s["contextual_summary"],
+                            )
+                        )
+                    edge_rows = conn.execute(
+                        """
+                        SELECT source_symbol_id, target_symbol_id, edge_kind
+                        FROM ast_edges
+                        WHERE domain_id = %s
+                          AND (source_symbol_id = ANY(%s::uuid[])
+                               OR target_symbol_id = ANY(%s::uuid[]))
+                        LIMIT 200;
+                        """,
+                        (target_domain_id, cand_ids, cand_ids),
+                    ).fetchall()
+                    rank_edges = [
+                        RankableEdge(
+                            source_id=str(er[0]),
+                            target_id=str(er[1]),
+                            edge_kind=str(er[2]),
+                        )
+                        for er in edge_rows
+                    ]
+                    ranked_files = sorted(file_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+                    ranked = rank_symbols(
+                        ranked_files=ranked_files,
+                        symbols_by_file=syms_by_file,
+                        edges=rank_edges,
+                        query_terms=[clean_name],
+                        include_classes=True,
+                        max_results=clamped_limit,
+                    )
+                    ranked_ids = [rs.symbol_id for rs in ranked if rs.symbol_id in sym_by_id]
+                    if ranked_ids:
+                        ordered = [sym_by_id[rid] for rid in ranked_ids]
+                        for s in symbols:
+                            if s["symbol_id"] not in ranked_ids:
+                                ordered.append(s)
+                        symbols = ordered[:clamped_limit]
+                    else:
+                        symbols = symbols[:clamped_limit]
+                else:
+                    symbols = symbols[:clamped_limit]
 
             return bound_payload_dict(
                 {
