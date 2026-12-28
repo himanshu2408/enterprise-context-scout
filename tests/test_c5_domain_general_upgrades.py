@@ -227,3 +227,49 @@ def test_select_round2_nondestructive_single_and_multidoc() -> None:
     # No gap queries -> multi-doc returns exact preserved head 1..25 without padding noise.
     no_gap = select_round2_nondestructive(r1_pool, docs_map, [], is_multidoc=True)
     assert no_gap == [f"d{i}" for i in range(1, 26)]
+
+
+def test_force_close_suffix_and_stitch_evidence_recovery() -> None:
+    """Force-close helpers produce parseable XML whether or not </answer> was already emitted."""
+    from context_scout.retrieval_v3 import (
+        build_force_close_suffix,
+        parse_synthesis_response,
+        stitch_force_close_evidence,
+    )
+
+    assert build_force_close_suffix(enable_thinking=True) == "\n</think>\n"
+    assert build_force_close_suffix(enable_thinking=False) == "\n</evidence>\n<answer>\n"
+
+    alias_map = {"D1": "doc-1", "D2": "doc-2"}
+    valid = {"doc-1", "doc-2"}
+
+    # Continuation omits closing </answer>
+    stitched_open = stitch_force_close_evidence("- [D1] shipped Jan 10", "It shipped Jan 10 [D1].")
+    parsed_open = parse_synthesis_response(stitched_open, alias_map, valid)
+    assert parsed_open["evidence"] == ["[doc-1] shipped Jan 10"]
+    assert parsed_open["answer"] == "It shipped Jan 10 [doc-1]."
+    assert parsed_open["cited_doc_ids"] == ["doc-1"]
+    assert parsed_open["abstained"] is False
+
+    # Continuation already closed </answer> and emitted <cited> + <abstained>
+    stitched_closed = stitch_force_close_evidence(
+        "- [D1] alpha\n- [D2] beta",
+        "Combined answer [D1].</answer>\n<cited>D1, D2</cited>\n<abstained>false</abstained>",
+    )
+    parsed_closed = parse_synthesis_response(stitched_closed, alias_map, valid)
+    assert parsed_closed["answer"] == "Combined answer [doc-1]."
+    assert parsed_closed["cited_doc_ids"] == ["doc-1", "doc-2"]
+    assert parsed_closed["abstained"] is False
+
+    # Reasoning prose mentioning <answer>/<evidence> before </think> must not leak into output.
+    monologue = (
+        "Draft plan: emit <evidence>, <answer> complete with [D1], <cited>D1</cited></think>\n"
+        "<evidence>\n- [D1] real fact\n</evidence>\n"
+        "<answer>\nFinal clean answer [D1].\n</answer>\n"
+        "<cited>D1</cited>\n<abstained>false</abstained>"
+    )
+    parsed_think = parse_synthesis_response(monologue, alias_map, valid)
+    assert parsed_think["answer"] == "Final clean answer [doc-1]."
+    assert "<evidence>" not in parsed_think["answer"]
+    assert "</think>" not in parsed_think["answer"]
+    assert parsed_think["cited_doc_ids"] == ["doc-1"]

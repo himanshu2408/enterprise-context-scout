@@ -156,6 +156,11 @@ def parse_synthesis_response(
     raw_id_pattern: re.Pattern[str] | None = None,
 ) -> dict[str, Any]:
     """Parses XML synthesis output expanding ONLY bracketed `[D#]` aliases in prose."""
+    lower_raw = raw_text.lower()
+    if "</think>" in lower_raw:
+        after_think = raw_text[lower_raw.rfind("</think>") + len("</think>") :]
+        if _XML_TAGS["answer"].search(after_think):
+            raw_text = after_think
     m_evi = _XML_TAGS["evidence"].search(raw_text)
     m_ans = _XML_TAGS["answer"].search(raw_text)
     m_cit = _XML_TAGS["cited"].search(raw_text)
@@ -205,3 +210,13 @@ def parse_synthesis_response(
         "cited_aliases": [inv_alias[d] for d in cited_doc_ids if d in inv_alias],
         "abstained": abstained,
     }
+
+
+def build_force_close_suffix(*, enable_thinking: bool) -> str:
+    """Returns the continuation boundary suffix used to recover truncated generations."""
+    return "\n</think>\n" if enable_thinking else "\n</evidence>\n<answer>\n"
+
+
+def stitch_force_close_evidence(prefix_text: str, continuation_text: str) -> str:
+    """Wraps a truncated evidence prefix and continuation into parseable XML tags."""
+    return f"<evidence>\n{prefix_text}\n</evidence>\n<answer>\n{continuation_text}</answer>"

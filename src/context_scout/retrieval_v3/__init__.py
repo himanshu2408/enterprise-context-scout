@@ -49,6 +49,10 @@ from context_scout.retrieval_v3.live_service import (
     query_v3_document_counts,
     verify_v3_doc_quote,
 )
+from context_scout.retrieval_v3.packing import (
+    build_force_close_suffix,
+    stitch_force_close_evidence,
+)
 from context_scout.retrieval_v3.pipeline import RetrievalV3Pipeline
 from context_scout.retrieval_v3.pool import (
     apply_soft_source_boost,
@@ -117,6 +121,7 @@ __all__ = [
     "build_b0_views_250",
     "build_b0_views_tail",
     "build_doc_header",
+    "build_force_close_suffix",
     "build_hydrated_context",
     "build_pointwise_verify_prompt",
     "calibrate_q06_bf16_to_4bit_prob",
@@ -139,6 +144,7 @@ __all__ = [
     "rrf_fuse",
     "select_round2_nondestructive",
     "sigmoid",
+    "stitch_force_close_evidence",
     "sync_doc_v3_allowed_scopes",
     "verify_quote_verbatim",
     "verify_v3_doc_quote",
