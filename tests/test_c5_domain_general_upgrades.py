@@ -195,3 +195,81 @@ def test_pg_lexical_bounded_stats_sample_and_zero_df_retention() -> None:
     )
     assert toks == ["rareid99", "common"]
     assert idfs[0] > idfs[1] > 0.0
+
+
+def test_select_round2_nondestructive_single_and_multidoc() -> None:
+    """Single-doc stays capped at top-15; multi-doc preserves ranks 1..25 and appends <= 5."""
+    from context_scout.retrieval_v3 import select_round2_nondestructive
+
+    r1_pool = [f"d{i}" for i in range(1, 121)]
+    docs_map = {did: {"title": f"Doc {did}", "content": "baseline info"} for did in r1_pool}
+    for hit_id in ("d18", "d27", "d33", "d45", "d61", "d88", "d99"):
+        docs_map[hit_id] = {"title": "Target", "content": "quarterly failover matrix details"}
+    docs_map["d105"] = {"title": "Beyond Scan", "content": "quarterly failover matrix details"}
+    gap_queries = ["quarterly failover matrix"]
+
+    # (a) Single-doc strictly returns deduplicated top-15 with zero Round-2 tail promotion.
+    single_pool = ["d1", "d2", "d1"] + [f"d{i}" for i in range(3, 50)]
+    single_out = select_round2_nondestructive(single_pool, docs_map, gap_queries, is_multidoc=False)
+    assert single_out == [f"d{i}" for i in range(1, 16)]
+    assert len(single_out) == 15
+    assert "d18" not in single_out
+
+    # (b) Multi-doc preserves ranks 1..25 intact and appends at most 5 gap hits from 26..100.
+    multi_out = select_round2_nondestructive(
+        r1_pool, docs_map, gap_queries, is_multidoc=True, preserve_k=25, append_max=5
+    )
+    assert multi_out[:25] == [f"d{i}" for i in range(1, 26)]
+    assert len(multi_out) == 30
+    assert multi_out[25:] == ["d27", "d33", "d45", "d61", "d88"]
+    assert "d105" not in multi_out
+
+    # No gap queries -> multi-doc returns exact preserved head 1..25 without padding noise.
+    no_gap = select_round2_nondestructive(r1_pool, docs_map, [], is_multidoc=True)
+    assert no_gap == [f"d{i}" for i in range(1, 26)]
+
+
+def test_force_close_suffix_and_stitch_evidence_recovery() -> None:
+    """Force-close helpers produce parseable XML whether or not </answer> was already emitted."""
+    from context_scout.retrieval_v3 import (
+        build_force_close_suffix,
+        parse_synthesis_response,
+        stitch_force_close_evidence,
+    )
+
+    assert build_force_close_suffix(enable_thinking=True) == "\n</think>\n"
+    assert build_force_close_suffix(enable_thinking=False) == "\n</evidence>\n<answer>\n"
+
+    alias_map = {"D1": "doc-1", "D2": "doc-2"}
+    valid = {"doc-1", "doc-2"}
+
+    # Continuation omits closing </answer>
+    stitched_open = stitch_force_close_evidence("- [D1] shipped Jan 10", "It shipped Jan 10 [D1].")
+    parsed_open = parse_synthesis_response(stitched_open, alias_map, valid)
+    assert parsed_open["evidence"] == ["[doc-1] shipped Jan 10"]
+    assert parsed_open["answer"] == "It shipped Jan 10 [doc-1]."
+    assert parsed_open["cited_doc_ids"] == ["doc-1"]
+    assert parsed_open["abstained"] is False
+
+    # Continuation already closed </answer> and emitted <cited> + <abstained>
+    stitched_closed = stitch_force_close_evidence(
+        "- [D1] alpha\n- [D2] beta",
+        "Combined answer [D1].</answer>\n<cited>D1, D2</cited>\n<abstained>false</abstained>",
+    )
+    parsed_closed = parse_synthesis_response(stitched_closed, alias_map, valid)
+    assert parsed_closed["answer"] == "Combined answer [doc-1]."
+    assert parsed_closed["cited_doc_ids"] == ["doc-1", "doc-2"]
+    assert parsed_closed["abstained"] is False
+
+    # Reasoning prose mentioning <answer>/<evidence> before </think> must not leak into output.
+    monologue = (
+        "Draft plan: emit <evidence>, <answer> complete with [D1], <cited>D1</cited></think>\n"
+        "<evidence>\n- [D1] real fact\n</evidence>\n"
+        "<answer>\nFinal clean answer [D1].\n</answer>\n"
+        "<cited>D1</cited>\n<abstained>false</abstained>"
+    )
+    parsed_think = parse_synthesis_response(monologue, alias_map, valid)
+    assert parsed_think["answer"] == "Final clean answer [doc-1]."
+    assert "<evidence>" not in parsed_think["answer"]
+    assert "</think>" not in parsed_think["answer"]
+    assert parsed_think["cited_doc_ids"] == ["doc-1"]

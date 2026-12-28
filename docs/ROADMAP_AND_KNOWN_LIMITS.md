@@ -16,10 +16,10 @@ Non-engineering suites (Slack, Google Drive, SharePoint) are intentionally out o
 4. **Remote Zoekt Multi-Tenancy:** Shards are namespaced `{tenant_id}::{repo_name}` across search, reconciliation, and purge.
 5. **Prose `rsLoRA` Quarantine & Long-Context Scope:** Code `rsLoRA` hits `98.3%–100%` schema validity; the 54-row prose `rsLoRA`+DPO adapter regressed `MultiHopRAG` `-10.00 pp` (`80.63% -> 70.63%`) and stays quarantined (`lora=none`). Long-context V3 synthesis (`Qwen/Qwen3.8-27B-FP8`, `54k` budget) stays **GPU-only**.
 6. **Zero-LLM Code Localization Headroom:** On `SWE-bench Verified` (`100q`, `$0` local), AST Func `R@10` reached `44.51%` (`any@10 = 53.1%`, `MRR = 0.3484`). Because `81/96` gold functions live inside top-10 retrieved files, closing the remaining gap without dataset heuristics likely requires a neural code reranker over method bodies.
-7. **Evaluation Scope:** `EnterpriseRAG-Bench` `500q`/`Pilot-100` are on `public-500` (not blind); full `500q` was not re-run in `v1.3.0`. `FRAMES-100` uses a semi-open `2,521`-doc pre-`2024-09-19` Wikipedia snapshot.
+7. **Evaluation Scope:** `EnterpriseRAG-Bench` `True-Tail v2` (`79.40%` raw / `77.59%` adj, `+2.41 pp`, `p_non_pos=0.0196`, `0/500` parse errors) & `P57c` (`76.99%` / `75.18%`) are on `public-500` (not blind; `228` reused `P57c` + `272` GPU rows). `FRAMES-100` uses a semi-open `2,521`-doc pre-`2024-09-19` Wikipedia snapshot.
 
 ## 3. Post-`v1.3.0` Engineering Roadmap
 - **Neural Code Method Reranking:** Evaluate local Apache-2.0 code rerankers over AST candidate method bodies to close the `SWE-bench` `R@10` gap (`44.51% -> 60%+`).
-- **Round-2 Tail-Append Full `ERB-500` Check:** `Pilot-100` swung `U2_gap54k` `-10.96 pp -> +1.33 pp` (`73.42% -> 74.75%`); promote beyond `P57c` only if a full paired `500q` run clears CI cleanly.
+- **True-Tail v2 & `<think>` Strip Hardening:** `ERB-500` `True-Tail v2` reached `79.40%` raw / `77.59%` adj (`+2.41 pp` vs `P57c`, `0/500` parse errors); re-parse the `7` `light_md_think` rows with `<think>` tag leaks using the patched `parse_synthesis_response`.
 - **External Benchmark & CI Expansion:** Expand AST localization across Rust/Go/monorepos and add container-backed `S3` + `Zoekt` CI tests.
 - **Supply Chain & Longitudinal Baselines:** Maintain CycloneDX AI-BOM (`scripts/generate_aibom.py`), Trivy/kubeconform gates, SLSA provenance (`release-supply-chain.yml`), and 10-dimension release deltas (`scripts/enterprise_baseline.py` -> `reports/baselines/`).
