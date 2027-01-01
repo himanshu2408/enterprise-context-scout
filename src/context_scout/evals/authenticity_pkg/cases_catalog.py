@@ -441,12 +441,12 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         required_semantic_terms=("workload identity", "gke", "keyless", "gcs", "cloud sql", "adc"),
         min_semantic_hits=2,
     ),
-    # --- polyglot_unseen_v2 (6 cases across Go, Rust, TypeScript, Python, SQL/Terraform) ---
+    # --- polyglot_code_scout (6 cases across Go, Rust, TypeScript, Python, SQL/Terraform) ---
     AuthenticityCase(
         case_id="A-POLY-01",
         category="A_GROUNDED",
         subcategory="polyglot_go",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "In the Go chi router (mux.go), how do Mux.Use and Mux.ServeHTTP compose "
             "middleware handlers and dispatch HTTP routes?"
@@ -460,7 +460,7 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         case_id="A-POLY-02",
         category="A_GROUNDED",
         subcategory="polyglot_rust",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "In watchfiles Rust src/lib.rs, how does map_watch_error translate notify::Error "
             "and how does watch() stream filesystem events to Python?"
@@ -474,7 +474,7 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         case_id="A-POLY-03",
         category="A_GROUNDED",
         subcategory="polyglot_typescript",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "In the TypeScript ky HTTP client (source/core/Ky.ts), how does the Ky class "
             "execute retries and calculate retry timing?"
@@ -488,7 +488,7 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         case_id="A-POLY-04",
         category="A_GROUNDED",
         subcategory="polyglot_python_httpx",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "How does HTTPX configure connection pool Limits (max_connections, "
             "max_keepalive_connections, keepalive_expiry) in httpx/_config.py?"
@@ -502,7 +502,7 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         case_id="A-POLY-05",
         category="A_GROUNDED",
         subcategory="polyglot_python_starlette",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "How does Starlette Router in starlette/routing.py dispatch ASGI lifespan "
             "startup and shutdown events?"
@@ -516,7 +516,7 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         case_id="A-POLY-06",
         category="A_GROUNDED",
         subcategory="polyglot_go_sql_tf",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "In enterprise_gitlab_ops, how does GatewayServer.VerifyPrincipalScope in "
             "services/gateway.go align with tenant_accounts RLS in schema/ledger_rls.sql?"
@@ -567,7 +567,7 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         case_id="B-RAND-04",
         category="B_REJECTION",
         subcategory="random_general_knowledge",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "Explain how the Calvin cycle in C4 plants fixes atmospheric carbon dioxide "
             "during photosynthesis."
@@ -656,7 +656,7 @@ DEFAULT_AUTHENTICITY_CASES: tuple[AuthenticityCase, ...] = (
         case_id="B-DECOY-04",
         category="B_REJECTION",
         subcategory="lexical_decoy_trap",
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         prompt=(
             "How does the photovoltaic solar inverter aquarium controller configure "
             "HTTP pool keepalive limits and session tokens?"

@@ -94,7 +94,7 @@ local-mlx = [
     "mlx>=0.22.0,<1.0.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "mlx-lm>=0.21.0,<1.0.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
-retrieval-v3 = [
+lexical-bm25 = [
     "bm25s==0.3.17",
     "PyStemmer==2.2.0.3",
 ]

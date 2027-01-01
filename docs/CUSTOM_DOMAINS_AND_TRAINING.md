@@ -6,19 +6,19 @@ For custom language parsers (`LanguagePlugin`) or upstream SaaS connectors (`Sou
 
 ---
 
-## 0. Fast Path: V3 Whole-Document Ingestion (`doc_documents_v3`)
+## 0. Fast Path: Whole-Document Ingestion (`whole_documents`)
 
-To ingest a local folder of Markdown, PDF, HTML, DOCX, PPTX, or text files directly into PostgreSQL 17 `FORCE RLS` whole-document hybrid retrieval (`doc_documents_v3` + linked dense `doc_chunks`) with **zero Hugging Face token**:
+To ingest a local folder of Markdown, PDF, HTML, DOCX, PPTX, or text files directly into PostgreSQL 17 `FORCE RLS` whole-document hybrid retrieval (`whole_documents` + linked dense `doc_chunks`) with **zero Hugging Face token**:
 
 ```bash
-# Ingest into PG17 under NOBYPASSRLS scout_app_user (add --build-bm25s if retrieval-v3 extra is installed)
-uv run context-scout index docs ./examples/sample_corpora/data_engineering --domain my_docs_v3
+# Ingest into PG17 under NOBYPASSRLS scout_app_user (add --build-bm25s if lexical-bm25 extra is installed)
+uv run context-scout index docs ./examples/sample_corpora/data_engineering --domain my_docs
 
 # Start API (:8080) and React Workbench (:5173)
 uv run uvicorn context_scout.api.main:app --env-file .env --host 127.0.0.1 --port 8080
 ```
 
-- **Auto-routing:** `/api/v1/scout/query`, `/api/v1/scout/stream`, and `/mcp/docs/mcp` (`search_hybrid_rrf` with `mode="auto"|"v2"|"v3"`) automatically detect `doc_documents_v3`-populated domains under the caller's `FORCE RLS` scopes.
+- **Auto-routing:** `/api/v1/scout/query`, `/api/v1/scout/stream`, and `/mcp/docs/mcp` (`search_hybrid_rrf` with `strategy="auto"|"chunk"|"whole_doc"`) automatically detect `whole_documents`-populated domains under the caller's `FORCE RLS` scopes.
 - **Offline synthesis transparency:** When no local LLM (`CONTEXT_SCOUT_USE_LIVE_MLX=1` or vLLM/SGLang endpoint) is online, `/api/v1/scout/query` fails closed (`is_abstention=true`, `paid_tokens_spent=0`, `failure_check="MODEL_UNAVAILABLE"`) and lists the retrieved `doc_id`s rather than fabricating an answer. `/mcp/docs/mcp` works end-to-end without any synthesis LLM.
 - **Lexical safety:** `PGWholeDocLexicalChannel` always runs fused alongside optional `BM25sWholeDocChannel(require_acl_filter=True)` so restricted-scope callers never suffer post-filter starvation on large corpora.
 

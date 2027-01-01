@@ -38,7 +38,7 @@ export const TEST_HEALTH_RESPONSE: HealthResponse = {
   registered_domains: [
     "code_architecture_scout",
     "enterprise_docs_scout",
-    "polyglot_unseen_v2",
+    "polyglot_code_scout",
   ],
   adapter_pool_status: {
     code_architecture_scout: {
@@ -132,7 +132,7 @@ export const TEST_BACKEND_DOMAINS: BackendDomainDetail[] = [
     training_metrics: { final_loss: 0.68 },
   },
   {
-    domain_id: "polyglot_unseen_v2",
+    domain_id: "polyglot_code_scout",
     display_name: "Zero-Shot Domain Verification",
     description: "Polyglot HTTPX & FastAPI codebase verification.",
     modalities: ["code"],
@@ -146,16 +146,16 @@ export const TEST_BACKEND_DOMAINS: BackendDomainDetail[] = [
     code_files_count: 180,
     ast_symbols_count: 50260,
     manifest: {
-      domain_id: "polyglot_unseen_v2",
+      domain_id: "polyglot_code_scout",
       display_name: "Zero-Shot Domain Verification",
       base_model_id: "mlx-community/gemma-4-26b-a4b-it-4bit",
-      lora_adapter_id: "polyglot_unseen_v2_base",
+      lora_adapter_id: "polyglot_code_scout_base",
       lora_adapter_path: "",
       authority_rules: { primary_truth_source: "code" },
       output_contract: "ImplementationContextPack",
     },
     adapter_verification: {
-      domain_id: "polyglot_unseen_v2",
+      domain_id: "polyglot_code_scout",
       is_valid: true,
       adapter_path: "",
       safetensors_bytes: 0,

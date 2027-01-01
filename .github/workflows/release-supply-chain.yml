@@ -27,7 +27,7 @@ jobs:
           enable-cache: true
 
       - name: Install locked Python dependencies
-        run: uv sync --locked --extra api --extra worker --extra sidecar --extra cpu --extra dev
+        run: uv sync --locked --extra api --extra worker --extra sidecar --extra cpu --extra lexical-bm25 --extra dev
 
       - name: Generate CycloneDX v1.6 AI-BOM & Build Release Images
         run: |

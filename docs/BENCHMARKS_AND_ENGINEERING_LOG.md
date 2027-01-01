@@ -4,7 +4,7 @@ Every result below comes from reproducible local or single-GPU runs against real
 
 - **Detailed `v1.3.0` artifact & SHA-256 manifest:** [`reports/benchmarks/v1_3_0_unified_eval.md`](../reports/benchmarks/v1_3_0_unified_eval.md)
 - **Live GKE deployment qualification:** [`reports/gcp_gke_live_deployment_qualification.md`](../reports/gcp_gke_live_deployment_qualification.md)
-- **Distroless Debian 13 & C5 audit:** [`reports/benchmarks/c5_domain_general_and_distroless.md`](../reports/benchmarks/c5_domain_general_and_distroless.md)
+- **Distroless Debian 13 & domain-general eval:** [`reports/benchmarks/domain_general_and_distroless_eval.md`](../reports/benchmarks/domain_general_and_distroless_eval.md)
 - **Release scorecard (`L1`–`L12`):** [`reports/v1_ga_release_scorecard.md`](../reports/v1_ga_release_scorecard.md)
 
 ---

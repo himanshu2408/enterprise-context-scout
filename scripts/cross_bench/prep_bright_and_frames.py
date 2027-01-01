@@ -45,7 +45,7 @@ from scripts.cross_bench.metrics import (  # noqa: E402
     write_json_atomic,
 )
 
-from context_scout.retrieval_v3.ingest import _build_bm25s_index_atomic  # noqa: E402
+from context_scout.whole_doc.ingest import _build_bm25s_index_atomic  # noqa: E402
 
 BASE_DIR = REPO_ROOT / ".cache/context_scout/cross_bench"
 BRIGHT_DIR = BASE_DIR / "bright"

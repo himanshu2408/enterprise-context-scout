@@ -48,7 +48,7 @@ def _add_ingest_docs_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--source-type",
         default="enterprise_doc",
-        help="Document source_type label stored in doc_documents_v3 (default: enterprise_doc)",
+        help="Document source_type label stored in whole_documents (default: enterprise_doc)",
     )
     p.add_argument(
         "--scope",
@@ -62,7 +62,7 @@ def _add_ingest_docs_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--replace",
         action="store_true",
-        help="Replace existing V3 docs and chunks for this tenant/domain before loading",
+        help="Replace existing whole docs and chunks for this tenant/domain before loading",
     )
     p.add_argument(
         "--skip-migrations",
@@ -72,12 +72,12 @@ def _add_ingest_docs_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--no-chunks",
         action="store_true",
-        help="Load only doc_documents_v3 without embedding dense doc_chunks",
+        help="Load only whole_documents without embedding dense doc_chunks",
     )
     p.add_argument(
         "--build-bm25s",
         action="store_true",
-        help="Build optional mmap bm25s index (requires extra `retrieval-v3`)",
+        help="Build optional mmap bm25s index (requires extra `lexical-bm25`)",
     )
 
 
@@ -368,7 +368,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     idx_sub = p_index_grp.add_subparsers(dest="index_command", required=True)
     p_idx_docs = idx_sub.add_parser(
         "docs",
-        help="Ingest a folder or file of docs into FORCE-RLS doc_documents_v3 (+ doc_chunks)",
+        help="Ingest a folder or file of docs into FORCE-RLS whole_documents (+ doc_chunks)",
     )
     _add_ingest_docs_args(p_idx_docs)
 

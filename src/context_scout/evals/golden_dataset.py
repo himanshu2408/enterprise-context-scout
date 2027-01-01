@@ -780,56 +780,56 @@ def get_unscripted_multidomain_suite() -> list[UnscriptedMultiDomainTask]:
             expected_domains=["data_engineering_scout"],
             expected_concepts=["paimon", "iceberg", "compaction"],
         ),
-        # Polyglot Unseen V2 (POLY-01..06)
+        # Polyglot Code Scout (POLY-01..06)
         UnscriptedMultiDomainTask(
             task_id="POLY-01",
-            domain_id="polyglot_unseen_v2",
+            domain_id="polyglot_code_scout",
             user_prompt="How does the HTTP client configure connection pool limits and keepalive?",
-            expected_domains=["polyglot_unseen_v2"],
+            expected_domains=["polyglot_code_scout"],
             expected_concepts=["pool", "keepalive", "timeout"],
         ),
         UnscriptedMultiDomainTask(
             task_id="POLY-02",
-            domain_id="polyglot_unseen_v2",
+            domain_id="polyglot_code_scout",
             user_prompt=(
                 "How does the ASGI framework dispatch lifespan startup and shutdown events?"
             ),
-            expected_domains=["polyglot_unseen_v2"],
+            expected_domains=["polyglot_code_scout"],
             expected_concepts=["lifespan", "startup", "shutdown"],
         ),
         UnscriptedMultiDomainTask(
             task_id="POLY-03",
-            domain_id="polyglot_unseen_v2",
+            domain_id="polyglot_code_scout",
             user_prompt=(
                 "How are exponential backoff and jitter calculated when retrying "
                 "transient failures?"
             ),
-            expected_domains=["polyglot_unseen_v2"],
+            expected_domains=["polyglot_code_scout"],
             expected_concepts=["backoff", "jitter", "retry"],
         ),
         UnscriptedMultiDomainTask(
             task_id="POLY-04",
-            domain_id="polyglot_unseen_v2",
+            domain_id="polyglot_code_scout",
             user_prompt="How does JWT signature verification reject expired or tampered tokens?",
-            expected_domains=["polyglot_unseen_v2"],
+            expected_domains=["polyglot_code_scout"],
             expected_concepts=["jwt", "signature", "expired"],
         ),
         UnscriptedMultiDomainTask(
             task_id="POLY-05",
-            domain_id="polyglot_unseen_v2",
+            domain_id="polyglot_code_scout",
             user_prompt=(
                 "How does structured logging bind per-request context variables across async tasks?"
             ),
-            expected_domains=["polyglot_unseen_v2"],
+            expected_domains=["polyglot_code_scout"],
             expected_concepts=["contextvars", "log", "bind"],
         ),
         UnscriptedMultiDomainTask(
             task_id="POLY-06",
-            domain_id="polyglot_unseen_v2",
+            domain_id="polyglot_code_scout",
             user_prompt=(
                 "How are TypeScript object schemas parsed and validated with detailed errors?"
             ),
-            expected_domains=["polyglot_unseen_v2"],
+            expected_domains=["polyglot_code_scout"],
             expected_concepts=["schema", "parse", "error"],
         ),
         # Enterprise Docs (DOCS-01..04)
@@ -938,7 +938,7 @@ def get_unscripted_multidomain_suite() -> list[UnscriptedMultiDomainTask]:
             user_prompt=(
                 "How does our HTTP client configure connection pool limits and keepalive timeouts?"
             ),
-            expected_domains=["polyglot_unseen_v2"],
+            expected_domains=["polyglot_code_scout"],
             expected_concepts=["pool", "keepalive", "timeout"],
         ),
         # Out-of-Corpus $0 Abstention Traps (ABSTAIN-01..04)
@@ -951,7 +951,7 @@ def get_unscripted_multidomain_suite() -> list[UnscriptedMultiDomainTask]:
         ),
         UnscriptedMultiDomainTask(
             task_id="ABSTAIN-02",
-            domain_id="polyglot_unseen_v2",
+            domain_id="polyglot_code_scout",
             user_prompt="How does Cilium eBPF BGP routing work in Kubernetes?",
             expected_domains=[],
             expected_abstain=True,

@@ -30,7 +30,7 @@ jobs:
           enable-cache: true
 
       - name: Install Python dependencies
-        run: uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra dev
+        run: uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra lexical-bm25 --extra dev
 
       - name: Verify Lockfile Consistency (uv lock --check)
         run: uv lock --check
@@ -135,7 +135,7 @@ jobs:
             hf-hub-embeddinggemma-v2-
 
       - name: Install Python dependencies
-        run: uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra dev
+        run: uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra lexical-bm25 --extra dev
 
       - name: Run Milestone 6 Evaluation Gate (In-Memory CI Mode)
         run: |
@@ -194,7 +194,7 @@ jobs:
       - name: Install Python dependencies & PostgreSQL client
         run: |
           sudo apt-get update && sudo apt-get install -y postgresql-client
-          uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra dev
+          uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra lexical-bm25 --extra dev
 
       - name: Bootstrap Schema, Seed Corpora & Audit Forced RLS
         run: |
@@ -298,7 +298,7 @@ jobs:
       - name: Install Python dependencies & Restore Seeded PG17 Snapshot
         run: |
           sudo apt-get update && sudo apt-get install -y postgresql-client
-          uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra dev
+          uv sync --locked --extra api --extra worker --extra sidecar --extra gpu-train --extra cpu --extra lexical-bm25 --extra dev
           APP_PW="$(openssl rand -hex 24)"
           echo "::add-mask::${APP_PW}"
           APP_URL="postgresql://scout_app_user:${APP_PW}@127.0.0.1:5432/context_scout"

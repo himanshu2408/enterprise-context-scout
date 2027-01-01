@@ -8,4 +8,4 @@ Append-only JSONL + split-partitioned Markdown ledgers. Runners auto-append afte
 | `erb_512k_layer_b` | `117` recorded entries | [`erb_512k_layer_b.md`](./erb_512k_layer_b.md), [`erb_512k_layer_b.jsonl`](./erb_512k_layer_b.jsonl) |
 | `multihop_rag` | `16` recorded entries | [`multihop_rag.md`](./multihop_rag.md), [`multihop_rag.jsonl`](./multihop_rag.jsonl) |
 | `v1_3_0_unified_eval` | Unified `v1.3.0` (`768d` MRL, `BRIGHT`, `FRAMES-100`, `MultiHopRAG`, `SWE-bench`, `ERB Pilot-100`) | [`v1_3_0_unified_eval.md`](./v1_3_0_unified_eval.md), [`v1_3_0_unified_eval.jsonl`](./v1_3_0_unified_eval.jsonl) |
-| `c5_domain_general_and_distroless` | C5 cross-benchmark Upgrade 1–3 audit & Debian 13 Trivy scan | [`c5_domain_general_and_distroless.md`](./c5_domain_general_and_distroless.md) |
+| `domain_general_and_distroless_eval` | Domain-general retrieval upgrades & Debian 13 Trivy scan | [`domain_general_and_distroless_eval.md`](./domain_general_and_distroless_eval.md) |

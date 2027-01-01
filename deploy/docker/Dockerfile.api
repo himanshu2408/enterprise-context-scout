@@ -20,7 +20,7 @@ RUN pip install --no-cache-dir "uv>=0.13.4,<0.14.0"
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 
-RUN uv sync --locked --no-dev --no-editable --extra api --extra "${TORCH_BACKEND}" \
+RUN uv sync --locked --no-dev --no-editable --extra api --extra lexical-bm25 --extra "${TORCH_BACKEND}" \
     && pip uninstall -y uv \
     && find /app /usr/local/lib/python3.12 -type d -name '__pycache__' -exec rm -rf {} +
 

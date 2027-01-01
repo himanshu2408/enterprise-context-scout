@@ -39,9 +39,9 @@ from context_scout.api.dependencies import (
     get_telemetry_tracer,
     get_workflow_singleton,
 )
-from context_scout.api.routes.scout_v3_bridge import (
-    _emit_v3_stage_events,
-    _try_run_v3_document_query,
+from context_scout.api.routes.evidence_router import (
+    _emit_whole_doc_stage_events,
+    _try_run_whole_doc_query,
 )
 from context_scout.api.schemas import (
     ScoutQueryResponse,
@@ -380,7 +380,7 @@ def query_scout(
                 request.normalized_rrf_score,
                 active_trace_id,
             )
-        v3_trace_meta: dict[str, Any] = {}
+        whole_doc_trace_meta: dict[str, Any] = {}
         try:
             with stream_execution_context(
                 on_token_delta=None,
@@ -390,8 +390,8 @@ def query_scout(
                 emit_token_deltas=False,
             ):
                 if request.domain_id == "federated_all":
-                    v3_fed_out = (
-                        _try_run_v3_document_query(
+                    whole_doc_fed_out = (
+                        _try_run_whole_doc_query(
                             repo=repo,
                             principal=principal,
                             domain_id=request.domain_id,
@@ -404,8 +404,8 @@ def query_scout(
                         if request.source_filter == "wiki"
                         else None
                     )
-                    if v3_fed_out is not None:
-                        result, v3_trace_meta = v3_fed_out
+                    if whole_doc_fed_out is not None:
+                        result, whole_doc_trace_meta = whole_doc_fed_out
                     else:
                         coordinator = get_workflow_singleton(
                             FederatedScoutCoordinator,
@@ -431,7 +431,7 @@ def query_scout(
                             not isinstance(result, ImplementationContextPack)
                             and request.source_filter == "all"
                         ):
-                            v3_fallback_out = _try_run_v3_document_query(
+                            whole_doc_fallback_out = _try_run_whole_doc_query(
                                 repo=repo,
                                 principal=principal,
                                 domain_id=request.domain_id,
@@ -441,10 +441,10 @@ def query_scout(
                                 local_client=local_client,
                                 registry=registry,
                             )
-                            if v3_fallback_out is not None:
-                                result, v3_trace_meta = v3_fallback_out
+                            if whole_doc_fallback_out is not None:
+                                result, whole_doc_trace_meta = whole_doc_fallback_out
                 else:
-                    v3_out = _try_run_v3_document_query(
+                    whole_doc_out = _try_run_whole_doc_query(
                         repo=repo,
                         principal=principal,
                         domain_id=request.domain_id,
@@ -454,8 +454,8 @@ def query_scout(
                         local_client=local_client,
                         registry=registry,
                     )
-                    if v3_out is not None:
-                        result, v3_trace_meta = v3_out
+                    if whole_doc_out is not None:
+                        result, whole_doc_trace_meta = whole_doc_out
                     else:
                         workflow = get_workflow_singleton(
                             ScoutWorkflow,
@@ -502,7 +502,7 @@ def query_scout(
                 "context_scout.tokens_saved": savings.tokens_saved,
                 "context_scout.estimated_usd_saved": savings.estimated_usd_saved,
                 "context_scout.preflight_passed": True,
-                **v3_trace_meta,
+                **whole_doc_trace_meta,
             }
 
             return ScoutQueryResponse(
@@ -546,7 +546,7 @@ def query_scout(
             trace_attributes={
                 "context_scout.preflight_passed": False,
                 "context_scout.diagnostic_reason": result.reason,
-                **v3_trace_meta,
+                **whole_doc_trace_meta,
             },
         )
 
@@ -671,10 +671,10 @@ async def stream_scout(
             except RuntimeError:
                 return
 
-        v3_stream_meta: dict[str, Any] = {}
+        whole_doc_stream_meta: dict[str, Any] = {}
 
         async def run_worker() -> ImplementationContextPack | InsufficientContextDiagnostic:
-            nonlocal v3_stream_meta
+            nonlocal whole_doc_stream_meta
             try:
                 if request.normalized_rrf_score is not None:
                     logger.debug(
@@ -694,7 +694,7 @@ async def stream_scout(
                     )
 
                     def _run_fed() -> ImplementationContextPack | InsufficientContextDiagnostic:
-                        nonlocal v3_stream_meta
+                        nonlocal whole_doc_stream_meta
                         with stream_execution_context(
                             on_token_delta=push_stage_event,
                             principal=principal,
@@ -702,7 +702,7 @@ async def stream_scout(
                             speed_tier=request.speed_tier,
                         ):
                             if request.source_filter == "wiki":
-                                v3_fed_out = _try_run_v3_document_query(
+                                whole_doc_fed_out = _try_run_whole_doc_query(
                                     repo=repo,
                                     principal=principal,
                                     domain_id=request.domain_id,
@@ -712,16 +712,16 @@ async def stream_scout(
                                     local_client=local_client,
                                     registry=registry,
                                 )
-                                if v3_fed_out is not None:
-                                    v3_res, v3_meta = v3_fed_out
-                                    v3_stream_meta = v3_meta
-                                    _emit_v3_stage_events(
+                                if whole_doc_fed_out is not None:
+                                    wd_res, wd_meta = whole_doc_fed_out
+                                    whole_doc_stream_meta = wd_meta
+                                    _emit_whole_doc_stage_events(
                                         push_stage_event,
-                                        v3_res,
-                                        v3_meta,
+                                        wd_res,
+                                        wd_meta,
                                         principal.allowed_scopes,
                                     )
-                                    return v3_res
+                                    return wd_res
                             fed_res = cast(
                                 ImplementationContextPack | InsufficientContextDiagnostic,
                                 coordinator.run(
@@ -742,7 +742,7 @@ async def stream_scout(
                                 not isinstance(fed_res, ImplementationContextPack)
                                 and request.source_filter == "all"
                             ):
-                                v3_fb = _try_run_v3_document_query(
+                                whole_doc_fb = _try_run_whole_doc_query(
                                     repo=repo,
                                     principal=principal,
                                     domain_id=request.domain_id,
@@ -752,16 +752,16 @@ async def stream_scout(
                                     local_client=local_client,
                                     registry=registry,
                                 )
-                                if v3_fb is not None:
-                                    v3_res, v3_meta = v3_fb
-                                    v3_stream_meta = v3_meta
-                                    _emit_v3_stage_events(
+                                if whole_doc_fb is not None:
+                                    wd_res, wd_meta = whole_doc_fb
+                                    whole_doc_stream_meta = wd_meta
+                                    _emit_whole_doc_stage_events(
                                         push_stage_event,
-                                        v3_res,
-                                        v3_meta,
+                                        wd_res,
+                                        wd_meta,
                                         principal.allowed_scopes,
                                     )
-                                    return v3_res
+                                    return wd_res
                             return fed_res
 
                     return await asyncio.to_thread(_run_fed)
@@ -774,14 +774,14 @@ async def stream_scout(
                 )
 
                 def _run_single() -> ImplementationContextPack | InsufficientContextDiagnostic:
-                    nonlocal v3_stream_meta
+                    nonlocal whole_doc_stream_meta
                     with stream_execution_context(
                         on_token_delta=push_stage_event,
                         principal=principal,
                         session_id=request.session_id,
                         speed_tier=request.speed_tier,
                     ):
-                        v3_out = _try_run_v3_document_query(
+                        whole_doc_out = _try_run_whole_doc_query(
                             repo=repo,
                             principal=principal,
                             domain_id=request.domain_id,
@@ -791,16 +791,16 @@ async def stream_scout(
                             local_client=local_client,
                             registry=registry,
                         )
-                        if v3_out is not None:
-                            v3_res, v3_meta = v3_out
-                            v3_stream_meta = v3_meta
-                            _emit_v3_stage_events(
+                        if whole_doc_out is not None:
+                            wd_res, wd_meta = whole_doc_out
+                            whole_doc_stream_meta = wd_meta
+                            _emit_whole_doc_stage_events(
                                 push_stage_event,
-                                v3_res,
-                                v3_meta,
+                                wd_res,
+                                wd_meta,
                                 principal.allowed_scopes,
                             )
-                            return v3_res
+                            return wd_res
                         return cast(
                             ImplementationContextPack | InsufficientContextDiagnostic,
                             workflow.run(
@@ -1123,15 +1123,18 @@ async def stream_scout(
                 pack=result,
                 token_savings=savings,
                 stage_traces=list(result.stage_traces),
-                v3_route=(
-                    str(v3_stream_meta["context_scout.v3_route"])
-                    if v3_stream_meta.get("context_scout.v3_route") is not None
+                packing_route=(
+                    str(whole_doc_stream_meta["context_scout.packing_route"])
+                    if whole_doc_stream_meta.get("context_scout.packing_route") is not None
                     else None
                 ),
-                v3_channels=[
-                    str(ch) for ch in (v3_stream_meta.get("context_scout.v3_channels") or [])
+                retrieval_channels=[
+                    str(ch)
+                    for ch in (whole_doc_stream_meta.get("context_scout.retrieval_channels") or [])
                 ],
-                v3_docs_retrieved=int(v3_stream_meta.get("context_scout.v3_docs_retrieved") or 0),
+                whole_docs_retrieved=int(
+                    whole_doc_stream_meta.get("context_scout.whole_docs_retrieved") or 0
+                ),
             )
             yield f"event: context_pack_ready\ndata: {ready_event.model_dump_json()}\n\n"
         else:

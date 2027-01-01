@@ -83,7 +83,7 @@ def cmd_seed_demo(
     - ``enterprise_docs_scout``: all tracked public Markdown docs (root + ``docs/**/*.md``).
     - ``data_engineering_scout``: 100% of ``data/data_engineering/`` (or clean-clone fallback under
       ``examples/sample_corpora/data_engineering/``).
-    - ``polyglot_unseen_v2``: 100% of ``data/unseen_repos_v2/`` (or clean-clone fallback under
+    - ``polyglot_code_scout``: 100% of ``data/unseen_repos_v2/`` (or clean-clone fallback under
       ``examples/sample_corpora/polyglot/``).
     Pass ``quick=True`` strictly for fast unit-test fixtures.
     """
@@ -131,7 +131,7 @@ def cmd_seed_demo(
     code_domain_id = "code_architecture_scout"
     docs_domain_id = "enterprise_docs_scout"
     de_domain_id = "data_engineering_scout"
-    poly_domain_id = "polyglot_unseen_v2"
+    poly_domain_id = "polyglot_code_scout"
     repo_name = "enterprise-context-scout"
 
     code_scopes = ["public", "public_eng", f"repo:{code_domain_id}", f"domain:{code_domain_id}"]
@@ -366,7 +366,7 @@ def cmd_seed_demo(
     )
 
     # ------------------------------------------------------------------
-    # 4. polyglot_unseen_v2 (100% of data/unseen_repos_v2/ or CI fallback)
+    # 4. polyglot_code_scout (100% of data/unseen_repos_v2/ or CI fallback)
     # ------------------------------------------------------------------
     poly_source_dir = root / "data" / "unseen_repos_v2"
     poly_fallback_dir = root / "examples" / "sample_corpora" / "polyglot"
@@ -536,9 +536,9 @@ def cmd_seed_demo(
             conn.execute("DELETE FROM ast_symbols WHERE domain_id = %s", (target_dom,))
             conn.execute("DELETE FROM code_files WHERE domain_id = %s", (target_dom,))
             conn.execute("DELETE FROM doc_chunks WHERE domain_id = %s", (target_dom,))
-            from context_scout.retrieval_v3.sync_bridge import delete_domain_doc_v3_records
+            from context_scout.whole_doc.sync_bridge import delete_domain_whole_doc_records
 
-            delete_domain_doc_v3_records(conn, target_dom)
+            delete_domain_whole_doc_records(conn, target_dom)
             conn.execute("DELETE FROM repositories WHERE domain_id = %s", (target_dom,))
 
         # Purge stale execution_telemetry for built-in demo_* principals & reset in-memory tracker.
@@ -620,14 +620,14 @@ def cmd_seed_demo(
             ast_edges=poly_ast_edges,
         )
 
-        # Batch-insert doc chunks (500 per batch) and mirror whole docs to doc_documents_v3
-        from context_scout.retrieval_v3.sync_bridge import mirror_chunks_to_v3
+        # Batch-insert doc chunks (500 per batch) and mirror whole docs to whole_documents
+        from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
 
         for chunk_list in (wiki_chunks, doc_chunk_records, de_chunk_records):
             for start in range(0, len(chunk_list), 500):
                 pg_repo.insert_doc_chunks_batch(conn, chunk_list[start : start + 500])
             if chunk_list:
-                mirror_chunks_to_v3(conn, chunk_list, tenant_id=resolved_tid)
+                mirror_chunks_to_whole_docs(conn, chunk_list, tenant_id=resolved_tid)
 
         now_dt = datetime.now(UTC)
         pg_repo.upsert_domain_sync_manifest(
@@ -680,7 +680,7 @@ def cmd_seed_demo(
             DomainSyncManifestRecord(
                 domain_id=poly_domain_id,
                 kind="code",
-                source_dir="seed://polyglot-unseen-v2",
+                source_dir="seed://polyglot-code-scout",
                 repo_commit_shas={r: head_commit_sha for r in poly_repo_ids},
                 code_files_indexed=len(poly_code_files),
                 ast_symbols_indexed=len(poly_ast_symbols),
@@ -722,7 +722,7 @@ def cmd_seed_demo(
             "doc_files": de_files_count,
             "doc_chunks": len(de_chunk_records),
         },
-        "polyglot_unseen_v2": {
+        "polyglot_code_scout": {
             "source_dir": str(use_poly_dir.relative_to(root))
             if use_poly_dir.is_relative_to(root)
             else str(use_poly_dir),
@@ -813,9 +813,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0
     if cmd == "ingest-docs":
-        from context_scout.retrieval_v3.ingest import ingest_docs_to_v3
+        from context_scout.whole_doc.ingest import ingest_whole_docs
 
-        out = ingest_docs_to_v3(
+        out = ingest_whole_docs(
             args.path,
             domain_id=args.domain_id,
             tenant_id=args.tenant_id,

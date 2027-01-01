@@ -94,7 +94,7 @@ def test_rc6_unscripted_eval_suite_has_zero_spoilers_and_covers_all_domains() ->
     domains_covered = {t.domain_id for t in unscripted}
     assert {
         "data_engineering_scout",
-        "polyglot_unseen_v2",
+        "polyglot_code_scout",
         "enterprise_docs_scout",
         "code_architecture_scout",
         "federated_all",
@@ -235,7 +235,7 @@ def test_rc1_rc2_rc7_live_pg17_api_acid_cap_iceberg_and_zero_dollar_abstention(
             domain_ids = {d["domain_id"] for d in cfg["domains"]}
             assert {
                 "data_engineering_scout",
-                "polyglot_unseen_v2",
+                "polyglot_code_scout",
                 "enterprise_docs_scout",
                 "code_architecture_scout",
             }.issubset(domain_ids)

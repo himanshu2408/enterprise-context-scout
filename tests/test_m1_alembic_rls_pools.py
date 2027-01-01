@@ -87,7 +87,7 @@ ALL_PG_TABLES: tuple[str, ...] = (
     "doc_summaries",
     "doc_entities",
     "doc_edges",
-    "doc_documents_v3",
+    "whole_documents",
 )
 
 DELETE_ORDER_PG_TABLES: tuple[str, ...] = (
@@ -112,7 +112,7 @@ DELETE_ORDER_PG_TABLES: tuple[str, ...] = (
     "doc_summaries",
     "doc_entities",
     "doc_edges",
-    "doc_documents_v3",
+    "whole_documents",
     "doc_chunks",
     "execution_telemetry",
     "indexing_dead_letter",
@@ -189,6 +189,8 @@ def test_m1_squawk_zero_violations_and_idempotent_upgrade() -> None:
         "0035_v2_summaries_graph_rls",
         "0036_v3_doc_documents_rls",
         "0037_v3_doc_documents_conc_idx",
+        "0038_whole_documents_force_rls",
+        "0039_whole_documents_conc_idx",
     ]
 
     scan_dirs = (
@@ -773,7 +775,7 @@ def test_m1_cross_tenant_isolation_all_pg_tables_and_shared_domain_slug(
                 )
                 conn.execute(
                     """
-                    INSERT INTO doc_documents_v3 (
+                    INSERT INTO whole_documents (
                         tenant_id, domain_id, doc_id, source_type, doc_title,
                         content, content_sha256, doc_len_tokens, allowed_scopes
                     )

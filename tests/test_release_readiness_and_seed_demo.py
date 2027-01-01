@@ -432,8 +432,8 @@ def test_seed_demo_populates_pg17_healthy_with_zero_git_mutations(
         assert report["enterprise_docs_scout"]["doc_files"] >= 4
         assert report["enterprise_docs_scout"]["doc_chunks"] >= 10
         assert report["data_engineering_scout"]["doc_chunks"] >= 2
-        assert report["polyglot_unseen_v2"]["code_files"] >= 4
-        assert report["polyglot_unseen_v2"]["ast_symbols"] >= 4
+        assert report["polyglot_code_scout"]["code_files"] >= 4
+        assert report["polyglot_code_scout"]["ast_symbols"] >= 4
 
         # Fresh clone without trained .safetensors: seed-demo MUST NOT fabricate fake weights,
         # and serving on clean base open-weights reports overall_status == "healthy".
@@ -452,7 +452,7 @@ def test_seed_demo_populates_pg17_healthy_with_zero_git_mutations(
             "code_architecture_scout",
             "enterprise_docs_scout",
             "data_engineering_scout",
-            "polyglot_unseen_v2",
+            "polyglot_code_scout",
         ):
             sync_res = sync_custom_domain_corpus_if_needed(seeded_dom, tenant_id=isolated_tenant)
             assert sync_res is not None
@@ -475,7 +475,7 @@ def test_seed_demo_populates_pg17_healthy_with_zero_git_mutations(
                 "domain:enterprise_docs_scout",
                 "domain:data_engineering",
                 "domain:data_engineering_scout",
-                "domain:polyglot_unseen_v2",
+                "domain:polyglot_code_scout",
             ],
             tenant_id=isolated_tenant,
         )

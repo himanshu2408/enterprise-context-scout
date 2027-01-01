@@ -113,7 +113,7 @@ flowchart LR
 
 ## 3. PostgreSQL 17 Schema (`30/30` Tables, Alembic `0001`–`0037`)
 
-All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0037_v3_doc_documents_conc_idx.py`, head `0037_v3_doc_documents_conc_idx`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `36` forward revisions `0002`–`0037`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`. Revisions `0025`–`0030` add `chunk_ordinal`/`is_low_signal`, nullable float32 `embedding`, `LEAKPROOF` `ts_match_vq`/`ts_match_qv`/`to_tsvector`/`textcat`/`arrayoverlap` for RLS-safe GIN index pushdown, concurrent `idx_doc_chunks_natural_lookup (tenant_id, domain_id, doc_id, chunk_ordinal)`, `idx_doc_chunks_title_fts`, `idx_doc_chunks_source_type`, and validated `chk_doc_chunks_nonzero_vec`; revisions `0031`–`0035` add lexical BM25 and summary/entity graph tables; revisions `0036`–`0037` add generic `doc_documents_v3` whole-document storage with `body_fts` and concurrent GIN/BTREE indexes.
+All database DDL is managed via Alembic (`src/context_scout/db/migrations/versions/0001_legacy_baseline.py` through `0037_v3_doc_documents_conc_idx.py`, head `0037_v3_doc_documents_conc_idx`), linted with `squawk --pg-version=17.0` (`0` lock-safety violations across all `36` forward revisions `0002`–`0037`), and verified against live `pg_class`/`pg_roles` catalogs by `.agents/skills/rls-pgtap-audit/scripts/check_rls_catalog.py`. Revisions `0025`–`0030` add `chunk_ordinal`/`is_low_signal`, nullable float32 `embedding`, `LEAKPROOF` `ts_match_vq`/`ts_match_qv`/`to_tsvector`/`textcat`/`arrayoverlap` for RLS-safe GIN index pushdown, concurrent `idx_doc_chunks_natural_lookup (tenant_id, domain_id, doc_id, chunk_ordinal)`, `idx_doc_chunks_title_fts`, `idx_doc_chunks_source_type`, and validated `chk_doc_chunks_nonzero_vec`; revisions `0031`–`0035` add lexical BM25 and summary/entity graph tables; revisions `0036`–`0039` add generic `whole_documents` whole-document storage with `body_fts` and concurrent GIN/BTREE indexes.
 
 ### 3.1 Complete 30-Table Inventory (`ENABLE` + `FORCE ROW LEVEL SECURITY`)
 
@@ -127,7 +127,7 @@ All database DDL is managed via Alembic (`src/context_scout/db/migrations/versio
 | **Sessions & Telemetry (2)** | `scout_sessions`, `execution_telemetry` | `0001`, `0015`–`0017` |
 | **Zero-Trust Audit & SCIM (3)** | `audit_events` (WORM hash-chained), `scim_users`, `scim_groups` | `0021`–`0024` |
 | **Lexical & Summary/Entity Graph (6)** | `doc_chunk_lexical`, `doc_term_stats`, `doc_corpus_stats`, `doc_summaries`, `doc_entities`, `doc_edges` | `0031`–`0035` |
-| **V3 Whole-Document Store (1)** | `doc_documents_v3` | `0036`–`0037` |
+| **Whole-Document Store (1)** | `whole_documents` | `0036`–`0039` |
 
 ### 3.2 Kernel Security Invariants (No Hardcoded Passwords)
 
@@ -214,10 +214,10 @@ Cross-encoder reranking applies recency/version-supersession penalties (ensuring
 ## 6. BYO Open-Weights Governance, 5-Archetype Specialization & Multi-LoRA Safety
 
 1. **Supply-Chain Policy (`config/model_registry.yaml`, `ModelGovernancePolicy`):** `.safetensors`-only weights, `trust_remote_code=False`, SPDX license allowlist, `allow_external_cloud_egress=False` by default, CycloneDX `1.6` AI-BOM (`scripts/generate_aibom.py`), and Sigstore EC P-256 `CosignBlobVerifier`.
-2. **Declarative Domain Packs (`domains/`):** Four shipped domain-neutral packs (`code_architecture_scout`, `data_engineering_scout`, `enterprise_docs_scout`, `polyglot_unseen_v2`) plus `custom_json_contract` archetype compiled by `SpecializationCompiler` from `domain.yaml`, `specialization.yaml`, `glossary.yaml`, and `schema.json`.
+2. **Declarative Domain Packs (`domains/`):** Four shipped domain-neutral packs (`code_architecture_scout`, `data_engineering_scout`, `enterprise_docs_scout`, `polyglot_code_scout`) plus `custom_json_contract` archetype compiled by `SpecializationCompiler` from `domain.yaml`, `specialization.yaml`, `glossary.yaml`, and `schema.json`.
 3. **ACL-Safe `rsLoRA` Invariants (`OWASP ASI06` & `vllm#12174`):**
    - `use_rslora=True`, `use_dora=False`, `rank in {8, 16, 32}`, `assistant_only_loss=True`, frozen MoE router gates & Mamba SSM states.
-   - Ceiling-bounded `TeacherDistiller` v2 and `public_corpus_streamer.py` (`TENANT_TRAIN_ID`, strictly via pooled `RLSConnectionManager` without `db_admin_url`) against live PG17 `FORCE RLS`, 3-way SHA-256 disjoint `train`/`valid`/`eval` splits + `corpus_disjointness_proof.json` (`0` overlap with `EnterpriseRAG-Bench` & `MultiHopRAG`), `15%` general replay buffer, `rsLoRA` (`alpha/sqrt(r)=8.0`) + single-model precomputed-reference DPO (`mlx_dpo_and_rslora.py`), and `CanaryMemorizationGate` (`0/10` canary extraction). Code-pointer `rsLoRA` cartridges (`code_architecture_scout`, `polyglot_unseen_v2`) are certified active, whereas the experimental 54-row `enterprise_docs_scout` `rsLoRA`+DPO cartridge (`PR #90`) is quarantined out of default serving (`base_open_weights` / `lora=none` default) after exhibiting a `-10.00 pp` out-of-domain regression on `MultiHopRAG` (`80.63% -> 70.63%`, `22.6%` fallback rate).
+   - Ceiling-bounded `TeacherDistiller` v2 and `public_corpus_streamer.py` (`TENANT_TRAIN_ID`, strictly via pooled `RLSConnectionManager` without `db_admin_url`) against live PG17 `FORCE RLS`, 3-way SHA-256 disjoint `train`/`valid`/`eval` splits + `corpus_disjointness_proof.json` (`0` overlap with `EnterpriseRAG-Bench` & `MultiHopRAG`), `15%` general replay buffer, `rsLoRA` (`alpha/sqrt(r)=8.0`) + single-model precomputed-reference DPO (`mlx_dpo_and_rslora.py`), and `CanaryMemorizationGate` (`0/10` canary extraction). Code-pointer `rsLoRA` cartridges (`code_architecture_scout`, `polyglot_code_scout`) are certified active, whereas the experimental 54-row `enterprise_docs_scout` `rsLoRA`+DPO cartridge (`PR #90`) is quarantined out of default serving (`base_open_weights` / `lora=none` default) after exhibiting a `-10.00 pp` out-of-domain regression on `MultiHopRAG` (`80.63% -> 70.63%`, `22.6%` fallback rate).
    - `AdapterRouter` routes to a LoRA cartridge **only** when `set(training_scope_ceiling).issubset(set(principal.allowed_scopes))` within the matching `tenant_id`; otherwise routes strictly to the frozen base model (`lora_request=None`).
    - Per-pod `AdapterSyncSidecar` verifies SHA-256 digests and Cosign bundles from `gs://` or `s3://` and manages atomic vLLM multi-LoRA load/unload/rollback.
 
@@ -267,7 +267,7 @@ enterprise-context-scout/
 │   ├── db/                             # Alembic migrations 0001–0037, RLSConnectionManager, PG17 repositories
 │   ├── evals/                          # Retrieval, citation faithfulness, 10-dim baseline ledger/probes, wiki-scale harnesses
 │   ├── ops/                            # ArtifactPurgeCoordinator (<60s) & PITR StateReconciler
-│   ├── retrieval_v3/                   # Whole-doc hybrid pool, 4-model LOGIT cascade, B3 verifier, token-routed packing
+│   ├── whole_doc/                      # Whole-doc hybrid pool, 4-model LOGIT cascade, B3 verifier, token-routed packing
 │   ├── schemas/                        # Domain-neutral Pydantic v2 contracts
 │   ├── security/                       # OWASP ASI01–ASI10 guardrails, RBAC, IAP/OIDC, WORM audit, mutation gate
 │   ├── serving/                        # Pruned per-pod AdapterSyncSidecar (gs:// & s3://)

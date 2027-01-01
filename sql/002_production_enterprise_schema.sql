@@ -606,8 +606,8 @@ CREATE INDEX IF NOT EXISTS idx_doc_edges_dst
     ON doc_edges (tenant_id, domain_id, dst_doc_id, edge_kind);
 CREATE INDEX IF NOT EXISTS idx_doc_edges_acl ON doc_edges USING GIN (acl_allow_principals);
 
--- V3 whole-doc table (P0.5-cleaned merged documents, FORCE RLS)
-CREATE TABLE IF NOT EXISTS doc_documents_v3 (
+-- Whole-document table (cleaned merged documents, FORCE RLS)
+CREATE TABLE IF NOT EXISTS whole_documents (
     tenant_id UUID NOT NULL DEFAULT COALESCE(
         NULLIF(current_setting('app.tenant_id', true), '')::uuid,
         '00000000-0000-0000-0000-000000000001'::uuid
@@ -625,10 +625,10 @@ CREATE TABLE IF NOT EXISTS doc_documents_v3 (
     allowed_scopes TEXT[] NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, domain_id, doc_id),
-    CONSTRAINT chk_doc_documents_v3_tenant_nn CHECK (tenant_id IS NOT NULL)
+    CONSTRAINT chk_whole_documents_tenant_nn CHECK (tenant_id IS NOT NULL)
 );
 
-CREATE OR REPLACE FUNCTION sync_doc_documents_v3_fts() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION sync_whole_documents_fts() RETURNS trigger AS $$
 BEGIN
     IF NEW.body_fts IS NULL OR (
         TG_OP = 'UPDATE'
@@ -647,17 +647,17 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS trg_doc_documents_v3_sync_fts ON doc_documents_v3;
-CREATE TRIGGER trg_doc_documents_v3_sync_fts
+DROP TRIGGER IF EXISTS trg_whole_documents_sync_fts ON whole_documents;
+CREATE TRIGGER trg_whole_documents_sync_fts
     BEFORE INSERT OR UPDATE OF doc_title, content, body_fts
-    ON doc_documents_v3 FOR EACH ROW EXECUTE FUNCTION sync_doc_documents_v3_fts();
+    ON whole_documents FOR EACH ROW EXECUTE FUNCTION sync_whole_documents_fts();
 
-CREATE INDEX IF NOT EXISTS idx_doc_documents_v3_body_fts
-    ON doc_documents_v3 USING GIN (body_fts);
-CREATE INDEX IF NOT EXISTS idx_doc_documents_v3_scopes
-    ON doc_documents_v3 USING GIN (allowed_scopes);
-CREATE INDEX IF NOT EXISTS idx_doc_documents_v3_tenant_domain_src
-    ON doc_documents_v3 (tenant_id, domain_id, source_type);
+CREATE INDEX IF NOT EXISTS idx_whole_documents_body_fts
+    ON whole_documents USING GIN (body_fts);
+CREATE INDEX IF NOT EXISTS idx_whole_documents_scopes
+    ON whole_documents USING GIN (allowed_scopes);
+CREATE INDEX IF NOT EXISTS idx_whole_documents_tenant_domain_src
+    ON whole_documents (tenant_id, domain_id, source_type);
 
 -- -----------------------------------------------------------------------------
 -- 13. FORCE Row-Level Security (RLS) on All Enterprise Tables
@@ -953,10 +953,10 @@ CREATE POLICY rls_doc_edges_scope ON doc_edges
         )
     );
 
-ALTER TABLE doc_documents_v3 ENABLE ROW LEVEL SECURITY;
-ALTER TABLE doc_documents_v3 FORCE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS rls_doc_documents_v3_scope ON doc_documents_v3;
-CREATE POLICY rls_doc_documents_v3_scope ON doc_documents_v3
+ALTER TABLE whole_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE whole_documents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rls_whole_documents_scope ON whole_documents;
+CREATE POLICY rls_whole_documents_scope ON whole_documents
     USING (
         (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
         AND (
@@ -997,7 +997,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     doc_summaries,
     doc_entities,
     doc_edges,
-    doc_documents_v3
+    whole_documents
 TO scout_app_user;
 
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_source_type

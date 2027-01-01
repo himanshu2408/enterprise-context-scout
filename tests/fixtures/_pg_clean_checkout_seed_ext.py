@@ -254,7 +254,7 @@ def seed_clean_checkout_polyglot(
     repo: PostgresRLSRepository,
 ) -> None:
     """Seeds watchfiles (Rust), ky (TypeScript), httpx Limits (Python), and Go+SQL RLS fixtures."""
-    domain_id = "polyglot_unseen_v2"
+    domain_id = "polyglot_code_scout"
     existing_files = {
         (str(row[0]), str(row[1]))
         for row in conn.execute(

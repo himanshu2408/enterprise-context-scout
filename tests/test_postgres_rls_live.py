@@ -62,7 +62,7 @@ def test_live_forced_row_level_security_catalog(settings: ScoutSettings) -> None
         "doc_summaries",
         "doc_entities",
         "doc_edges",
-        "doc_documents_v3",
+        "whole_documents",
         "confluence_pages",
         "jira_issues",
         "execution_telemetry",

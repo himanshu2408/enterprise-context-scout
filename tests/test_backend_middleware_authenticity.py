@@ -86,7 +86,7 @@ def test_authenticity_dataset_meets_48_case_category_coverage() -> None:
         "code_architecture_scout",
         "data_engineering_scout",
         "enterprise_docs_scout",
-        "polyglot_unseen_v2",
+        "polyglot_code_scout",
     ):
         assert cat_a_domains[dom] >= 6, f"Expected >=6 Category A cases for {dom}"
 
@@ -731,7 +731,7 @@ def test_ecs_205_206_207_regression_guards(tmp_path: Path) -> None:
     )
     generic_chunk = DocChunkRecord(
         chunk_id=uuid.uuid4(),
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         doc_id="http-pool",
         doc_title="HTTP Pool Configuration",
         source_uri="file://http.py",
@@ -749,7 +749,7 @@ def test_ecs_205_206_207_regression_guards(tmp_path: Path) -> None:
         decoy_facet,
         doc_chunks=[generic_chunk],
         code_slices=[],
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
     )
     assert cov.status == "not_found"
 
@@ -762,7 +762,7 @@ def test_ecs_205_206_207_regression_guards(tmp_path: Path) -> None:
     fid = uuid.uuid4()
     valid_rec = CodeFileRecord(
         file_id=fid,
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         repo_name="sample-ts",
         file_path="source/core/SampleClient.ts",
         git_commit_sha="a" * 40,
@@ -774,7 +774,7 @@ def test_ecs_205_206_207_regression_guards(tmp_path: Path) -> None:
     )
     bad_rec = CodeFileRecord(
         file_id=uuid.uuid4(),
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
         repo_name="sample-ts",
         file_path="source/core/BrokenClient.ts",
         git_commit_sha="a" * 40,
@@ -829,14 +829,14 @@ def test_ecs_205_206_207_regression_guards(tmp_path: Path) -> None:
         [elided_slice],
         bound_repo=repo,
         principal=p_eng,
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
     )
     assert ok and not errs
     ok_bad, errs_bad, _ = validator.check_ast_syntax(
         [bad_slice],
         bound_repo=repo,
         principal=p_eng,
-        domain_id="polyglot_unseen_v2",
+        domain_id="polyglot_code_scout",
     )
     assert not ok_bad and errs_bad
     assert tmp_path is not None

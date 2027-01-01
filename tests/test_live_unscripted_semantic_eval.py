@@ -1,7 +1,7 @@
 """Unscripted multi-domain semantic & $0 abstention evaluation suite.
 
 Runs against live PostgreSQL 17 and FastAPI TestClient across all 4 domains
-(`data_engineering_scout`, `polyglot_unseen_v2`, `enterprise_docs_scout`,
+(`data_engineering_scout`, `polyglot_code_scout`, `enterprise_docs_scout`,
 `code_architecture_scout`), `federated_all` cross-domain routing, and `$0`
 out-of-corpus abstention traps.
 
@@ -52,15 +52,15 @@ _ANSWERABLE_CASES: list[tuple[str, str, str, tuple[str, ...]]] = [
     ),
     (
         "poly_httpx_pool",
-        "polyglot_unseen_v2",
+        "polyglot_code_scout",
         "How are HTTPX connection pooling limits and keepalive expirations configured?",
-        ("polyglot_unseen_v2",),
+        ("polyglot_code_scout",),
     ),
     (
         "poly_asgi_lifespan",
-        "polyglot_unseen_v2",
+        "polyglot_code_scout",
         "How does Starlette handle ASGI lifespan startup and shutdown events?",
-        ("polyglot_unseen_v2",),
+        ("polyglot_code_scout",),
     ),
     (
         "docs_force_rls",

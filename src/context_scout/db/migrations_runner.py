@@ -38,6 +38,7 @@ CONCURRENT_INDEX_REVISIONS: Final[frozenset[str]] = frozenset(
         "0026_m8_doc_chunks_conc_idx",
         "0029_m8_source_type_idx",
         "0032_m9_lexical_bm25_conc_idx",
+        "0039_whole_documents_conc_idx",
     }
 )
 CONSTRAINT_SWAP_REVISIONS: Final[frozenset[str]] = frozenset(
@@ -46,6 +47,11 @@ CONSTRAINT_SWAP_REVISIONS: Final[frozenset[str]] = frozenset(
         "0009_m2_swap_checks",
         "0013_m2_se_swap_chk",
         "0025_m8_leakproof_fts_vec_swap",
+    }
+)
+TABLE_SWAP_REVISIONS: Final[frozenset[str]] = frozenset(
+    {
+        "0038_whole_documents_force_rls",
     }
 )
 NULLABILITY_RELAX_REVISIONS: Final[frozenset[str]] = frozenset({"0025_m8_leakproof_fts_vec_swap"})
@@ -602,6 +608,8 @@ def verify_migrations_with_squawk() -> list[str]:
                 # Swapping legacy single-tenant PK/UK/FKs or widening CHECK constraints
                 # requires dropping the legacy constraint cleanly before adding NOT VALID.
                 cmd.extend(["--exclude", "ban-drop-constraint"])
+            if rev_id in TABLE_SWAP_REVISIONS:
+                cmd.extend(["--exclude", "ban-drop-table", "--exclude", "ban-drop-function"])
             if rev_id in NULLABILITY_RELAX_REVISIONS:
                 cmd.extend(["--exclude", "ban-drop-not-null"])
             if rev_id in CONCURRENT_INDEX_REVISIONS:

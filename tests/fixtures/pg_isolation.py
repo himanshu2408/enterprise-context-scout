@@ -2,7 +2,7 @@
 
 Provides strict ``eval_*`` domain creation and child-to-parent teardown so live
 PostgreSQL tests never mutate seeded benchmark corpora (``code_architecture_scout``,
-``enterprise_docs_scout``, ``polyglot_unseen_v2``).
+``enterprise_docs_scout``, ``polyglot_code_scout``).
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ ALL_RLS_TABLES_FK_DELETE_ORDER: Final[tuple[str, ...]] = (
     "doc_summaries",
     "doc_entities",
     "doc_edges",
-    "doc_documents_v3",
+    "whole_documents",
     "doc_chunks",
     "execution_telemetry",
     "indexing_queue",
@@ -257,9 +257,9 @@ _REQUIRED_DOMAIN_PACKS: Final[tuple[tuple[str, str, str, str, int], ...]] = (
         180,
     ),
     (
-        "polyglot_unseen_v2",
-        "Polyglot Unseen Benchmark v2",
-        "gemma4_26b_polyglot_unseen_v2",
+        "polyglot_code_scout",
+        "Polyglot Code Scout",
+        "gemma4_26b_polyglot_code_scout",
         "code",
         90,
     ),
@@ -747,11 +747,11 @@ def _seed_data_engineering_scout(
     seed_clean_checkout_data_engineering(conn, repo)
 
 
-def _seed_polyglot_unseen_v2(
+def _seed_polyglot_code_scout(
     conn: psycopg.Connection[tuple[object, ...]],
     repo: PostgresRLSRepository,
 ) -> None:
-    domain_id = "polyglot_unseen_v2"
+    domain_id = "polyglot_code_scout"
     commit_sha = hashlib.sha1(b"polyglot-unseen-v2-seed").hexdigest()[:40]
     scopes = ["public", "public_eng"]
 
@@ -1090,14 +1090,14 @@ def ensure_pg17_schema_and_seed_corpora(
                         _row_count(
                             check_conn.execute(
                                 "SELECT count(*) FROM code_files "
-                                "WHERE domain_id = 'polyglot_unseen_v2'"
+                                "WHERE domain_id = 'polyglot_code_scout'"
                             ).fetchone()
                         )
                         < 20
                         and _row_count(
                             check_conn.execute(
                                 "SELECT count(*) FROM code_files "
-                                "WHERE domain_id = 'polyglot_unseen_v2' "
+                                "WHERE domain_id = 'polyglot_code_scout' "
                                 "AND file_path = 'httpx/_config.py'"
                             ).fetchone()
                         )
@@ -1217,6 +1217,6 @@ def ensure_pg17_schema_and_seed_corpora(
                         _seed_data_engineering_scout(conn, repo)
 
                     if need_poly:
-                        _seed_polyglot_unseen_v2(conn, repo)
+                        _seed_polyglot_code_scout(conn, repo)
         finally:
             lock_conn.execute("SELECT pg_advisory_unlock(%s)", (advisory_lock_id,))

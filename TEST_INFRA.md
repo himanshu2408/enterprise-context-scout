@@ -42,7 +42,7 @@ enterprise-context-scout/
 │   ├── e2e/                                       # Live CLI/worker E2E & concurrent soak + chaos failover suites
 │   ├── test_backend_middleware_authenticity.py    # 60-case 5-category backend & Stateless HTTP MCP middleware suite
 │   ├── test_m1_alembic_rls_pools.py               # Alembic 0001–0037, Squawk PG17, 30/30 FORCE RLS
-│   ├── test_retrieval_v3_*.py                     # V3 contracts, pool/rerank LOGIT cascade, hydrate, security/RLS
+│   ├── test_whole_doc_*.py                        # Whole-doc contracts, pool/rerank LOGIT cascade, hydrate, security/RLS
 │   ├── test_public_oss_hygiene_guard.py           # Zero secrets, local paths, scratch tokens, or competitor refs
 │   ├── test_postgres_rls_live.py                  # Live PG17 cross-tenant isolation & HNSW iterative scan
 │   ├── test_m2_01..04_*.py                        # Zoekt CoW overlays, 15-plugin AST/SCIP, connectors, <60s purge

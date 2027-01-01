@@ -11,7 +11,7 @@ afterEach(() => {
 describe("DomainSelector", () => {
   it("renders federated route and live registered domains without fabricated null metrics", () => {
     const unseenWithNulls: DomainInfo = {
-      domain_id: "polyglot_unseen_v2",
+      domain_id: "polyglot_code_scout",
       display_name: "Zero-Shot Verification",
       description: "Polyglot zero-shot codebase",
       modalities: ["code"],
@@ -53,9 +53,9 @@ describe("DomainSelector", () => {
     expect(onSelect).toHaveBeenCalledWith("enterprise_docs_scout");
 
     fireEvent.click(
-      screen.getByTestId("toggle-adapter-metrics-polyglot_unseen_v2")
+      screen.getByTestId("toggle-adapter-metrics-polyglot_code_scout")
     );
-    const metricsBox = screen.getByTestId("adapter-metrics-polyglot_unseen_v2");
+    const metricsBox = screen.getByTestId("adapter-metrics-polyglot_code_scout");
     expect(metricsBox).toHaveTextContent("N/A");
     expect(metricsBox).not.toHaveTextContent("0.018");
   });
