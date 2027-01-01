@@ -1,7 +1,7 @@
-# Milestone 4 Design Specification: Deterministic Abstention & Gemma Claim Verification
+# Design Specification: Deterministic Abstention & Claim Verification
 
 **Target System:** `enterprise-context-scout`  
-**Milestone:** M4 (Features F19–F22)  
+**Features:** F19–F22 (Deterministic Abstention & Claim Verification)  
 **Author:** Architecture Review & Project Orchestrator  
 **Status:** IMPLEMENTED (`v1.3.0` — All 9 User Directives Verified)  
 **Document Path:** `enterprise-context-scout/docs/ABSTENTION_AND_CLAIM_VERIFICATION.md`  
@@ -13,7 +13,7 @@
 
 In enterprise production environments, an AI context scout cannot be permitted to guess when data is missing, ambiguous, or superseded. When a frontier implementation model (e.g., `gemini-4-hydrogen`, `gemini-4-carbon`, `claude-sonnet-5.5`, `claude-opus-5.5`, or `gpt-5.6-sol`) receives hallucinated or speculative context, it implements invalid code, generates phantom method calls, or writes breaking migrations.
 
-**The Golden Principle of Milestone 4: ABSTENTION IS THE CORE REQUIREMENT.**
+**The Golden Principle of Deterministic Abstention: ABSTENTION IS THE CORE REQUIREMENT.**
 - If the best evidence is missing, contradictory, or weak, the system must deterministically output an explicit `InsufficientContextDiagnostic(paid_tokens_spent=0)` naming exactly what was not found.
 - Abstention MUST be enforced deterministically in compiled/executable Python code gates, **never via LLM prompt instructions** ("please say I don't know").
 - Paid exploration token burn on unanswerable or ambiguous tasks must be strictly **0 tokens**, verified mechanically by call-counting test harnesses.

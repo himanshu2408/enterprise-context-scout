@@ -1,4 +1,4 @@
-"""Dataset persistence, 3-way SHA-256 leakage verification, and v2 distillation pipeline."""
+"""Dataset persistence, 3-way SHA-256 leakage verification, and 3-source distillation pipeline."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 
 class _QualityAndIOMixin:
-    """JSONL serialization, zero-leakage verification, and v2 3-source distillation pipeline."""
+    """JSONL serialization, zero-leakage verification, and 3-source distillation pipeline."""
 
     tenant_id: UUID
     random_seed: int
@@ -261,7 +261,7 @@ class _QualityAndIOMixin:
         canary_count: int = 10,
         replay_ratio: float | None = None,
     ) -> DistillationV2Report:
-        """Executes M4-02 3-source local distillation under ceiling-bounded Forced RLS."""
+        """Executes 3-source local distillation under ceiling-bounded Forced RLS."""
         if isinstance(specialization, CompiledSpecialization):
             compiled = specialization
         else:
@@ -434,7 +434,7 @@ class _QualityAndIOMixin:
         )
         if not zero_leakage_ok:
             raise RuntimeError(
-                f"Distillation v2 split leakage/collision detected for domain '{domain_id}'"
+                f"Distillation split leakage/collision detected for domain '{domain_id}'"
             )
 
         replay_ratio_actual = round(len(replay_items) / max(1, len(train_items)), 4)

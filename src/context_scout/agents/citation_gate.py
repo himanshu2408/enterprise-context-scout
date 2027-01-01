@@ -527,7 +527,7 @@ class DocumentCitationGate:
                 failed_citations.append((cit, prov_reason))
                 continue
 
-            # Homoglyph Spoofing Check (M4 Requirement 3)
+            # Homoglyph Spoofing Check (Zero-Tolerance Quote Verification)
             is_hg, hg_reason = detect_homoglyph_spoofing(cit.verbatim_quote)
             if is_hg:
                 reason = (

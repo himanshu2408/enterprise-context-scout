@@ -1,4 +1,4 @@
-"""Whole-document retrieval package: B1_deep_logit cascade + P5.7c token-routed hydration."""
+"""Whole-document retrieval package: 4-model logit cascade + token-routed hydration."""
 
 from context_scout.whole_doc.channels import (
     BM25sLexicalChannel,

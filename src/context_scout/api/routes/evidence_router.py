@@ -626,25 +626,17 @@ def route_evidence_query(
         target_domains=[domain_id],
         required_facets=[f.facet_query for f in query_plan.facets],
     )
-    _emit_stage_event(
-        push_stage_event,
-        1,
-        "Stage 1: Auth, Guardrail & Query Plan",
-        "completed",
-        f"Authorized '{domain_id}' under RLS ({len(principal.allowed_scopes)} scopes).",
-        s1_ms,
-        StageConfidence.from_score(
-            stage=1,
-            stage_name="Stage 1: Auth, Guardrail & Query Plan",
-            score=1.0 if principal.allowed_scopes else 0.65,
-            signals={
-                "rls_scopes_count": len(principal.allowed_scopes),
-                "facet_count": len(query_plan.facets),
-            },
-            summary=f"Authorized {len(principal.allowed_scopes)} scope(s).",
-        ),
-        s1_trace,
+    s1_conf = StageConfidence.from_score(
+        stage=1,
+        stage_name="Stage 1: Auth, Guardrail & Query Plan",
+        score=1.0 if principal.allowed_scopes else 0.65,
+        signals={
+            "rls_scopes_count": len(principal.allowed_scopes),
+            "facet_count": len(query_plan.facets),
+        },
+        summary=f"Authorized {len(principal.allowed_scopes)} scope(s).",
     )
+    llm_backend = _resolve_whole_doc_llm_backend(local_client, logger=logger)
 
     s2_t0 = time.perf_counter()
     from context_scout.config import ScoutSettings
@@ -698,8 +690,11 @@ def route_evidence_query(
             if pooled_ret is not None:
                 whole_doc_score = score_whole_doc_retrieval(effective_query, pooled_ret)
 
-        if (not whole_doc_domains) or (
-            domain_id == "federated_all" and whole_doc_score < CALIBRATED_RELEVANCE_FLOOR
+        offline_doc_fallback = llm_backend is None
+        if (
+            (not whole_doc_domains)
+            or (domain_id == "federated_all" and whole_doc_score < CALIBRATED_RELEVANCE_FLOOR)
+            or offline_doc_fallback
         ):
             all_reg_doms = (
                 sorted(load_registry_manifests(registry, principal).keys())
@@ -708,7 +703,7 @@ def route_evidence_query(
             )
             check_doms = (
                 [d for d in all_reg_doms if d not in whole_doc_domains]
-                if whole_doc_domains
+                if (whole_doc_domains and not offline_doc_fallback)
                 else all_reg_doms
             )
             for cdom in check_doms:
@@ -734,7 +729,7 @@ def route_evidence_query(
     )
     doc_chunks_pass = (
         (source_filter != "code")
-        and (not whole_doc_passes)
+        and ((not whole_doc_passes) or (llm_backend is None))
         and (doc_chunk_score >= CALIBRATED_RELEVANCE_FLOOR)
     )
     all_probes = [*code_probes, *whole_doc_probes]
@@ -769,25 +764,16 @@ def route_evidence_query(
         target_domains=target_domains,
         domain_probes=all_probes,
     )
-    _emit_stage_event(
-        push_stage_event,
-        2,
-        "Stage 2: Dual-Engine Hybrid Retrieval",
-        "completed",
-        f"Code={code_score:.3f}, whole-doc={whole_doc_score:.3f} ({docs_n} docs).",
-        s2_ms,
-        StageConfidence.from_score(
-            stage=2,
-            stage_name="Stage 2: Dual-Engine Hybrid Retrieval",
-            score=best_cal,
-            signals={
-                "code_score": code_score,
-                "whole_doc_score": whole_doc_score,
-                "docs_retrieved": docs_n,
-            },
-            summary=f"Code={code_score:.3f}, WholeDoc={whole_doc_score:.3f}.",
-        ),
-        s2_trace,
+    s2_conf = StageConfidence.from_score(
+        stage=2,
+        stage_name="Stage 2: Dual-Engine Hybrid Retrieval",
+        score=best_cal,
+        signals={
+            "code_score": code_score,
+            "whole_doc_score": whole_doc_score,
+            "docs_retrieved": docs_n,
+        },
+        summary=f"Code={code_score:.3f}, WholeDoc={whole_doc_score:.3f}.",
     )
 
     if doc_chunks_pass or (not whole_doc_domains and code_passes):
@@ -803,6 +789,30 @@ def route_evidence_query(
             [] if whole_doc_domains else None,
             "ast_hybrid",
         )
+
+    _emit_stage_event(
+        push_stage_event,
+        1,
+        "Stage 1: Auth, Guardrail & Query Plan",
+        "completed",
+        (
+            f"Authorized '{domain_id}' under PostgreSQL 17 RLS "
+            f"({len(principal.allowed_scopes)} scopes)."
+        ),
+        s1_ms,
+        s1_conf,
+        s1_trace,
+    )
+    _emit_stage_event(
+        push_stage_event,
+        2,
+        "Stage 2: Dual-Engine Hybrid Retrieval",
+        "completed",
+        f"Code={code_score:.3f}, whole-doc={whole_doc_score:.3f} ({docs_n} docs).",
+        s2_ms,
+        s2_conf,
+        s2_trace,
+    )
 
     primary_wd_dom = whole_doc_domains[0] if len(whole_doc_domains) == 1 else "federated_all"
     meta_base: dict[str, Any] = {
@@ -829,7 +839,7 @@ def route_evidence_query(
         "query_plan": query_plan,
         "trace_id": trace_id,
         "local_client": local_client,
-        "llm_backend": _resolve_whole_doc_llm_backend(local_client, logger=logger),
+        "llm_backend": llm_backend,
         "pooled_ret": pooled_ret,
         "doc_domain_lookup": doc_domain_lookup,
         "code_by_dom": code_by_dom,

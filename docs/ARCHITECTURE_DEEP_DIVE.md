@@ -1,24 +1,27 @@
-# System Architecture Deep Dive: Dual Retrieval Engines, 4-Stage Pipeline & Inference Topology
+# System Architecture Deep Dive: Evidence-Driven Routing, Dual Retrieval Engines & Inference Topology
 
-This document details the internal architecture of **Enterprise Context Scout**: the unified whole-document + AST discovery and verification pipeline, local Apple Silicon / GPU inference memory management, and the FastAPI SSE + Light/Dark React workbench.
+This document details the internal architecture of **Enterprise Context Scout**: evidence-driven post-retrieval routing (`src/context_scout/api/routes/evidence_router.py`), unified whole-document (`src/context_scout/whole_doc/`) + 14-grammar Tree-sitter/SCIP discovery and verification, local Apple Silicon / GPU inference memory management, and the FastAPI SSE + Light/Dark React workbench.
 
 ---
 
-## 1. End-to-End 4-Stage Pipeline & Optional Stage 5 Handoff
+## 1. End-to-End 4-Stage Pipeline, Evidence-Driven Router & Optional Stage 5 Handoff
 
 ```mermaid
 flowchart TD
     Req["User Query + Signed Bearer Session (API / CLI / MCP)"] --> S1["Stage 1: Auth, Guardrail & Query Plan"]
     S1 -->|"RBAC empty or injection"| Block["Abstain / Block ($0 paid tokens)"]
-    S1 -->|"Authorized QueryPlan"| S2["Stage 2: Unified Whole-Doc + AST Retrieval"]
-    S2 -->|"Code DomainPacks"| CodePath["Code Engine: Zoekt / pg_trgm + Tree-Sitter AST + 1-Hop Ranker"]
-    S2 -->|"Document DomainPacks"| DocPath["Doc Engine: whole_documents + 768d MRL + Adaptive bm25s / True-IDF PG17 BM25"]
-    CodePath --> S3["Stage 3: Local Synthesis & Facet Grounding"]
-    DocPath --> S3
+    S1 -->|"Authorized QueryPlan"| S2["Stage 2: Dual-Engine Retrieval (AST/Code + whole_documents/doc_chunks)"]
+    S2 -->|"source_filter != wiki"| CodePath["Code Engine: Zoekt / pg_trgm + 14 Tree-Sitter Grammars + SCIP + 1-Hop Ranker"]
+    S2 -->|"source_filter != code"| DocPath["Doc Engine: whole_documents + 768d MRL + Adaptive bm25s / True-IDF PG17 BM25"]
+    CodePath --> Router{"evidence_router.py: Calibrated Evidence >= 0.34?"}
+    DocPath --> Router
+    Router -->|"Code + Whole-Doc / Single-Pass Federated"| S3["Stage 3: Unified Local Synthesis & Facet Grounding"]
+    Router -->|"Code-Only or Doc-Only"| S3
+    Router -->|"Neither passes floor"| Abstain["InsufficientContextDiagnostic ($0 paid tokens)"]
     S3 -->|"Full-chunk / whole-doc evidence"| S4{"Stage 4: Pre-Flight Sufficiency & Claim Gate"}
     S4 -->|"Fail (retry 0 -> 1)"| Bounce["$0 Local Bounce-Back to Stage 3"]
     Bounce --> S3
-    S4 -->|"Fail after retries / below floor"| Abstain["InsufficientContextDiagnostic ($0 paid tokens)"]
+    S4 -->|"Fail after retries / below floor"| Abstain
     S4 -->|"Pass"| Ready["SSE context_pack_ready (ImplementationContextPack)"]
     Ready -->|"Optional Implementation Handoff (Zero Host RCE)"| S5["Stage 5: IDE / MCP Export or Opt-In Vertex AI Handoff (HITL Confirmation)"]
 ```
@@ -31,10 +34,10 @@ Every query emits structured `StageExecutionTrace` and `StageConfidence` objects
    - **Principal Binding:** Extracts `PrincipalContext` out-of-band (`user_id`, `role`, `allowed_scopes`, `max_session_paid_tokens`) and binds it to PostgreSQL 17 via `RLSConnectionManager` (`SET LOCAL app.principal_scopes`).
    - **Input Guardrail:** Screens the raw query through `PromptInjectionSanitizer` and `SecretRedactor` via `ShieldGemmaGuardrail.evaluate_deterministic_fallback()` (`src/context_scout/security/guardrails.py`). Note: local runtime executes deterministic regex/Unicode/secret rules (`used_fallback=True`) rather than live neural `ShieldGemma 2` weights; novel paraphrased injections rely on SQL `FORCE RLS` and `<untrusted_retrieved_data>` framing.
    - **Structured Query Planning:** Decomposes multi-part queries (`"top N"`, multi-entity comparisons, acronyms) into `query_type`, `core_subject`, `required_facets`, and candidate `target_domains`. Fails closed at `$0` if `allowed_scopes` is empty or an injection payload is detected.
-2. **Stage 2 — Multi-Domain Hybrid Retrieval & AST Closure (`Multi-Domain Hybrid Retrieval & AST Closure`):**
-   - When `domain_id="federated_all"`, probes all principal-authorized `DomainPack`s in PostgreSQL 17 and records per-domain `DomainProbeTrace` and per-hit `RetrievalHitTrace` telemetry (`cosine_similarity`, `bm25_score`, `trigram_score`, `calibrated_score`, `accepted`, `rejection_reason`).
-   - Drops boilerplate/license stubs and hits below `CALIBRATED_RELEVANCE_FLOOR` (`0.34` in `src/context_scout/agents/scout_workflow.py`).
-   - Expands code hits with 1-hop and 2-hop `ASTDependencyExpander` edges (`ast_one_hop_count`, `ast_two_hop_count`) and cross-service `CrossBoundaryContractLinker` edges.
+2. **Stage 2 — Evidence-Driven Dual-Engine Retrieval & Post-Retrieval Routing (`src/context_scout/api/routes/evidence_router.py`, `src/context_scout/whole_doc/`):**
+   - Eliminates pre-retrieval `domain_id` / `primary_truth_source` / `llm_backend is None` forks: unless restricted by `source_filter`, retrieves from BOTH AST/code (`code_files`/`ast_symbols`) AND `whole_documents`/`doc_chunks` hybrid retrieval across the target domain (or pooled across all authorized domains in a single pass when `domain_id="federated_all"`, eliminating serial per-domain LLM synthesis loops).
+   - Evaluates calibrated evidence scores against `CALIBRATED_RELEVANCE_FLOOR` (`0.34`): when both engines pass, synthesizes verified `VerbatimCodeSlice` blocks, `ConflictDetector` warnings, and `doc://` citations in ONE synthesis/verification pass; routes to code-only or whole-doc-only when only one passes; abstains fail-closed at `$0` (`InsufficientContextDiagnostic(paid_tokens_spent=0)`) when neither passes.
+   - Records per-domain `DomainProbeTrace` and per-hit `RetrievalHitTrace` telemetry (`cosine_similarity`, `bm25_score`, `trigram_score`, `calibrated_score`, `accepted`, `rejection_reason`), drops boilerplate/license stubs, and expands code hits with 1-hop and 2-hop `ASTDependencyExpander` edges (`ast_one_hop_count`, `ast_two_hop_count`) and cross-service `CrossBoundaryContractLinker` edges.
 3. **Stage 3 — Local Gemma-4 Synthesis & Facet Grounding (`Local Gemma-4 Synthesis & Facet Grounding`):**
    - Feeds **full retrieved chunks** (`verbatim_content`, not 1-sentence snippets) and byte-exact `VerbatimCodeSlice` blocks to local `google/gemma-4-26B-A4B-it` (`AdapterPool` hot-swaps a QLoRA adapter when `lora_enabled: true`, or runs base Gemma-4 when `lora_enabled: false`).
    - Scores cohesive per-facet grounding (`evaluate_facet_grounding`) and emits `sufficiency_verdict` (`"sufficient" | "partial" | "insufficient"`), `grounded_facets`, `total_facets`, and `missing_or_unverified_aspects`.
@@ -65,7 +68,7 @@ Each stage computes a `StageConfidence` (`confidence_score` in `[0.0, 1.0]`, `co
 ```mermaid
 flowchart LR
     Git["Git Repo + Working Tree"] --> Merkle["GitMerkleIndexer (<50ms Blob-SHA Diff)"]
-    Merkle -->|"Changed files only"| AST["ASTExtractor (tree-sitter: Py/TS/TSX/JS/C#/HCL; regex fallback: Go/RS/Java/SQL/YAML)"]
+    Merkle -->|"Changed files only"| AST["ASTExtractor (14/14 Real Tree-Sitter Grammars + SCIP)"]
     AST --> Linker["CrossBoundaryContractLinker (Routes, DTOs, SQL, CI/TF)"]
     AST --> PG["PostgreSQL 17 (code_files, ast_symbols, ast_edges)"]
     Linker --> PG
@@ -76,7 +79,8 @@ flowchart LR
 ```
 
 - **Git Blob-SHA Merkle Sync (`src/context_scout/ingestion/git_merkle_indexer.py`):** Compares `git ls-tree -r HEAD` blob SHAs against `code_files.git_blob_sha` and overlays uncommitted working-tree edits (`M`), untracked files (`??`), and deletions (`D`) via `git --no-optional-locks status --porcelain -unormal` in `<50 ms` (`~22 ms` warm in-memory, `~37.4 ms` live PG17). Supports `isolate_by_commit=True` using `git cat-file -p <commit>:<path>` for historical PR benchmarking without checkout collisions.
-- **Polyglot AST & Fallback Extraction (`src/context_scout/ast_engine/extractor.py` & `src/context_scout/plugins/`):** Extracts `function`, `class`, `method`, `interface`, and `type_alias` nodes plus directed edges (`CALLS`, `IMPORTS`, `USES_TYPE`, `INHERITS`, `TESTED_BY`). Full `tree-sitter` grammars (with fail-closed syntax-error diagnostics) cover **Python, TypeScript, TSX, JavaScript/JSX, C# (`tree-sitter-c-sharp`), and Terraform HCL (`tree-sitter-hcl`)**, while **Go, Rust, Java, SQL DDL/RLS, and CI/K8s YAML** currently use lightweight structural regex/block extractors (`low_confidence_fallback=True`).
+- **Polyglot AST & SCIP Extraction (`src/context_scout/ast_engine/extractor.py` & `src/context_scout/plugins/languages/`):** Extracts `function`, `class`, `method`, `interface`, and `type_alias` nodes plus directed edges (`CALLS`, `IMPORTS`, `USES_TYPE`, `INHERITS`, `TESTED_BY`). All **14/14 language plugins** (`Python`, `TypeScript/JS`, `React/Redux`, `Storybook`, `C#`, `Java/Spring`, `Kotlin`, `Go`, `Rust`, `SQL/dbt`, `Terraform/HCL`, `OpenAPI/AsyncAPI/GraphQL`, `Protobuf/gRPC`, `Templates/i18n`) run real `tree-sitter` grammars using per-thread `ThreadLocalParserState` (`threading.local()` `Parser` instances, `_active_tree`, and `last_parse_diagnostics` over shared immutable `Language` singletons) with unpruned fail-closed `inspect_tree_errors` syntax-error abstention, paired with `SCIPIndexPlugin` (`scip_ingestor.py`, `15` built-in plugins total).
+- **Symbol & 1-Hop Ranker (`src/context_scout/ast_engine/symbol_ranker.py`):** Computes enclosing-file-anchored exact definition IDF, asymptotic BM25 line-hit saturation, `resolve_dotted_module_paths`, and hub-bounded 1-hop propagation across both `graph1_phase_a_retrieval.py` and `code_repo_mcp.py`.
 - **Identifier Word Decomposition & Stemming:** Splits `camelCase` and `snake_case` identifiers into sub-tokens alongside morphological stem expansion so conceptual queries match compound symbol names without dense-vector smearing.
 - **1-Hop & 2-Hop `ASTDependencyExpander` (`src/context_scout/ast_engine/dependency_expander.py`):** Configured via `ContextCompletenessConfig` (`src/context_scout/ast_engine/models.py`):
   - `MAX_DIRECT_CALLERS_PER_SYMBOL = 8` diverse callers across distinct files.
@@ -132,10 +136,10 @@ flowchart LR
 
 ## 6. Whole-Document Hybrid Retrieval (`src/context_scout/whole_doc/`)
 
-- **Schema (`0036_v3_doc_documents_rls`..`0039_whole_documents_conc_idx`):** Generic `whole_documents` table (`tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS`, `allowed_scopes TEXT[]`, `body_fts` trigger, concurrent GIN/BTREE indexes) storing deterministically merged whole documents (`\n\n---\n\n` with `[COLLIDING UPSTREAM RECORD X OF Y]` banners on duplicate upstream `doc_id`s).
-- **Multi-Channel Pool & Planner Guard (`channels.py`, `pool.py`):** Fuses `DenseChunkChannel` (PG17 `halfvec` V1 768d using `COALESCE(x, x)` so PG17 selects the non-destructive `m=24, ef_construction=128` HNSW index, plus V2 1024d `m=24`) with `PGWholeDocLexicalChannel` (rare-term weighted `OR`, ordered before `LIMIT`) or the optional `[lexical-bm25]` `BM25sWholeDocChannel` gated fail-closed by SQL `FORCE RLS` `allowed_doc_ids`. Equal-weight RRF (`k=60`) and optional soft source-router boosting (`A5`, never hard-filters) build a 250-doc pool (`A0 R@100=83.20%`, `R@250=86.00%` on the 250-query parity set, `0.00 pp` delta vs exact numpy reference).
-- **4-Model Equal-Weight `LOGIT` Cascade (`rerank.py`):** Replaces saturated raw-probability averaging with parameter-free `logit(p) = log(clip(p, 1e-6, 1-1e-6)/(1-clip(p, 1e-6, 1-1e-6)))` across `Qwen3-Reranker-0.6B` + `BGE-M3` -> `Qwen3-Reranker-4B` -> `Qwen3-Reranker-8B`, coverage-tiered descending with deterministic index tie-breaking (eliminating alphabetical tail-sort bias).
-- **Quote-Grounded Verifier & Token-Routed Hydration (`verify.py`, `hydrate.py`, `packing.py`):** Pointwise `B3` verification enforces verbatim quote grounding and fail-closed abstention (`b3_relevant=None` on backend error never triggers false abstention). Token-routed packing sends single-doc queries to `single_15` (`nothink`), compact multi-doc (`<36k` raw tokens) to `compact_multi` (`<think>`), and heavy multi-doc (`>=36k`) to `heavy_54k` (`<=54,000` doc tokens, `nothink`, bracketed `[D#]` citation resolution) to avoid both `28k` body truncation and `84k` attention dilution.
+- **Schema (`0038_whole_documents_force_rls`–`0039_whole_documents_conc_idx`):** Generic `whole_documents` table (`30/30` PG17 `FORCE RLS` tables under `NOBYPASSRLS`, `tenant_id UUID NOT NULL`, `allowed_scopes TEXT[]`, `body_fts` trigger, concurrent GIN/BTREE indexes) storing deterministically merged whole documents (`\n\n---\n\n` with `[COLLIDING UPSTREAM RECORD X OF Y]` banners on duplicate upstream `doc_id`s).
+- **Multi-Channel Pool & Planner Guard (`channels.py`, `pool.py`):** Fuses `DenseChunkChannel` (PG17 `halfvec` 768d MRL default using `COALESCE(x, x)` so PG17 selects the non-destructive `m=24, ef_construction=128` HNSW index, plus optional 1024d `m=24`) with `PGWholeDocLexicalChannel` (rare-term weighted `OR`, ordered before `LIMIT`) or the optional `[lexical-bm25]` `BM25sLexicalChannel` (`<domains_dir>/<domain_id>/whole_doc_bm25s`, cached by `(index_dir, mtime_ns)`) gated fail-closed by SQL `FORCE RLS` `allowed_doc_ids`. Equal-weight RRF (`k=60`) and optional soft source-router boosting (`A5`, never hard-filters) build a 250-doc pool (`A0 R@100=83.20%`, `R@250=86.00%` on the 250-query parity set, `0.00 pp` delta vs exact numpy reference).
+- **4-Model Equal-Weight `LOGIT` Cascade (`rerank.py`):** Replaces saturated raw-probability averaging with parameter-free `logit(p) = log(clip(p, 1e-6, 1-1e-6)/(1-clip(p, 1e-6, 1-1e-6)))` across `Qwen3-Reranker-0.6B` + `BGE-M3` -> `Qwen3-Reranker-4B` -> `Qwen3-Reranker-8B` backed by a thread-safe bounded `OrderedDict` LRU (`16,384` cap), default `preserve_tail_after_k=25`, and optional `rrf_prior_weight`, eliminating alphabetical tail-sort bias.
+- **Quote-Grounded Verifier & Token-Routed Hydration (`verify.py`, `hydrate.py`, `packing.py`):** Pointwise verification (`MLXLLMBackend` via `get_process_mlx_cache()` + `GPUMutualExclusionLock`, or `OpenAICompatibleLLMBackend` / `LLMBackendSPI`) enforces verbatim quote grounding and fail-closed abstention (`b3_relevant=None` on backend error never triggers false abstention). `parse_synthesis_response` strips closed and unclosed `<think>` tags before `<answer>` extraction. Token-routed packing sends single-doc queries to `single_15` (`nothink`), compact multi-doc (`<36k` raw tokens) to `compact_multi` (`<think>`), and heavy multi-doc (`>=36k`) to `heavy_54k` (`<=54,000` doc tokens, `nothink`, bracketed `[D#]` citation resolution) to avoid both `28k` body truncation and `84k` attention dilution.
 
 ---
 

@@ -278,6 +278,18 @@ def test_evidence_router_mixed_code_only_doc_only_and_zero_spend_abstention(
         "context_scout.retrieval.embedder.get_embedding_provider",
         lambda **_kw: det_emb,
     )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_pkg.constants_and_state._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_gate._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_pkg.bound_graph_repo._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
 
     tenant_id = uuid.uuid4()
     sfx = uuid.uuid4().hex[:8]
@@ -1042,6 +1054,18 @@ def test_federated_all_multi_domain_code_slices_preserve_both_domains_past_prefl
         "context_scout.retrieval.embedder.get_embedding_provider",
         lambda **_kw: det_emb,
     )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_pkg.constants_and_state._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_gate._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_pkg.bound_graph_repo._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
 
     tenant_id = uuid.uuid4()
     sfx = uuid.uuid4().hex[:8]
@@ -1199,3 +1223,173 @@ def test_federated_all_multi_domain_code_slices_preserve_both_domains_past_prefl
             query_mgr.close()
     finally:
         _cleanup_tenant_domains(settings, tenant_id, [code_dom_a, code_dom_b, doc_dom])
+
+
+@pytest.mark.postgres
+def test_ecs318_stage1_rls_details_and_offline_doc_chunks_vs_no_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-318: Stage 1 SSE mentions PostgreSQL 17 RLS; offline wiki uses doc_chunks if present."""
+    from context_scout.agents.scout_workflow import ScoutWorkflow
+    from context_scout.schemas.contracts import (
+        ImplementationContextPack,
+        InsufficientContextDiagnostic,
+    )
+
+    settings = _pg_settings()
+    det_emb = _DeterministicTestEmbedder()
+    monkeypatch.setenv("SCOUT_STORAGE_BACKEND", "postgres")
+    monkeypatch.setenv("SCOUT_DB_APP_URL", settings.db_app_url)
+    monkeypatch.setattr(
+        "context_scout.whole_doc.live_service.get_embedding_provider",
+        lambda **_kw: det_emb,
+    )
+    monkeypatch.setattr(
+        "context_scout.retrieval.embedder.get_embedding_provider",
+        lambda **_kw: det_emb,
+    )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_pkg.constants_and_state._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_gate._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
+    monkeypatch.setattr(
+        "context_scout.agents.preflight_pkg.bound_graph_repo._embed_query_for_hybrid_rrf",
+        det_emb.embed_text,
+    )
+
+    tenant_id = uuid.uuid4()
+    sfx = uuid.uuid4().hex[:8]
+    chunks_dom = f"ecs318_chunks_{sfx}"
+    no_chunks_dom = f"ecs318_nochunks_{sfx}"
+    scopes = ["public_docs"]
+    quote = "PostgreSQL 17 FORCE ROW LEVEL SECURITY isolates tenant knowledge."
+
+    ing_principal = PrincipalContext(
+        user_id="test_ecs318_seeder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=[*scopes, "system:connector_ingest"],
+        tenant_id=tenant_id,
+    )
+    query_principal = PrincipalContext(
+        user_id="test_ecs318_user",
+        role=RoleType.DOMAIN_RESEARCHER,
+        allowed_scopes=scopes,
+        tenant_id=tenant_id,
+    )
+    ing_mgr = RLSConnectionManager(
+        settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION
+    )
+    pg_repo = PostgresRLSRepository()
+
+    try:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            for dom_id in (chunks_dom, no_chunks_dom):
+                _seed_domain_manifest(
+                    conn,
+                    pg_repo,
+                    domain_id=dom_id,
+                    scopes=scopes,
+                    primary_truth_source="document",
+                    modalities=["document"],
+                )
+                _insert_whole_doc(
+                    conn,
+                    tenant_id=tenant_id,
+                    domain_id=dom_id,
+                    doc_id="rls_spec",
+                    title="RLS Isolation Spec",
+                    content=f"# Isolation\n\n{quote}\n",
+                    scopes=scopes,
+                    source_type="confluence",
+                )
+            # Only chunks_dom has doc_chunks; no_chunks_dom has 0 doc_chunks (--no-chunks)
+            pg_repo.insert_doc_chunk(
+                conn,
+                DocChunkRecord(
+                    chunk_id=uuid.uuid4(),
+                    tenant_id=tenant_id,
+                    domain_id=chunks_dom,
+                    doc_id="rls_spec",
+                    doc_title="RLS Isolation Spec",
+                    source_uri=f"doc://{chunks_dom}/rls_spec",
+                    market_scope=DocumentScope.ENTERPRISE_DOC,
+                    authority_weight=1.0,
+                    section_heading="Isolation",
+                    contextual_header="RLS Isolation Spec",
+                    verbatim_content=quote,
+                    published_date=None,
+                    metadata_json={},
+                    allowed_scopes=scopes,
+                    embedding=det_emb.embed_text(quote),
+                    embedding_space_id="qwen3-embedding-0.6b-768",
+                    source_type="confluence",
+                ),
+            )
+        ing_mgr.close()
+
+        query_mgr = RLSConnectionManager(
+            settings.db_app_url, use_pool=False, pool_role=PoolRole.QUERY
+        )
+        adapter = PostgresScoutGraphAdapter(query_mgr, settings)
+        reg = DomainRegistry(Path("domains"), connection_manager=query_mgr)
+        reg.load_all(principal=query_principal)
+        offline_client = LocalGemmaClient(offline_mode=True)
+
+        try:
+            stage_events: list[dict[str, Any]] = []
+            res_chunks, _ = evidence_router.route_evidence_query(
+                repo=adapter,
+                principal=query_principal,
+                domain_id=chunks_dom,
+                query="PostgreSQL 17 FORCE ROW LEVEL SECURITY tenant knowledge",
+                trace_id="trace_ecs318_chunks",
+                source_filter="wiki",
+                local_client=offline_client,
+                registry=reg,
+                push_stage_event=stage_events.append,
+                workflow_factory=lambda: ScoutWorkflow(
+                    registry=reg,
+                    repo=adapter,
+                    local_client=offline_client,
+                ),
+            )
+            s1_events = [
+                ev
+                for ev in stage_events
+                if ev.get("event_type") == "stage_update" and int(ev.get("stage") or 0) == 1
+            ]
+            assert s1_events, "Expected Stage 1 SSE event"
+            assert "PostgreSQL 17 RLS" in str(s1_events[0].get("details") or "")
+            assert isinstance(res_chunks, ImplementationContextPack), (
+                f"Expected ImplementationContextPack on offline doc_chunks-backed domain, "
+                f"got {type(res_chunks).__name__}: {getattr(res_chunks, 'reason', '')}"
+            )
+
+            no_chunks_events: list[dict[str, Any]] = []
+            res_no_chunks, _ = evidence_router.route_evidence_query(
+                repo=adapter,
+                principal=query_principal,
+                domain_id=no_chunks_dom,
+                query="PostgreSQL 17 FORCE ROW LEVEL SECURITY tenant knowledge",
+                trace_id="trace_ecs318_nochunks",
+                source_filter="wiki",
+                local_client=offline_client,
+                registry=reg,
+                push_stage_event=no_chunks_events.append,
+                workflow_factory=lambda: ScoutWorkflow(
+                    registry=reg,
+                    repo=adapter,
+                    local_client=offline_client,
+                ),
+            )
+            assert isinstance(res_no_chunks, InsufficientContextDiagnostic)
+            assert res_no_chunks.is_abstention is True
+            assert res_no_chunks.paid_tokens_spent == 0
+        finally:
+            query_mgr.close()
+    finally:
+        _cleanup_tenant_domains(settings, tenant_id, [chunks_dom, no_chunks_dom])

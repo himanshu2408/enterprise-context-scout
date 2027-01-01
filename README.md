@@ -25,7 +25,7 @@ The default `.env.example` pairs **`SCOUT_EMBEDDING_MODEL_ID=Qwen/Qwen3-Embeddin
 # 1. Install dependencies and copy default local configuration
 uv sync --extra dev --extra lexical-bm25 && npm --prefix web-ui ci && cp .env.example .env
 
-# 2. Start PostgreSQL 17 (:54329), apply Alembic 0001–0037, and seed 4 demo corpora
+# 2. Start PostgreSQL 17 (:54329), apply Alembic 0001–0039, and seed 4 demo corpora
 docker compose up -d postgres && uv run context-scout init
 
 # 3. Start the FastAPI + Stateless Streamable HTTP MCP server (:8080)
@@ -40,7 +40,7 @@ uv run uvicorn context_scout.api.main:app --env-file .env --host 127.0.0.1 --por
 ## 5-Command CLI (`context-scout`)
 
 ```bash
-uv run context-scout init                                                         # Hardware check + Alembic 0001–0037 + seed demo
+uv run context-scout init                                                         # Hardware check + Alembic 0001–0039 + seed demo
 uv run context-scout index docs ./examples/sample_corpora/data_engineering --domain my_docs
 uv run context-scout index repo --domain-id my_service --kind code --source-dir /path/to/repo --sync
 uv run context-scout query --domain-id code_architecture_scout --prompt "How is FORCE RLS enforced?"
@@ -96,14 +96,14 @@ curl -sf -X POST http://127.0.0.1:8080/api/v1/scout/query \
 
 | Benchmark | Headline Result | Scope & Disclosure | Details |
 | :--- | :--- | :--- | :--- |
-| **`EnterpriseRAG-Bench`** | **`True-Tail v2` `500q`: `79.40%` raw / `77.59%` adj** (`+2.41 pp`, `57W/33L/410T`, `95% CI [+0.09, +4.80] pp`, `p_non_pos=0.0196`, `Test-350`: `80.50%` / `78.69%`, `0/500` parse errors) vs. `v1.2.0` `P57c`: `76.99%` / `75.18%` | `511,962` docs, `public-500` **NOT blind**; `B1[:25]+B0_tail[25:100]` (`228` reused + `272` GPU), `+/- 3.54 pp` LOSO RMSE | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
+| **`EnterpriseRAG-Bench`** | **`True-Tail Hybrid` `500q`: `79.40%` raw / `77.59%` adj** (`+2.41 pp`, `57W/33L/410T`, `95% CI [+0.09, +4.80] pp`, `p_non_pos=0.0196`, `Test-350`: `80.50%` / `78.69%`, `0/500` parse errors) vs. `v1.2.0` `Dense-27B Token-Routed`: `76.99%` / `75.18%` | `511,962` docs, `public-500` **NOT blind**; `B1[:25]+B0_tail[25:100]` (`228` reused + `272` GPU), `+/- 3.54 pp` LOSO RMSE | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
 | **`SWE-bench Verified`** | File `R@5 = 70.33%`, `R@10 = 80.17%`, `MRR = 0.5805`; **AST Func `R@5 = 38.79%` (`+9.55 pp`), `R@10 = 44.51%` (`+7.51 pp`), `any@10 = 53.1%` (`51/96`), `MRR = 0.3484` (`+51.9%` rel)** | `100q`, `$0` zero-LLM local Zoekt + Tree-Sitter AST + 1-hop graph | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
 | **`BRIGHT`** | **`biology = 23.39`** (`+3.24`), **`stackoverflow = 22.05`** (`+2.53`, pre-rerank RRF `24.82`), **`leetcode = 36.44`** (`+0.50`) | `362q` official splits, unified `768d` MRL + adaptive `robertson` `bm25s` + neutral `0.6B+4B` cascade | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
 | **`FRAMES-100`** | **`nDCG@10 = 90.71`**, `R@10 = 91.06%`, `R@25 = 93.13%`, `R@100 = 97.50%`, `all@25 = 84/100`, `MRR = 0.9758` | `2,521`-doc pre-`2024-09-19` snap, `768d` MRL `2m_t25` | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
 | **`MultiHopRAG` (`MH-160`)** | **`nDCG@10 = 76.88`**, `R@10 = 83.89%`, `R@20 = 97.15%`, `R@100 = 99.58%`, `all@25 = 112/120`, `MRR = 0.8740` | `120` gold / `609` docs, `768d` MRL `2m_t25` (PG17 `:54330` BM25 `R@10 = 76.39%`, `0` ACL leaks) | [`v1_3_0_unified_eval.md`](reports/benchmarks/v1_3_0_unified_eval.md) |
-| **Security & Zero-Skip Gates** | **`30/30`** PG17 `FORCE RLS`; **`21/21`** OWASP `ASI01–ASI10`; **`0`** fixable `HIGH`/`CRITICAL` CVEs; **`1,483`** `pytest` (`0` skipped); **`87/87`** `vitest` | `HEAD` Alembic `0001–0037`; Debian 13 distroless images (`< 2.0 GiB`) | [`v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) |
+| **Security & Zero-Skip Gates** | **`30/30`** PG17 `FORCE RLS`; **`21/21`** OWASP `ASI01–ASI10`; **`0`** fixable `HIGH`/`CRITICAL` CVEs; `138` `pytest` / `12` `vitest` zero-skip suites | `HEAD` Alembic `0001–0039` (`whole_documents`); Debian 13 distroless images (`< 2.0 GiB`) | [`v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) |
 
-Full methodology, SHA-256 manifests, and 5 engineering failure-mode lessons (including `U2_gap54k` `NO-GO`) live in **[`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md)** and **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)**.
+Full methodology, SHA-256 manifests, and 5 engineering failure-mode lessons (including `2-Stage 54k Map-Reduce Ablation` `NO-GO`) live in **[`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md)** and **[`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md)**.
 
 ---
 
@@ -121,7 +121,8 @@ flowchart LR
   Gate -->|"Missing or stale evidence"| Abstain["Abstain ($0.00 Cloud API Spend)"]
 ```
 
-- **Database Kernel Security:** Every table (`30/30`) enforces `tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS` (`0001`–`0037`).
+- **Database Kernel Security:** Every table (`30/30`, including `whole_documents`) enforces `tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS` (`0001`–`0039`).
+- **Evidence-Driven Post-Retrieval Routing:** `evidence_router.py` retrieves across both AST/code and `whole_doc/` (`whole_documents` + `[lexical-bm25]`) before routing post-retrieval above `CALIBRATED_RELEVANCE_FLOOR` (`0.34`) in a single pass.
 - **Fail-Closed Grounding:** Exact Unicode NFKC normalized substring quote checks (`claim_verifier.py`), byte-exact AST code slicing (`git_commit_sha` + `git_blob_sha`), and `$0.00` abstention on weak or missing evidence.
 - **No Vendor Lock-In:** Default zero-key `Qwen/Qwen3-Embedding-0.6B` (`768d` MRL), optional `google/embeddinggemma-2` & `gemma-4-*`, plus governed BYO open-weights (`Qwen3`, `Mistral`/`Devstral`, `DeepSeek`, `Llama 4`, `Phi-4`, `IBM Granite`, `BAAI/bge-m3`).
 
@@ -136,15 +137,15 @@ flowchart LR
 
 | Document | Contents |
 | :--- | :--- |
-| [`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md) | System blueprint, 30-table PG17 schema (`0001`–`0037`), and deployment topology |
-| [`docs/ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md) | Unified whole-doc + AST pipeline, Light/Dark UI, and inference topology |
+| [`ARCHITECTURE_BLUEPRINT.md`](ARCHITECTURE_BLUEPRINT.md) | System blueprint, 30-table PG17 schema (`0001`–`0039`), and deployment topology |
+| [`docs/ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md) | Evidence-driven post-retrieval router, `whole_doc/` + 14 Tree-sitter grammars + SCIP, Light/Dark UI |
 | [`docs/BENCHMARKS_AND_ENGINEERING_LOG.md`](docs/BENCHMARKS_AND_ENGINEERING_LOG.md) | Unified `v1.3.0` benchmark matrix and 5 engineering failure-mode lessons |
 | [`docs/CUSTOM_DOMAINS_AND_TRAINING.md`](docs/CUSTOM_DOMAINS_AND_TRAINING.md) | Custom domain manifests, `index docs`/`repo`, distillation, and `rsLoRA` training |
 | [`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md) | `FORCE RLS`, OWASP `ASI01`–`ASI10`, purge SLA, and threat model |
 | [`docs/ROADMAP_AND_KNOWN_LIMITS.md`](docs/ROADMAP_AND_KNOWN_LIMITS.md) | Concise product scope, operational limits, and roadmap |
 | [`docs/ABSTENTION_AND_CLAIM_VERIFICATION.md`](docs/ABSTENTION_AND_CLAIM_VERIFICATION.md) | Deterministic abstention, 6-check Pre-Flight gate, and exact claim verification |
 | [`docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md`](docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md) | Authoring custom source connectors and AST language plugins |
-| [`TEST_INFRA.md`](TEST_INFRA.md) | Dual-track test infrastructure (`133` `pytest` modules, `11` `vitest` files) |
+| [`TEST_INFRA.md`](TEST_INFRA.md) | Dual-track test infrastructure (`138` `pytest` modules, `12` `vitest` files) |
 | [`SECURITY.md`](SECURITY.md) | Supported versions and vulnerability reporting policy |
 
 ## License

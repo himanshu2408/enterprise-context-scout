@@ -229,6 +229,7 @@ def test_whole_doc_domain_id_path_traversal_rejected(tmp_path: Path) -> None:
         mgr.close()
 
 
+@pytest.mark.postgres
 def test_whole_doc_ingest_rls_isolation_api_and_mcp_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

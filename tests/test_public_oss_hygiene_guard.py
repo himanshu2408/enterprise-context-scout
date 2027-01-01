@@ -89,7 +89,82 @@ _KEY_SCAN_EXEMPT_FILES: frozenset[str] = frozenset(
     }
 )
 _BINARY_SUFFIXES: frozenset[str] = frozenset(
-    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".pdf", ".parquet"}
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".woff",
+        ".woff2",
+        ".pdf",
+        ".parquet",
+        ".safetensors",
+    }
+)
+
+_SCAFFOLDING_SCAN_ROOT_FILES: frozenset[str] = frozenset(
+    {
+        "Makefile",
+        "pyproject.toml",
+        "README.md",
+        "ARCHITECTURE_BLUEPRINT.md",
+        "TEST_INFRA.md",
+    }
+)
+_SCAFFOLDING_SCAN_PREFIXES: tuple[str, ...] = (
+    "src/",
+    "sql/",
+    "deploy/",
+    ".github/",
+    "web-ui/",
+    "scripts/",
+    "domains/",
+    "docs/",
+)
+_HISTORICAL_MIGRATION_RE = re.compile(
+    r"^src/context_scout/db/migrations/versions/00(?:0[1-9]|[12][0-9]|3[0-8])_"
+)
+_SCAFFOLDING_EXACT_TOKENS: tuple[str, ...] = (
+    "retrieval" + "_v3",
+    "retrieval" + "-v3",
+    "doc_documents" + "_v3",
+    "v3_" + "bm25s",
+    "v3" + "://",
+    "scout_v3_" + "bridge",
+    "polyglot_unseen_" + "v2",
+    "M4_" + "DESIGN",
+    "v3_" + "route",
+    "v3_" + "channels",
+    "v3_" + "docs_retrieved",
+    "v3_" + "whole_doc",
+    "v3_" + "documents_count",
+)
+_SCAFFOLDING_P57_U2_RE = re.compile(
+    r"(?:\b"
+    + r"P5\.?7[bc]?"
+    + r"\b|"
+    + r"U2_"
+    + r"gap54k|"
+    + r"U2_"
+    + r"r2|\b"
+    + r"u2b\b|\b"
+    + r"u2c\b)",
+    re.IGNORECASE,
+)
+_SCAFFOLDING_P57C_PREFIX_RE = re.compile(r"P57c" + r"_")
+_SCAFFOLDING_MODE_RE = re.compile(r"\bmode\s*=\s*[\"']" + r"v[23]" + r"[\"']")
+_SCAFFOLDING_ITER_TAG_RE = re.compile(r"\b(?:" + "|".join(("C4", "C5", "M4", "U2")) + r")\b")
+_UUID_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
+_HEX_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]{10,}\b")
+_LEGITIMATE_EXEMPTIONS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b" + r"C4\s+plants\b", re.IGNORECASE),
+    re.compile(r"DeepSeek-" + r"V3", re.IGNORECASE),
+    re.compile(r"BAAI/bge-reranker-" + r"v2-m3", re.IGNORECASE),
+    re.compile(r"googleapis\.com/oauth2/" + r"v3/certs", re.IGNORECASE),
+    re.compile(r"Apache\s+Iceberg\s+" + r"v2(?:/" + r"v3)?", re.IGNORECASE),
+    re.compile(r"Pydantic\s+" + r"v2", re.IGNORECASE),
 )
 
 
@@ -152,12 +227,66 @@ def test_no_quarantined_scratch_dirs_tracked() -> None:
         ".learn" + "ing/",
         "colab/",
         "lab/",
-        "docs/v3/",
-        "scripts/v3/",
+        "docs/" + "v3/",
+        "scripts/" + "v3/",
     )
     leaked = [
         rel
         for rel in _tracked_files()
-        if rel.startswith(forbidden_prefixes) or rel.startswith("tests/test_v3_")
+        if rel.startswith(forbidden_prefixes) or rel.startswith("tests/test_" + "v3_")
     ]
-    assert not leaked, f"Quarantined V3 scratch paths still tracked: {leaked}"
+    assert not leaked, f"Quarantined internal scratch paths still tracked: {leaked}"
+
+
+def _is_scaffolding_scan_target(rel: str, p: Path) -> bool:
+    if rel in _SELF_SKIP_FILES or _HISTORICAL_MIGRATION_RE.match(rel):
+        return False
+    if p.suffix.lower() == ".jsonl" or p.suffix.lower() in _BINARY_SUFFIXES:
+        return False
+    if rel in _SCAFFOLDING_SCAN_ROOT_FILES or rel.startswith(_SCAFFOLDING_SCAN_PREFIXES):
+        return True
+    return rel.startswith("reports/") and p.suffix.lower() == ".md"
+
+
+def _strip_exempt_iteration_contexts(text: str) -> str:
+    cleaned = _UUID_TOKEN_RE.sub(" ", text)
+    cleaned = _HEX_TOKEN_RE.sub(" ", cleaned)
+    for pat in _LEGITIMATE_EXEMPTIONS:
+        cleaned = pat.sub(" ", cleaned)
+    return cleaned
+
+
+def test_no_iteration_scaffolding_labels() -> None:
+    """Permanent CI guard forbidding legacy iteration scaffolding labels across code and docs."""
+    violations: list[str] = []
+    for rel in _tracked_files():
+        p = REPO_ROOT / rel
+        if not _is_scaffolding_scan_target(rel, p):
+            continue
+        rel_low = rel.lower()
+        for tok in _SCAFFOLDING_EXACT_TOKENS:
+            if tok.lower() in rel_low:
+                violations.append(f"{rel}: forbidden iteration scaffolding path token '{tok}'")
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        low = text.lower()
+        for tok in _SCAFFOLDING_EXACT_TOKENS:
+            if tok.lower() in low:
+                violations.append(f"{rel}: forbidden iteration scaffolding token '{tok}'")
+        for m in _SCAFFOLDING_P57_U2_RE.finditer(text):
+            violations.append(f"{rel}: forbidden iteration tag '{m.group(0)}'")
+        for m in _SCAFFOLDING_P57C_PREFIX_RE.finditer(text):
+            violations.append(f"{rel}: forbidden iteration tag '{m.group(0)}'")
+        for m in _SCAFFOLDING_MODE_RE.finditer(text):
+            violations.append(f"{rel}: forbidden legacy mode flag '{m.group(0)}'")
+        scrubbed = _strip_exempt_iteration_contexts(text)
+        for m in _SCAFFOLDING_ITER_TAG_RE.finditer(scrubbed):
+            violations.append(f"{rel}: forbidden iteration tag '{m.group(0)}'")
+
+    assert not violations, "Iteration scaffolding hygiene violations:\n" + "\n".join(
+        violations[:50]
+    )

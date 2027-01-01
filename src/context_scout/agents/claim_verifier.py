@@ -1,4 +1,4 @@
-"""Exact Unicode NFKC Normalized-Substring Claim Verifier (Milestone 4, F21).
+"""Exact Unicode NFKC Normalized-Substring Claim Verifier.
 
 Production claim and quote verification engine implementing:
 1. Zero tolerance exact Unicode NFKC-normalized substring matching (no SequenceMatcher).
@@ -222,7 +222,7 @@ class ClaimVerificationResult:
 
 
 class ClaimVerifier:
-    """Exact Unicode NFKC normalized-substring claim verification engine (M4, F21).
+    """Exact Unicode NFKC normalized-substring claim verification engine.
 
     Enforces:
     1. Zero tolerance exact Unicode NFKC-normalized substring matching (SequenceMatcher removed).
