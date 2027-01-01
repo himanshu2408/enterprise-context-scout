@@ -145,10 +145,6 @@ class DomainDetail(BaseModel):
     doc_chunks_count: int = 0
     doc_documents_count: int = 0
     documents_count: int = 0
-    v3_documents_count: int = Field(
-        default=0,
-        description="Deprecated alias for doc_documents_count (retained for one release cycle).",
-    )
     code_files_count: int = 0
     ast_symbols_count: int = 0
     manifest: DomainPackManifest
@@ -304,9 +300,9 @@ class SSEContextPackReadyEvent(BaseModel):
     pack: ImplementationContextPack | None = None
     token_savings: ScoutTokenSavingsBreakdown
     stage_traces: list[StageExecutionTrace] = Field(default_factory=list)
-    v3_route: str | None = None
-    v3_channels: list[str] = Field(default_factory=list)
-    v3_docs_retrieved: int = 0
+    packing_route: str | None = None
+    retrieval_channels: list[str] = Field(default_factory=list)
+    whole_docs_retrieved: int = 0
     timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 

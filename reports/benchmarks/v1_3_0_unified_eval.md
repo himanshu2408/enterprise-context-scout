@@ -26,9 +26,9 @@
    - Per-file diversity damping past top-2 symbols per file (`max_per_file_undamped=2`, decay `1 / (1 + 0.85 * excess^1.35)`).
    - Generic dotted-module → file-path resolution (`resolve_dotted_module_paths`).
 3. **Additional `SEV-1` cleanups closed with regression tests:**
-   - `src/context_scout/retrieval_v3/live_service.py` (`_resolve_bm25s_dir`): rejects NUL bytes and symlinked `doc_ids.json` on `override`.
+   - `src/context_scout/whole_doc/live_service.py` (`_resolve_bm25s_dir`): rejects NUL bytes and symlinked `doc_ids.json` on `override`.
    - `tests/test_pr_b_quorum_fts_and_mlx_qwen_reranker.py`: clears `SCOUT_RERANKER_{MODEL_ID,PROVIDER,ENDPOINT_URL}` via `monkeypatch.delenv`.
-   - `scripts/ci_pytest_shard.py`: registered `tests/test_u2_ast_error_and_symbol_ranker.py`.
+   - `scripts/ci_pytest_shard.py`: registered `tests/test_ast_error_and_symbol_ranker.py`.
 
 ### 1.2 `SWE-bench Verified` Localization (`100q`, `seed=42`, `$0` Local)
 
@@ -70,7 +70,7 @@ Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`:
 *(Note: `BRIGHT leetcode` `36.44` exceeds `arXiv:2407.12883` Table 2 BM25 `24.4`, Qwen `7B` `25.5`, GritLM `7B` `29.9`, and Voyage `30.6`. On `BRIGHT stackoverflow`, neutral reranking improved `C4` post-rerank `+2.53` [`19.52 → 22.05`], though pre-rerank hybrid RRF remained higher [`24.82`], showing reranking still carries a mild penalty on Q&A-style queries.)*
 
 ### 2.3 `ERB Pilot-100` (`n=100`, public-500 subset, NOT blind) — Fix A + Fix B vs. `P57c`
-- **Root-cause bug caught & fixed in local worker before Pilot-100:** Passing `chat_template_kwargs={"enable_thinking": False}` to `transformers`'s `tok.apply_chat_template(...)` was silently ignored via `**kwargs` (production `src/context_scout/retrieval_v3/verify.py:211` and `official_bench_exporter.py:614` were already passing `enable_thinking=False` directly). Added a fail-closed assertion (`"</think>" in rendered`) on Qwen tokenizers.
+- **Root-cause bug caught & fixed in local worker before Pilot-100:** Passing `chat_template_kwargs={"enable_thinking": False}` to `transformers`'s `tok.apply_chat_template(...)` was silently ignored via `**kwargs` (production `src/context_scout/whole_doc/verify.py:211` and `official_bench_exporter.py:614` were already passing `enable_thinking=False` directly). Added a fail-closed assertion (`"</think>" in rendered`) on Qwen tokenizers.
 - **5-query smoke check (`smoke5_v2`, `Gemma-4-26B` `onyx_2stage` judge):** **`51.07%`** vs. `P57c` `38.57%` (`+12.50 pp`; `qst_0445` `heavy_54k`: `0.0% → 62.5%`).
 - **Paired `ERB Pilot-100` (`n=100`, `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` `onyx_2stage`, `10,000` bootstrap resamples):**
   - `parse_ok = 99/100`; routes: `single_no_think = 64`, `light_md_think = 5`, `heavy_54k = 31`
@@ -80,14 +80,14 @@ Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`:
   - **Decision:** Reversed the `C5` regression (`-10.96 → +1.33 pp` swing) with positive point estimate, though CI crosses `0` at `n=100`. Followed by the full `500/500` `True-Tail v2` evaluation below (Section 2.4).
 
 ### 2.4 Full `ERB-500 True-Tail v2` (`n=500`, `public-500`, NOT blind) vs. `P57c` Baseline
-- **Setup:** `NVIDIA A100-SXM4-80GB` (`85.1 GB` VRAM), `B1_deep_logit[:25] + B0_views_tail[25:100]` true `preserve_tail_after_k=25` pool (`erb_true_tail_500q.jsonl.gz`), full production hydration (`select_round2_nondestructive`), and `force_close_evidence`/`force_close_think` recovery (`src/context_scout/retrieval_v3/packing.py`). Combines **`228` bit-identical reused `P57c` `single_15` rows** + **`272` freshly executed `True-Tail v2` GPU rows** on the same reader (`Qwen/Qwen3.8-27B-FP8`) and frozen judge (`Qwen/Qwen3.5-35B-A3B-GPTQ-Int4`, `onyx_2stage`, `+1.81 pp` bias, `+/- 3.54 pp` LOSO RMSE).
+- **Setup:** `NVIDIA A100-SXM4-80GB` (`85.1 GB` VRAM), `B1_deep_logit[:25] + B0_views_tail[25:100]` true `preserve_tail_after_k=25` pool (`erb_true_tail_500q.jsonl.gz`), full production hydration (`select_round2_nondestructive`), and `force_close_evidence`/`force_close_think` recovery (`src/context_scout/whole_doc/packing.py`). Combines **`228` bit-identical reused `P57c` `single_15` rows** + **`272` freshly executed `True-Tail v2` GPU rows** on the same reader (`Qwen/Qwen3.8-27B-FP8`) and frozen judge (`Qwen/Qwen3.5-35B-A3B-GPTQ-Int4`, `onyx_2stage`, `+1.81 pp` bias, `+/- 3.54 pp` LOSO RMSE).
 - **Headline Scores (`n=500`, `10,000` paired bootstrap resamples):**
   - **All-500 (`n=500`):** **`79.40%` raw** (`79.3997%`, `#22/51`) / **`77.59%` bias-adjusted** (`77.5897%`, `#23/51`; `+/- 3.54 pp` LOSO RMSE interval `[74.05%, 81.13%]`, `#27/51` to `#18/51`) vs. `v1.2.0` `P57c` `76.99%` raw / `75.18%` adj (**`+2.41 pp`, `95% CI [+0.09, +4.80] pp`, `57W / 33L / 410T`, `p_non_pos = 0.0196`**). Also `+1.17 pp` over interim `Selective-R2` (`78.23%` / `76.42%`, `95% CI [-1.50, +3.78] pp`, `59W / 54L / 387T`, `p_non_pos = 0.1926`).
   - `correctness = 83.40%` (vs `81.80%`), `completeness = 86.20%` (vs `84.53%`), `micro_cited_recall = 79.89%` (`592/741`), `macro_cited_recall = 87.80%` (`n=470`), `mean_cited = 3.07`, `R1 = 91.32% -> R2 = 91.41%`.
   - **`Test-350` subset (`n=350`, public, not blind):** **`80.50%` raw / `78.69%` adj** (vs `P57c` `77.23%` / `75.42%`, **`+3.27 pp`**; `corr = 84.57%`, `comp = 87.44%`, `micro = 79.61%` [`410/515`], `macro = 87.94%` [`n=329`], `mean_cited = 3.16`, `R1 = 91.25% -> R2 = 91.33%`).
   - **`Dev-150` subset (`n=150`):** `76.84%` raw / `75.03%` adj (vs `P57c` `76.44%`, `+0.40 pp`; `corr = 80.67%`, `comp = 83.31%`, `micro = 80.53%` [`182/226`], `macro = 87.48%` [`n=141`], `mean_cited = 2.87`, `R1 = 91.50% -> R2 = 91.58%`).
   - **Parse errors & recovery (`parse_errors = 0/500`, `empty_answers = 0/500`):** `none = 493`, `force_close_evidence = 5`, `force_close_think = 2`.
-  - **Independent audit note — `7/500` `<think>` XML-tag leaks:** Seven `light_md_think` rows (`qst_0060`, `qst_0072`, `qst_0160`, `qst_0253`, `qst_0325`, `qst_0326`, `qst_0332`) contained `<evidence>...</evidence>` and `<answer>` tags leaked from `<think>` reasoning prose (`4` also contain `</think>`) because `parse_synthesis_response` did not skip past `</think>` before regex-matching `<answer>`. Fixed in `src/context_scout/retrieval_v3/packing.py` with a permanent regression test; the frozen exported JSONL retains exact judged parity (`sha256=497de7d5...`).
+  - **Independent audit note — `7/500` `<think>` XML-tag leaks:** Seven `light_md_think` rows (`qst_0060`, `qst_0072`, `qst_0160`, `qst_0253`, `qst_0325`, `qst_0326`, `qst_0332`) contained `<evidence>...</evidence>` and `<answer>` tags leaked from `<think>` reasoning prose (`4` also contain `</think>`) because `parse_synthesis_response` did not skip past `</think>` before regex-matching `<answer>`. Fixed in `src/context_scout/whole_doc/packing.py` with a permanent regression test; the frozen exported JSONL retains exact judged parity (`sha256=497de7d5...`).
 - **By Route (`True-Tail v2` vs. `P57c`):** `single_no_think` (`n=336`): `78.71% -> 81.12%` (`+2.40 pp`); `light_md_think` (`n=25`): `79.00% -> 89.43%` (`+10.43 pp`); `heavy_54k` (`n=139`): `72.47% -> 73.45%` (`+0.98 pp`).
 - **Per-Category Breakdown (`True-Tail v2` vs. `P57c`):**
 

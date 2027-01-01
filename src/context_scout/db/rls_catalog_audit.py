@@ -14,7 +14,7 @@ V2_SUMMARY_ENTITY_GRAPH_TABLES: tuple[str, ...] = (
     "doc_edges",
 )
 
-V3_WHOLE_DOC_TABLES: tuple[str, ...] = ("doc_documents_v3",)
+WHOLE_DOC_TABLES: tuple[str, ...] = ("whole_documents",)
 
 
 def audit_rls_catalog(
@@ -76,7 +76,7 @@ def audit_rls_catalog(
                 ).fetchone()
                 if acl_row is None or not acl_row[0] or acl_row[1] != "text[]":
                     missing_acl_col.append(f"{name} ({acl_row})")
-            elif str(name) in V3_WHOLE_DOC_TABLES:
+            elif str(name) in WHOLE_DOC_TABLES:
                 acl_row = conn.execute(
                     "SELECT a.attnotnull, format_type(a.atttypid, a.atttypmod) "
                     "FROM pg_attribute a "
@@ -156,9 +156,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Require V2 doc_summaries, doc_entities, and doc_edges tables to be present.",
     )
     parser.add_argument(
-        "--require-v3-docs",
+        "--require-whole-docs",
         action="store_true",
-        help="Require V3 doc_documents_v3 table to be present.",
+        help="Require whole_documents table to be present.",
     )
     args = parser.parse_args(argv)
 
@@ -171,8 +171,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     req: list[str] = []
     if args.require_v2_graph:
         req.extend(V2_SUMMARY_ENTITY_GRAPH_TABLES)
-    if args.require_v3_docs:
-        req.extend(V3_WHOLE_DOC_TABLES)
+    if args.require_whole_docs:
+        req.extend(WHOLE_DOC_TABLES)
     code, messages = audit_rls_catalog(
         db_url,
         app_role=app_role,

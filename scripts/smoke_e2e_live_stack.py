@@ -520,7 +520,7 @@ def run_live_stack_e2e(
                 "domain:code_architecture_scout",
                 "domain:enterprise_docs_scout",
                 "domain:data_engineering_scout",
-                "domain:polyglot_unseen_v2",
+                "domain:polyglot_code_scout",
             ]
             eng_token = _issue_session_token(
                 client,
@@ -541,7 +541,7 @@ def run_live_stack_e2e(
                 "code_architecture_scout",
                 "enterprise_docs_scout",
                 "data_engineering_scout",
-                "polyglot_unseen_v2",
+                "polyglot_code_scout",
             }
             assert expected_domains.issubset(dom_ids), f"Missing domains: {dom_ids}"
 

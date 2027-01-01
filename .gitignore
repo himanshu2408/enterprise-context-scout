@@ -63,9 +63,9 @@ domains/*/tuning/*.jsonl
 !domains/data_engineering_scout/tuning/train.jsonl
 !domains/data_engineering_scout/tuning/valid.jsonl
 !domains/data_engineering_scout/tuning/eval.jsonl
-!domains/polyglot_unseen_v2/tuning/train.jsonl
-!domains/polyglot_unseen_v2/tuning/valid.jsonl
-!domains/polyglot_unseen_v2/tuning/eval.jsonl
+!domains/polyglot_code_scout/tuning/train.jsonl
+!domains/polyglot_code_scout/tuning/valid.jsonl
+!domains/polyglot_code_scout/tuning/eval.jsonl
 models/base/
 models/adapters/**/*.safetensors
 
@@ -95,7 +95,7 @@ docs/*
 !docs/ARCHITECTURE_DEEP_DIVE.md
 !docs/BENCHMARKS_AND_ENGINEERING_LOG.md
 !docs/CUSTOM_DOMAINS_AND_TRAINING.md
-!docs/M4_DESIGN.md
+!docs/ABSTENTION_AND_CLAIM_VERIFICATION.md
 !docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md
 !docs/ROADMAP_AND_KNOWN_LIMITS.md
 !docs/SECURITY_AND_GOVERNANCE.md

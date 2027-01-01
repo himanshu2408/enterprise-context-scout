@@ -53,7 +53,7 @@ def _discover_public_demo_docs(repo_root: Path) -> list[Path]:
         "ARCHITECTURE_DEEP_DIVE.md",
         "BENCHMARKS_AND_ENGINEERING_LOG.md",
         "CUSTOM_DOMAINS_AND_TRAINING.md",
-        "M4_DESIGN.md",
+        "ABSTENTION_AND_CLAIM_VERIFICATION.md",
         "PLUGIN_CONNECTOR_AUTHORING_GUIDE.md",
         "SECURITY_AND_GOVERNANCE.md",
     )

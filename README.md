@@ -23,7 +23,7 @@ The default `.env.example` pairs **`SCOUT_EMBEDDING_MODEL_ID=Qwen/Qwen3-Embeddin
 
 ```bash
 # 1. Install dependencies and copy default local configuration
-uv sync --extra dev --extra retrieval-v3 && npm --prefix web-ui ci && cp .env.example .env
+uv sync --extra dev --extra lexical-bm25 && npm --prefix web-ui ci && cp .env.example .env
 
 # 2. Start PostgreSQL 17 (:54329), apply Alembic 0001–0037, and seed 4 demo corpora
 docker compose up -d postgres && uv run context-scout init
@@ -41,7 +41,7 @@ uv run uvicorn context_scout.api.main:app --env-file .env --host 127.0.0.1 --por
 
 ```bash
 uv run context-scout init                                                         # Hardware check + Alembic 0001–0037 + seed demo
-uv run context-scout index docs ./examples/sample_corpora/data_engineering --domain my_docs_v3
+uv run context-scout index docs ./examples/sample_corpora/data_engineering --domain my_docs
 uv run context-scout index repo --domain-id my_service --kind code --source-dir /path/to/repo --sync
 uv run context-scout query --domain-id code_architecture_scout --prompt "How is FORCE RLS enforced?"
 uv run context-scout ops verify --postgres                                        # 60-case authenticity suite (also: worker, db, benchmark, purge, reconcile)
@@ -142,7 +142,7 @@ flowchart LR
 | [`docs/CUSTOM_DOMAINS_AND_TRAINING.md`](docs/CUSTOM_DOMAINS_AND_TRAINING.md) | Custom domain manifests, `index docs`/`repo`, distillation, and `rsLoRA` training |
 | [`docs/SECURITY_AND_GOVERNANCE.md`](docs/SECURITY_AND_GOVERNANCE.md) | `FORCE RLS`, OWASP `ASI01`–`ASI10`, purge SLA, and threat model |
 | [`docs/ROADMAP_AND_KNOWN_LIMITS.md`](docs/ROADMAP_AND_KNOWN_LIMITS.md) | Concise product scope, operational limits, and roadmap |
-| [`docs/M4_DESIGN.md`](docs/M4_DESIGN.md) | Deterministic abstention, 6-check Pre-Flight gate, and exact claim verification |
+| [`docs/ABSTENTION_AND_CLAIM_VERIFICATION.md`](docs/ABSTENTION_AND_CLAIM_VERIFICATION.md) | Deterministic abstention, 6-check Pre-Flight gate, and exact claim verification |
 | [`docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md`](docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md) | Authoring custom source connectors and AST language plugins |
 | [`TEST_INFRA.md`](TEST_INFRA.md) | Dual-track test infrastructure (`133` `pytest` modules, `11` `vitest` files) |
 | [`SECURITY.md`](SECURITY.md) | Supported versions and vulnerability reporting policy |

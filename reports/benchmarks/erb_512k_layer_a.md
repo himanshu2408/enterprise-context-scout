@@ -144,7 +144,7 @@ Append-only ledger generated from `.jsonl` runs. Each `split_id` sits in its own
 
 | Date (UTC) | Run Tag | Kind | Git / PR / Tag | Reranker & Mode | R@5 | R@10 | R@20 | Sem R@10 | Comp R@10 | Ag P50 ms | Ag P95 ms | Fail/ACL | Verdict | What Changed & Why |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
-| 2026-12-23 15:57Z | `v3_pg17_retrieval_v3_parity_250q` | `direct_run` | `edbc6aa0` · feat/v3-whole-doc-retrieval | `Qwen3-Reranker-0.6B-4bit (50q e2e parity subset) · single-shot` | — | — | — | — | — | — | — | — / 0 | `PASS_GATE` | PG17 retrieval_v3 FORCE RLS + SQL-scoped bm25s 250q pool & 50q e2e parity (0.00 pp delta) |
+| 2026-12-23 15:57Z | `v3_pg17_retrieval_v3_parity_250q` | `direct_run` | `edbc6aa0` · feat/v3-whole-doc-retrieval | `Qwen3-Reranker-0.6B-4bit (50q e2e parity subset) · single-shot` | — | — | — | — | — | — | — | — / 0 | `PASS_GATE` | PG17 whole_doc FORCE RLS + SQL-scoped bm25s 250q pool & 50q e2e parity (0.00 pp delta) |
 
 ## Split: `public_all500` (`1` runs)
 

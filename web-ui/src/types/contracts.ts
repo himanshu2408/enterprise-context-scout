@@ -363,9 +363,9 @@ export interface SSEContextPackReadyData {
   pack: ContextPack | null;
   token_savings: ScoutTokenSavingsBreakdown;
   stage_traces?: StageExecutionTrace[];
-  v3_route?: string | null;
-  v3_channels?: string[];
-  v3_docs_retrieved?: number;
+  packing_route?: string | null;
+  retrieval_channels?: string[];
+  whole_docs_retrieved?: number;
   timestamp: string;
 }
 
@@ -468,8 +468,6 @@ export interface DomainInfo {
   doc_chunks_count: number;
   doc_documents_count?: number;
   documents_count: number;
-  /** @deprecated Mirror of doc_documents_count retained for one release cycle. */
-  v3_documents_count?: number;
   code_files_count: number;
   ast_symbols_count: number;
   base_model_id: string;
@@ -513,8 +511,6 @@ export interface BackendDomainDetail {
   doc_chunks_count?: number;
   doc_documents_count?: number;
   documents_count?: number;
-  /** @deprecated Mirror of doc_documents_count retained for one release cycle. */
-  v3_documents_count?: number;
   code_files_count?: number;
   ast_symbols_count?: number;
   manifest: BackendDomainManifest;

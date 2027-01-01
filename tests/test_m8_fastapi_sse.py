@@ -182,7 +182,7 @@ def test_domains_endpoint_manifest_and_adapter_pool(client: TestClient) -> None:
     expected_name_tokens = {
         "code_architecture_scout": "Scout",
         "enterprise_docs_scout": "Scout",
-        "polyglot_unseen_v2": "Unseen",
+        "polyglot_code_scout": "Polyglot",
         "data_engineering_scout": "Data Engineering",
     }
     assert set(expected_name_tokens).issubset(set(domain_ids))

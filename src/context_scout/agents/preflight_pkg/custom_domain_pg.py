@@ -271,9 +271,9 @@ def persist_custom_domain_to_pg(
             conn.execute("DELETE FROM ast_symbols WHERE domain_id = %s", (domain_id,))
             conn.execute("DELETE FROM code_files WHERE domain_id = %s", (domain_id,))
             conn.execute("DELETE FROM doc_chunks WHERE domain_id = %s", (domain_id,))
-            from context_scout.retrieval_v3.sync_bridge import delete_domain_doc_v3_records
+            from context_scout.whole_doc.sync_bridge import delete_domain_whole_doc_records
 
-            delete_domain_doc_v3_records(conn, domain_id)
+            delete_domain_whole_doc_records(conn, domain_id)
             conn.execute("DELETE FROM repositories WHERE domain_id = %s", (domain_id,))
 
         if deleted_file_ids:
@@ -288,7 +288,7 @@ def persist_custom_domain_to_pg(
                 (domain_id, deleted_doc_ids),
             ).fetchall()
             if removed_rows:
-                from context_scout.retrieval_v3.sync_bridge import delete_doc_v3_records
+                from context_scout.whole_doc.sync_bridge import delete_whole_doc_records
 
                 affected_doc_ids = sorted({str(r[0]) for r in removed_rows if r and r[0]})
                 still_present_rows = conn.execute(
@@ -299,7 +299,7 @@ def persist_custom_domain_to_pg(
                 still_present = {str(r[0]) for r in still_present_rows if r and r[0]}
                 gone_doc_ids = [d for d in affected_doc_ids if d not in still_present]
                 if gone_doc_ids:
-                    delete_doc_v3_records(conn, domain_id, gone_doc_ids)
+                    delete_whole_doc_records(conn, domain_id, gone_doc_ids)
 
         repo_id_by_name: dict[str, UUID] = {}
         repo_scopes_by_name: dict[str, list[str]] = {}
@@ -560,9 +560,9 @@ def persist_custom_domain_to_pg(
                     """,
                     doc_params,
                 )
-            from context_scout.retrieval_v3.sync_bridge import mirror_chunks_to_v3
+            from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
 
-            mirror_chunks_to_v3(conn, doc_chunks, tenant_id=tenant_id)
+            mirror_chunks_to_whole_docs(conn, doc_chunks, tenant_id=tenant_id)
 
         cf_row = conn.execute(
             "SELECT COUNT(*) FROM code_files WHERE domain_id = %s", (domain_id,)

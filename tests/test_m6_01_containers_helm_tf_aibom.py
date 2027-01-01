@@ -1448,7 +1448,7 @@ def test_helm_smoke_values_and_worker_seed_inputs() -> None:
         "docs/ARCHITECTURE_DEEP_DIVE.md",
         "docs/BENCHMARKS_AND_ENGINEERING_LOG.md",
         "docs/CUSTOM_DOMAINS_AND_TRAINING.md",
-        "docs/M4_DESIGN.md",
+        "docs/ABSTENTION_AND_CLAIM_VERIFICATION.md",
         "docs/PLUGIN_CONNECTOR_AUTHORING_GUIDE.md",
         "docs/ROADMAP_AND_KNOWN_LIMITS.md",
         "docs/SECURITY_AND_GOVERNANCE.md",

@@ -910,15 +910,15 @@ class JiraConnectorPlugin(SourceConnectorPlugin):
             if doc_chunks_to_insert:
                 if is_postgres:
                     repository.insert_doc_chunks_batch(conn, doc_chunks_to_insert)
-                    from context_scout.retrieval_v3.sync_bridge import (
-                        delete_doc_v3_records,
-                        mirror_chunks_to_v3,
+                    from context_scout.whole_doc.sync_bridge import (
+                        delete_whole_doc_records,
+                        mirror_chunks_to_whole_docs,
                     )
 
                     if is_stale:
-                        delete_doc_v3_records(conn, domain_id, [f"jira:{issue.issue_key}"])
+                        delete_whole_doc_records(conn, domain_id, [f"jira:{issue.issue_key}"])
                     else:
-                        mirror_chunks_to_v3(
+                        mirror_chunks_to_whole_docs(
                             conn,
                             doc_chunks_to_insert,
                             tenant_id=effective_tenant_id,
@@ -946,9 +946,9 @@ class JiraConnectorPlugin(SourceConnectorPlugin):
 
                 items_indexed += len(doc_chunks_to_insert)
             elif is_postgres:
-                from context_scout.retrieval_v3.sync_bridge import delete_doc_v3_records
+                from context_scout.whole_doc.sync_bridge import delete_whole_doc_records
 
-                delete_doc_v3_records(conn, domain_id, [f"jira:{issue.issue_key}"])
+                delete_whole_doc_records(conn, domain_id, [f"jira:{issue.issue_key}"])
 
             items_updated += 1
 

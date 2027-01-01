@@ -90,7 +90,7 @@ DEFAULT_ROLE_SCOPES: Final[dict[RoleType, list[str]]] = {
         "public_de",
         "public_polyglot",
         "repo:code_architecture_scout",
-        "repo:polyglot_unseen_v2",
+        "repo:polyglot_code_scout",
         "domain:data_engineering",
         "domain:data_engineering_scout",
         "domain:code_architecture_scout",

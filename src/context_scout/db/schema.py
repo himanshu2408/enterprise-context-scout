@@ -40,7 +40,7 @@ CANONICAL_PG17_TABLES: Final[frozenset[str]] = frozenset(
         "doc_summaries",
         "doc_entities",
         "doc_edges",
-        "doc_documents_v3",
+        "whole_documents",
     }
 )
 
@@ -674,7 +674,7 @@ class DocEdgeRecord:
 
 
 @dataclass(frozen=True)
-class DocDocumentV3Record:
+class WholeDocumentRecord:
     domain_id: str
     doc_id: str
     content: str
@@ -718,5 +718,5 @@ CANONICAL_TABLE_RECORD_CLASSES: Final[dict[str, type[Any]]] = {
     "doc_summaries": DocSummaryRecord,
     "doc_entities": DocEntityRecord,
     "doc_edges": DocEdgeRecord,
-    "doc_documents_v3": DocDocumentV3Record,
+    "whole_documents": WholeDocumentRecord,
 }

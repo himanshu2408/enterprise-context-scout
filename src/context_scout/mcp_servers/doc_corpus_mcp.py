@@ -76,79 +76,80 @@ def create_doc_corpus_mcp_server(
         name="search_hybrid_rrf",
         description=(
             "Search any onboarded document/knowledge domain using 3-Way Normalized RRF "
-            "(or V3 whole-doc hybrid retrieval when populated) under FORCE RLS enforcement."
+            "(or whole-doc hybrid retrieval when populated) under FORCE RLS enforcement."
         ),
     )
     async def search_hybrid_rrf(
         domain_id: str,
         query: str,
         top_k: int = 5,
-        mode: str = "auto",
+        strategy: str = "auto",
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Executes hybrid RRF (or V3 whole-doc) search under caller's FORCE RLS."""
+        """Executes hybrid RRF (or whole-doc) search under caller's FORCE RLS."""
 
         def _sync() -> dict[str, Any]:
             validate_tool_call_arguments(
-                {"domain_id": domain_id, "query": query, "top_k": top_k, "mode": mode}
+                {"domain_id": domain_id, "query": query, "top_k": top_k, "strategy": strategy}
             )
-            if mode not in {"auto", "v2", "v3"}:
+            if strategy not in {"auto", "chunk", "whole_doc"}:
                 raise ValueError(
-                    f"Unsupported search mode {mode!r}; expected 'auto', 'v2', or 'v3'"
+                    f"Unsupported search strategy {strategy!r}; "
+                    "expected 'auto', 'chunk', or 'whole_doc'"
                 )
             principal = get_current_principal()
             auth_gate.authorize_tool_call(domain_id, "doc_corpus_mcp:search_hybrid_rrf", principal)
 
             clamped_k = min(max(1, top_k), MAX_PAYLOAD_ITEMS)
             conn_mgr = getattr(effective_repo, "connection_manager", None)
-            if conn_mgr is not None and mode in {"auto", "v3"}:
-                from context_scout.retrieval_v3.live_service import (
-                    LiveV3DocumentService,
-                    has_v3_documents,
+            if conn_mgr is not None and strategy in {"auto", "whole_doc"}:
+                from context_scout.whole_doc.live_service import (
+                    LiveWholeDocService,
+                    has_whole_docs,
                 )
 
-                if mode == "v3" or has_v3_documents(conn_mgr, principal, domain_id):
-                    v3_svc = LiveV3DocumentService(
+                if strategy == "whole_doc" or has_whole_docs(conn_mgr, principal, domain_id):
+                    whole_doc_svc = LiveWholeDocService(
                         conn_mgr,
                         settings=st,
                         domains_dir=resolved_domains_dir,
                     )
-                    v3_resp = v3_svc.retrieve(
+                    whole_doc_resp = whole_doc_svc.retrieve(
                         query,
                         principal=principal,
                         domain_id=domain_id,
                         top_k=clamped_k,
                     )
-                    v3_hits = []
-                    for d in v3_resp.hydrated.documents[:clamped_k]:
-                        linked = v3_resp.linked_chunks.get(d.doc_id)
-                        v3_hits.append(
+                    whole_doc_hits = []
+                    for d in whole_doc_resp.hydrated.documents[:clamped_k]:
+                        linked = whole_doc_resp.linked_chunks.get(d.doc_id)
+                        whole_doc_hits.append(
                             {
                                 "chunk_id": linked[0] if linked else d.doc_id,
                                 "doc_id": d.doc_id,
                                 "doc_title": d.title or d.doc_id,
                                 "source_uri": linked[1]
                                 if linked
-                                else f"v3://{domain_id}/{d.doc_id}",
+                                else f"doc://{domain_id}/{d.doc_id}",
                                 "section_heading": linked[2] if linked else "full_document",
                                 "verbatim_content": d.content,
                                 "source_type": d.source_type,
                                 "date_hint": d.date_hint,
                                 "merged_row_count": d.merged_row_count,
                                 "rank": d.rank,
-                                "retrieval_engine": "v3_whole_doc",
+                                "retrieval_engine": "whole_doc_hybrid",
                             }
                         )
                     return bound_payload_dict(
                         {
                             "domain_id": domain_id,
                             "query": query,
-                            "retrieval_engine": "v3_whole_doc",
-                            "v3_route": v3_resp.hydrated.route,
-                            "channels_used": v3_resp.channels_used,
-                            "warnings": v3_resp.warnings,
-                            "count": len(v3_hits),
-                            "hits": v3_hits,
+                            "retrieval_engine": "whole_doc_hybrid",
+                            "packing_route": whole_doc_resp.hydrated.route,
+                            "channels_used": whole_doc_resp.channels_used,
+                            "warnings": whole_doc_resp.warnings,
+                            "count": len(whole_doc_hits),
+                            "hits": whole_doc_hits,
                         }
                     )
 
@@ -261,13 +262,13 @@ def create_doc_corpus_mcp_server(
                     None,
                 )
             if target_chunk is None:
-                # Auditor guardrail: V3 fallback runs strictly under caller's FORCE RLS transaction.
+                # Auditor guardrail: Whole-doc fallback runs strictly under caller's FORCE RLS.
                 conn_mgr = getattr(effective_repo, "connection_manager", None)
                 if conn_mgr is not None:
-                    from context_scout.retrieval_v3.live_service import verify_v3_doc_quote
+                    from context_scout.whole_doc.live_service import verify_whole_doc_quote
 
                     return bound_payload_dict(
-                        verify_v3_doc_quote(
+                        verify_whole_doc_quote(
                             conn_mgr,
                             principal,
                             domain_id,
@@ -335,28 +336,28 @@ def create_doc_corpus_mcp_server(
 
             conn_mgr = getattr(effective_repo, "connection_manager", None)
             if conn_mgr is not None:
-                from context_scout.retrieval_v3.channels import fetch_documents_v3_by_ids
+                from context_scout.whole_doc.channels import fetch_whole_docs_by_ids
 
                 with conn_mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as (
                     conn
                 ):
-                    v3_rows = conn.execute(
-                        "SELECT doc_id FROM doc_documents_v3 "
+                    whole_doc_rows = conn.execute(
+                        "SELECT doc_id FROM whole_documents "
                         "WHERE domain_id = %s AND (doc_id = %s OR doc_title ILIKE %s) "
                         "LIMIT %s;",
                         (domain_id, doc_id, f"%{doc_id}%", MAX_PAYLOAD_ITEMS),
                     ).fetchall()
-                v3_ids = [str(r[0]) for r in v3_rows if r and r[0]]
-                if v3_ids:
-                    docs_map = fetch_documents_v3_by_ids(
+                whole_doc_ids = [str(r[0]) for r in whole_doc_rows if r and r[0]]
+                if whole_doc_ids:
+                    docs_map = fetch_whole_docs_by_ids(
                         conn_mgr,
                         tenant_id=str(principal.tenant_id),
                         principal_scopes=[str(s) for s in principal.allowed_scopes],
                         domain_id=domain_id,
-                        doc_ids=v3_ids,
+                        doc_ids=whole_doc_ids,
                     )
-                    v3_items: list[dict[str, Any]] = []
-                    for did in v3_ids:
+                    whole_doc_items: list[dict[str, Any]] = []
+                    for did in whole_doc_ids:
                         drec = docs_map.get(did)
                         if drec is None:
                             continue
@@ -367,26 +368,26 @@ def create_doc_corpus_mcp_server(
                             hit_blocks = [b for b in blocks if sq_l in b.lower()]
                             if hit_blocks:
                                 content_txt = "\n\n".join(hit_blocks)
-                        v3_items.append(
+                        whole_doc_items.append(
                             {
                                 "chunk_id": did,
                                 "doc_id": did,
                                 "doc_title": str(drec.get("title") or did),
-                                "source_uri": f"v3://{domain_id}/{did}",
+                                "source_uri": f"doc://{domain_id}/{did}",
                                 "section_heading": section_query or "full_document",
                                 "verbatim_content": content_txt,
                                 "source_type": str(drec.get("source_type") or ""),
                                 "retrieval_engine": "whole_doc_hybrid",
                             }
                         )
-                    if v3_items:
+                    if whole_doc_items:
                         return bound_payload_dict(
                             {
                                 "domain_id": domain_id,
                                 "doc_id": doc_id,
                                 "retrieval_engine": "whole_doc_hybrid",
-                                "count": len(v3_items),
-                                "items": v3_items,
+                                "count": len(whole_doc_items),
+                                "items": whole_doc_items,
                             }
                         )
 

@@ -376,11 +376,11 @@ def test_pg17_ast_neighborhood_uses_indexes_and_runs_under_200ms(
         with mgr.scoped_transaction(principal) as conn:
             poly_row = conn.execute(
                 "SELECT symbol_id FROM ast_symbols "
-                "WHERE domain_id = 'polyglot_unseen_v2' "
+                "WHERE domain_id = 'polyglot_code_scout' "
                 "AND qualified_name LIKE %s LIMIT 1",
                 ("%anyio._backends._asyncio.find_root_task%",),
             ).fetchone()
-        poly_domain = "polyglot_unseen_v2"
+        poly_domain = "polyglot_code_scout"
         if poly_row is None:
             poly_domain = ephemeral_pg_domain
             with mgr.scoped_transaction(principal) as conn:
@@ -634,7 +634,7 @@ def test_cost_governance_kill_switch_and_pg17_doc_count_and_rrf(
 
 
 @pytest.mark.postgres
-def test_polyglot_unseen_v2_blocks_public_docs_only_principal(
+def test_polyglot_code_scout_blocks_public_docs_only_principal(
     ephemeral_pg_domain: str,
 ) -> None:
     """Regression test: public_docs-only principals see 0 public_eng code_files."""

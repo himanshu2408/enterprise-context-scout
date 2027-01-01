@@ -171,9 +171,9 @@ def seed_trading_codebase_and_issues(
                     '{}'::jsonb
                 ),
                 (
-                    'polyglot_unseen_v2',
+                    'polyglot_code_scout',
                     'Polyglot OSS Codebase Scout',
-                    'gemma4_26b_polyglot_unseen_v2',
+                    'gemma4_26b_polyglot_code_scout',
                     'code',
                     90,
                     '{}'::jsonb

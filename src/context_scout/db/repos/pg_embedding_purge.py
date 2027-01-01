@@ -584,7 +584,7 @@ class _PgEmbeddingAndPurgeMixin:
             "doc_summaries": 0,
             "doc_entities": 0,
             "doc_edges": 0,
-            "doc_documents_v3": 0,
+            "whole_documents": 0,
             "confluence_pages": 0,
             "jira_issues": 0,
         }
@@ -621,11 +621,11 @@ class _PgEmbeddingAndPurgeMixin:
                 (domain_id, target_doc_id, target_doc_id),
             )
             counts["doc_edges"] += max(cur_edg.rowcount or 0, 0)
-            cur_v3 = conn.execute(
-                "DELETE FROM doc_documents_v3 WHERE domain_id = %s AND doc_id = %s;",
+            cur_whole = conn.execute(
+                "DELETE FROM whole_documents WHERE domain_id = %s AND doc_id = %s;",
                 (domain_id, target_doc_id),
             )
-            counts["doc_documents_v3"] += max(cur_v3.rowcount or 0, 0)
+            counts["whole_documents"] += max(cur_whole.rowcount or 0, 0)
 
         if confluence_page_id:
             cur = conn.execute(
@@ -874,14 +874,14 @@ class _PgEmbeddingAndPurgeMixin:
                 ),
             )
             counts["doc_edges"] += max(cur_wed.rowcount or 0, 0)
-            cur_wv3 = conn.execute(
+            cur_w_whole = conn.execute(
                 """
-                DELETE FROM doc_documents_v3
+                DELETE FROM whole_documents
                 WHERE domain_id = %s
                   AND (doc_id = %s OR doc_id LIKE %s OR doc_id = %s OR doc_id LIKE %s);
                 """,
                 (domain_id, wiki_exact_1, wiki_like_1, wiki_exact_2, wiki_like_2),
             )
-            counts["doc_documents_v3"] += max(cur_wv3.rowcount or 0, 0)
+            counts["whole_documents"] += max(cur_w_whole.rowcount or 0, 0)
 
         return counts

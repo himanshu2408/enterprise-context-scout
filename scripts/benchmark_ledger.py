@@ -80,7 +80,7 @@ _HIST_RULES: tuple[tuple[str, str, str, bool, str, str, str, str], ...] = (
         "30-PR unseen httpx/click A/B (File & Symbol Recall@5 30/30, 81.96% token savings)",
     ),
     (
-        "polyglot_unseen_v2_benchmark",
+        "polyglot_code_scout_benchmark",
         "43b1c463",
         "main",
         False,
@@ -1019,7 +1019,7 @@ def _backfill_multihop_and_suites(cache_dir: Path, reports_dir: Path, ledger_dir
         ),
         (
             "polyglot_50repo",
-            "polyglot_unseen_v2_benchmark.json",
+            "polyglot_code_scout_benchmark.json",
             "50-repo polyglot scale (Recall@5 59/60 = 98.33%, 92.66% token savings)",
         ),
         (

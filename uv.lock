@@ -590,13 +590,13 @@ gpu-train = [
     { name = "transformers" },
     { name = "trl" },
 ]
+lexical-bm25 = [
+    { name = "bm25s" },
+    { name = "pystemmer" },
+]
 local-mlx = [
     { name = "mlx", marker = "sys_platform != 'linux'" },
     { name = "mlx-lm", marker = "sys_platform != 'linux'" },
-]
-retrieval-v3 = [
-    { name = "bm25s" },
-    { name = "pystemmer" },
 ]
 sidecar = [
     { name = "boto3" },
@@ -654,7 +654,7 @@ requires-dist = [
     { name = "alembic", marker = "extra == 'api'", specifier = ">=1.14.0,<2.0.0" },
     { name = "alembic", marker = "extra == 'worker'", specifier = ">=1.14.0,<2.0.0" },
     { name = "bitsandbytes", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'gpu-train'", specifier = ">=0.45.0,<1.0.0" },
-    { name = "bm25s", marker = "extra == 'retrieval-v3'", specifier = "==0.3.17" },
+    { name = "bm25s", marker = "extra == 'lexical-bm25'", specifier = "==0.3.17" },
     { name = "boto3", specifier = ">=1.35.0,<2.0.0" },
     { name = "boto3", marker = "extra == 'sidecar'", specifier = ">=1.35.0,<2.0.0" },
     { name = "cryptography", specifier = ">=50.0.0,<52.0.0" },
@@ -702,7 +702,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.6.0,<3.0.0" },
     { name = "pypdf", marker = "extra == 'api'", specifier = ">=7.2.0,<8.0.0" },
     { name = "pypdf", marker = "extra == 'worker'", specifier = ">=7.2.0,<8.0.0" },
-    { name = "pystemmer", marker = "extra == 'retrieval-v3'", specifier = "==2.2.0.3" },
+    { name = "pystemmer", marker = "extra == 'lexical-bm25'", specifier = "==2.2.0.3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3,<10.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.0.0,<2.0.0" },
     { name = "pyyaml", specifier = ">=6.0.2,<7.0.0" },
@@ -745,7 +745,7 @@ requires-dist = [
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6.0.12,<7.0.0" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'api'", specifier = ">=0.32.0,<1.0.0" },
 ]
-provides-extras = ["sidecar", "api", "worker", "cpu", "cu128", "local-mlx", "retrieval-v3", "gpu-train", "dev"]
+provides-extras = ["sidecar", "api", "worker", "cpu", "cu128", "local-mlx", "lexical-bm25", "gpu-train", "dev"]
 
 [package.metadata.requires-dev]
 dev = [

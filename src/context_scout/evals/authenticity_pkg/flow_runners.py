@@ -50,7 +50,7 @@ def _auth_headers(
                     "domain:enterprise_docs_scout",
                     "domain:data_engineering",
                     "domain:data_engineering_scout",
-                    "domain:polyglot_unseen_v2",
+                    "domain:polyglot_code_scout",
                     "repo:code_architecture_scout",
                     "corpus:enterprise_docs",
                 ]
@@ -128,7 +128,7 @@ def _verify_verbatim_slice_on_disk(
         return False
 
     candidates = [repo_root / fp]
-    if domain_id == "polyglot_unseen_v2":
+    if domain_id == "polyglot_code_scout":
         candidates.append(repo_root / "data" / "unseen_repos_v2" / repo_name / fp)
         candidates.append(repo_root / "data" / "unseen_repos_v2" / fp)
         candidates.append(repo_root / "examples" / "sample_corpora" / "polyglot" / repo_name / fp)

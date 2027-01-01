@@ -64,7 +64,7 @@ endef
 export _TEST_FULL_PY
 
 install:
-	uv sync --extra dev --extra retrieval-v3
+	uv sync --extra dev --extra lexical-bm25
 	cd web-ui && npm ci
 
 lint:

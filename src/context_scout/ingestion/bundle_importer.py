@@ -714,9 +714,9 @@ class AirGappedBundleImporter:
                         self.repository.purge_domain_artifacts(target_arg, domain_id, doc_id=did)
                 self.repository.insert_doc_chunks_batch(target_arg, doc_chunks_all)
                 if is_pg:
-                    from context_scout.retrieval_v3.sync_bridge import mirror_chunks_to_v3
+                    from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
 
-                    mirror_chunks_to_v3(target_arg, doc_chunks_all, tenant_id=eff_tid)
+                    mirror_chunks_to_whole_docs(target_arg, doc_chunks_all, tenant_id=eff_tid)
 
             wiki_builder = RepoWikiBuilder()
             for rname, (_branch, commit_sha, _rscopes) in repos_meta.items():

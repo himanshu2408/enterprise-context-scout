@@ -46,7 +46,7 @@ def test_cleanup_refuses_non_ephemeral_domains() -> None:
         for forbidden in (
             "code_architecture_scout",
             "enterprise_docs_scout",
-            "polyglot_unseen_v2",
+            "polyglot_code_scout",
             "eval_",
             "",
             "prod_tenant",

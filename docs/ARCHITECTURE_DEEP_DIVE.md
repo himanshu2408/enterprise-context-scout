@@ -12,7 +12,7 @@ flowchart TD
     S1 -->|"RBAC empty or injection"| Block["Abstain / Block ($0 paid tokens)"]
     S1 -->|"Authorized QueryPlan"| S2["Stage 2: Unified Whole-Doc + AST Retrieval"]
     S2 -->|"Code DomainPacks"| CodePath["Code Engine: Zoekt / pg_trgm + Tree-Sitter AST + 1-Hop Ranker"]
-    S2 -->|"Document DomainPacks"| DocPath["Doc Engine: doc_documents_v3 + 768d MRL + Adaptive bm25s / True-IDF PG17 BM25"]
+    S2 -->|"Document DomainPacks"| DocPath["Doc Engine: whole_documents + 768d MRL + Adaptive bm25s / True-IDF PG17 BM25"]
     CodePath --> S3["Stage 3: Local Synthesis & Facet Grounding"]
     DocPath --> S3
     S3 -->|"Full-chunk / whole-doc evidence"| S4{"Stage 4: Pre-Flight Sufficiency & Claim Gate"}
@@ -60,7 +60,7 @@ Each stage computes a `StageConfidence` (`confidence_score` in `[0.0, 1.0]`, `co
 
 ---
 
-## 2. Code Engine (`code_architecture_scout`, `polyglot_unseen_v2`)
+## 2. Code Engine (`code_architecture_scout`, `polyglot_code_scout`)
 
 ```mermaid
 flowchart LR
@@ -111,7 +111,7 @@ flowchart LR
 - **Metal Race Prevention (`src/context_scout/retrieval/embedder.py`):** `SCOUT_EMBEDDING_DEVICE=cpu` pins the PyTorch 768-d embedder (`Qwen/Qwen3-Embedding-0.6B` default or optional `google/embeddinggemma-2`) to CPU when running alongside MLX Metal inference so concurrent Metal command buffers never contend.
 - **`AdapterPool` & `lora_enabled` Policy (`src/context_scout/agents/domain_registry.py`):**
   - Pins rank-16 QLoRA adapters (`~9.97 MB`, 54 tensors, MoE `router.proj` gates frozen) in memory for `0.018 ms` pointer switching.
-  - **Code pointer domains** (`code_architecture_scout`, `polyglot_unseen_v2`) set `lora_enabled: true` (with `use_rslora=True`, `training_scope_ceiling` subset routing under `OWASP ASI06`) to enforce compact `CodeSlicePointer` JSON emission.
+  - **Code pointer domains** (`code_architecture_scout`, `polyglot_code_scout`) set `lora_enabled: true` (with `use_rslora=True`, `training_scope_ceiling` subset routing under `OWASP ASI06`) to enforce compact `CodeSlicePointer` JSON emission.
   - **Prose / documentation domains** (`data_engineering_scout`, `enterprise_docs_scout`) run base `Gemma-4-26B-A4B-it` or approved BYO open-weights models over full retrieved `verbatim_content` chunks.
 
 ---
@@ -130,10 +130,10 @@ flowchart LR
 
 ---
 
-## 6. V3 Whole-Document Hybrid Retrieval (`src/context_scout/retrieval_v3/`)
+## 6. Whole-Document Hybrid Retrieval (`src/context_scout/whole_doc/`)
 
-- **Schema (`0036_v3_doc_documents_rls`, `0037_v3_doc_documents_conc_idx`):** Generic `doc_documents_v3` table (`tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS`, `allowed_scopes TEXT[]`, `body_fts` trigger, concurrent GIN/BTREE indexes) storing deterministically merged whole documents (`\n\n---\n\n` with `[COLLIDING UPSTREAM RECORD X OF Y]` banners on duplicate upstream `doc_id`s).
-- **Multi-Channel Pool & Planner Guard (`channels.py`, `pool.py`):** Fuses `DenseChunkChannel` (PG17 `halfvec` V1 768d using `COALESCE(x, x)` so PG17 selects the non-destructive `m=24, ef_construction=128` HNSW index, plus V2 1024d `m=24`) with `PGWholeDocLexicalChannel` (rare-term weighted `OR`, ordered before `LIMIT`) or the optional `[retrieval-v3]` `BM25sWholeDocChannel` gated fail-closed by SQL `FORCE RLS` `allowed_doc_ids`. Equal-weight RRF (`k=60`) and optional soft source-router boosting (`A5`, never hard-filters) build a 250-doc pool (`A0 R@100=83.20%`, `R@250=86.00%` on the 250-query parity set, `0.00 pp` delta vs exact numpy reference).
+- **Schema (`0036_v3_doc_documents_rls`..`0039_whole_documents_conc_idx`):** Generic `whole_documents` table (`tenant_id UUID NOT NULL`, `ENABLE` + `FORCE ROW LEVEL SECURITY` under `NOBYPASSRLS`, `allowed_scopes TEXT[]`, `body_fts` trigger, concurrent GIN/BTREE indexes) storing deterministically merged whole documents (`\n\n---\n\n` with `[COLLIDING UPSTREAM RECORD X OF Y]` banners on duplicate upstream `doc_id`s).
+- **Multi-Channel Pool & Planner Guard (`channels.py`, `pool.py`):** Fuses `DenseChunkChannel` (PG17 `halfvec` V1 768d using `COALESCE(x, x)` so PG17 selects the non-destructive `m=24, ef_construction=128` HNSW index, plus V2 1024d `m=24`) with `PGWholeDocLexicalChannel` (rare-term weighted `OR`, ordered before `LIMIT`) or the optional `[lexical-bm25]` `BM25sWholeDocChannel` gated fail-closed by SQL `FORCE RLS` `allowed_doc_ids`. Equal-weight RRF (`k=60`) and optional soft source-router boosting (`A5`, never hard-filters) build a 250-doc pool (`A0 R@100=83.20%`, `R@250=86.00%` on the 250-query parity set, `0.00 pp` delta vs exact numpy reference).
 - **4-Model Equal-Weight `LOGIT` Cascade (`rerank.py`):** Replaces saturated raw-probability averaging with parameter-free `logit(p) = log(clip(p, 1e-6, 1-1e-6)/(1-clip(p, 1e-6, 1-1e-6)))` across `Qwen3-Reranker-0.6B` + `BGE-M3` -> `Qwen3-Reranker-4B` -> `Qwen3-Reranker-8B`, coverage-tiered descending with deterministic index tie-breaking (eliminating alphabetical tail-sort bias).
 - **Quote-Grounded Verifier & Token-Routed Hydration (`verify.py`, `hydrate.py`, `packing.py`):** Pointwise `B3` verification enforces verbatim quote grounding and fail-closed abstention (`b3_relevant=None` on backend error never triggers false abstention). Token-routed packing sends single-doc queries to `single_15` (`nothink`), compact multi-doc (`<36k` raw tokens) to `compact_multi` (`<think>`), and heavy multi-doc (`>=36k`) to `heavy_54k` (`<=54,000` doc tokens, `nothink`, bracketed `[D#]` citation resolution) to avoid both `28k` body truncation and `84k` attention dilution.
 
