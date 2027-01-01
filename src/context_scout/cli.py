@@ -55,6 +55,7 @@ from context_scout.db.migrations_runner import (
     run_alembic_downgrade,
     run_alembic_upgrade,
 )
+from context_scout.db.repos.pg_lexical_bm25 import purge_lexical_for_domain
 from context_scout.db.repositories import PostgresRLSRepository
 from context_scout.ingestion.git_merkle_indexer import (
     CODE_EXTENSIONS,
@@ -535,6 +536,7 @@ def cmd_seed_demo(
             conn.execute("DELETE FROM ast_edges WHERE domain_id = %s", (target_dom,))
             conn.execute("DELETE FROM ast_symbols WHERE domain_id = %s", (target_dom,))
             conn.execute("DELETE FROM code_files WHERE domain_id = %s", (target_dom,))
+            purge_lexical_for_domain(conn, target_dom)
             conn.execute("DELETE FROM doc_chunks WHERE domain_id = %s", (target_dom,))
             from context_scout.whole_doc.sync_bridge import delete_domain_whole_doc_records
 

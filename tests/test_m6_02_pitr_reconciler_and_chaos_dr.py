@@ -2850,3 +2850,352 @@ def test_chaos_testcontainers_live_alembic_and_nobypassrls_reconciler() -> None:
                 "FROM pg_class WHERE relname = 'doc_chunks';"
             ).fetchone()
             assert rls_row == (True, True)
+
+
+@pytest.mark.postgres
+def test_state_reconciler_heals_whole_docs_graph_lexical_and_bm25s_post_pitr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """StateReconciler heals post-PITR drift across whole_documents, graph, lexical, & bm25s."""
+    from datetime import date
+
+    from context_scout.whole_doc.channels import BM25sLexicalChannel, clear_bm25s_channel_cache
+    from context_scout.whole_doc.ingest import _build_bm25s_index_atomic
+
+    cfg = ScoutSettings()
+    domains_dir = tmp_path / "domains"
+    monkeypatch.setenv("SCOUT_DOMAINS_DIR", str(domains_dir))
+    cfg = ScoutSettings()
+
+    tenant_a = uuid.uuid4()
+    tenant_canary = uuid.uuid4()
+    dom_a = make_ephemeral_pg_domain_id("m6_02_pitr_wd_a")
+    dom_canary = make_ephemeral_pg_domain_id("m6_02_pitr_wd_can")
+    scopes = ["public_docs", "system:connector_ingest"]
+
+    principal_a = PrincipalContext(
+        user_id="pitr_wd_ops_a",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=scopes,
+        tenant_id=tenant_a,
+    )
+    principal_canary = PrincipalContext(
+        user_id="pitr_wd_ops_can",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=scopes,
+        tenant_id=tenant_canary,
+    )
+
+    app_mgr = RLSConnectionManager(cfg.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION)
+    pg_repo = PostgresRLSRepository()
+    embedder = LocalSemanticEmbedder()
+
+    # Build drifted on-disk whole_doc_bm25s containing doc-t1 and rolled-back doc-t2
+    bm25s_dir = domains_dir / dom_a / "whole_doc_bm25s"
+    _build_bm25s_index_atomic(
+        index_dir=bm25s_dir,
+        doc_ids=["doc-t1", "doc-t2"],
+        contents=[
+            "T1 surviving runbook SurvivingTermAlpha11.",
+            "T2 rolled back post-PITR secret OrphanTermBeta22.",
+        ],
+    )
+    clear_bm25s_channel_cache()
+
+    try:
+        with psycopg.connect(cfg.db_admin_url) as admin_conn:
+            create_ephemeral_pg_domain(admin_conn, domain_id=dom_a, tenant_id=tenant_a)
+            create_ephemeral_pg_domain(admin_conn, domain_id=dom_canary, tenant_id=tenant_canary)
+
+        v1 = _embed_fixture_text("T1 surviving runbook SurvivingTermAlpha11.", dim=768)
+        chk_t1_id = uuid.uuid4()
+
+        with app_mgr.scoped_transaction(principal_a, enable_hnsw_iterative_scan=False) as conn:
+            pg_repo.register_embedding_space(
+                conn,
+                EmbeddingSpaceRecord(
+                    tenant_id=tenant_a,
+                    domain_id=dom_a,
+                    space_id="space_wd_v1",
+                    model_id="google/embeddinggemma-2",
+                    dimensions=768,
+                    status="active",
+                    is_active=True,
+                ),
+            )
+            # Active surviving doc_chunks row for doc-t1 and empty-scope doc-empty-acl
+            pg_repo.insert_doc_chunk(
+                conn,
+                DocChunkRecord(
+                    chunk_id=chk_t1_id,
+                    domain_id=dom_a,
+                    doc_id="doc-t1",
+                    doc_title="T1 Runbook",
+                    source_uri="doc://t1",
+                    market_scope="GLOBAL",
+                    published_date=date(2026, 11, 1),
+                    authority_weight=1.0,
+                    section_heading="Recovery",
+                    contextual_header="Recovery",
+                    verbatim_content="T1 surviving runbook SurvivingTermAlpha11.",
+                    metadata_json={},
+                    allowed_scopes=["public_docs"],
+                    embedding=v1,
+                    tenant_id=tenant_a,
+                    embedding_space_id="space_wd_v1",
+                ),
+            )
+            pg_repo.insert_doc_chunk(
+                conn,
+                DocChunkRecord(
+                    chunk_id=uuid.uuid4(),
+                    domain_id=dom_a,
+                    doc_id="doc-empty-acl",
+                    doc_title="Empty Scope Doc",
+                    source_uri="doc://empty-acl",
+                    market_scope="GLOBAL",
+                    published_date=date(2026, 11, 1),
+                    authority_weight=1.0,
+                    section_heading="Revoked",
+                    contextual_header="Revoked",
+                    verbatim_content="Revoked empty scope document EmptyScopeSecret33.",
+                    metadata_json={},
+                    allowed_scopes=[],
+                    embedding=v1,
+                    tenant_id=tenant_a,
+                    embedding_space_id="space_wd_v1",
+                ),
+            )
+            # Drift 1: whole_documents has orphan doc-t2, stale doc-empty-acl, and missing doc-t1
+            conn.execute(
+                """
+                INSERT INTO whole_documents (
+                    tenant_id, domain_id, doc_id, source_type, doc_title, date_hint,
+                    content, merged_row_count, content_sha256, doc_len_tokens, allowed_scopes
+                ) VALUES
+                    (%s, %s, 'doc-t2', 'enterprise_doc', 'T2 Orphan', '2026-11-02',
+                     'T2 rolled back post-PITR secret OrphanTermBeta22.', 1, %s, 7, %s),
+                    (%s, %s, 'doc-empty-acl', 'enterprise_doc', 'Empty Scope Doc', '2026-11-01',
+                     'Revoked empty scope document EmptyScopeSecret33.', 1, %s, 5, %s);
+                """,
+                (
+                    tenant_a,
+                    dom_a,
+                    hashlib.sha256(
+                        b"T2 rolled back post-PITR secret OrphanTermBeta22."
+                    ).hexdigest(),
+                    ["public_docs"],
+                    tenant_a,
+                    dom_a,
+                    hashlib.sha256(b"Revoked empty scope document EmptyScopeSecret33.").hexdigest(),
+                    ["stale_revoked_scope"],
+                ),
+            )
+            # Drift 2: doc graph orphans (doc-t2, doc-empty-acl) & drifted ACLs
+            pg_repo.upsert_doc_summary(
+                conn,
+                tenant_id=tenant_a,
+                domain_id=dom_a,
+                doc_id="doc-t1",
+                doc_title="T1 Runbook",
+                summary_text="Summary T1.",
+                embedding=v1,
+                acl_allow_principals=["stale_revoked_scope"],
+            )
+            pg_repo.upsert_doc_summary(
+                conn,
+                tenant_id=tenant_a,
+                domain_id=dom_a,
+                doc_id="doc-t2",
+                doc_title="T2 Orphan",
+                summary_text="Summary T2.",
+                embedding=v1,
+                acl_allow_principals=["public_docs"],
+            )
+            pg_repo.upsert_doc_summary(
+                conn,
+                tenant_id=tenant_a,
+                domain_id=dom_a,
+                doc_id="doc-empty-acl",
+                doc_title="Empty Scope Doc",
+                summary_text="Summary Empty ACL.",
+                embedding=v1,
+                acl_allow_principals=["stale_revoked_scope"],
+            )
+            pg_repo.upsert_doc_entities(
+                conn,
+                tenant_id=tenant_a,
+                domain_id=dom_a,
+                entities=[
+                    {
+                        "doc_id": "doc-t1",
+                        "entity_norm": "svc-alpha",
+                        "entity_kind": "service",
+                        "acl_allow_principals": ["stale_revoked_scope"],
+                    },
+                    {
+                        "doc_id": "doc-t2",
+                        "entity_norm": "svc-alpha",
+                        "entity_kind": "service",
+                        "acl_allow_principals": ["public_docs"],
+                    },
+                    {
+                        "doc_id": "doc-empty-acl",
+                        "entity_norm": "svc-alpha",
+                        "entity_kind": "service",
+                        "acl_allow_principals": ["stale_revoked_scope"],
+                    },
+                ],
+            )
+            pg_repo.upsert_doc_edges(
+                conn,
+                tenant_id=tenant_a,
+                domain_id=dom_a,
+                edges=[
+                    {
+                        "src_doc_id": "doc-t1",
+                        "dst_doc_id": "doc-t2",
+                        "edge_kind": "REFERENCES",
+                        "acl_allow_principals": ["stale_revoked_scope"],
+                    },
+                    {
+                        "src_doc_id": "doc-t1",
+                        "dst_doc_id": "doc-empty-acl",
+                        "edge_kind": "REFERENCES",
+                        "acl_allow_principals": ["stale_revoked_scope"],
+                    },
+                ],
+            )
+            # Drift 3: missing doc_chunk_lexical row for chk_t1_id & phantom doc_term_stats row
+            conn.execute(
+                "DELETE FROM doc_chunk_lexical WHERE domain_id = %s AND chunk_id = %s;",
+                (dom_a, chk_t1_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO doc_term_stats (
+                    tenant_id, domain_id, scope_signature, term, allowed_scopes, doc_freq
+                ) VALUES (%s, %s, 'public_docs', 'pitrphantomterm99', %s, 3)
+                ON CONFLICT (tenant_id, domain_id, scope_signature, term)
+                DO UPDATE SET doc_freq = 3;
+                """,
+                (tenant_a, dom_a, ["public_docs"]),
+            )
+
+        # Canary tenant data that must remain untouched
+        with app_mgr.scoped_transaction(principal_canary, enable_hnsw_iterative_scan=False) as conn:
+            conn.execute(
+                """
+                INSERT INTO whole_documents (
+                    tenant_id, domain_id, doc_id, source_type, doc_title, date_hint,
+                    content, merged_row_count, content_sha256, doc_len_tokens, allowed_scopes
+                ) VALUES (%s, %s, 'canary-doc', 'enterprise_doc', 'Canary', '2026-11-01',
+                          'Canary content must survive.', 1, %s, 4, %s);
+                """,
+                (
+                    tenant_canary,
+                    dom_canary,
+                    hashlib.sha256(b"Canary content must survive.").hexdigest(),
+                    ["public_docs"],
+                ),
+            )
+
+        reconciler = StateReconciler(
+            repository=pg_repo,
+            connection_manager=app_mgr,
+            embedder=embedder,
+            settings=cfg,
+        )
+        report = reconciler.reconcile(principal_a, dom_a)
+        assert report.drift_detected is True
+        assert report.healed is True
+
+        with app_mgr.scoped_transaction(principal_a, enable_hnsw_iterative_scan=False) as conn:
+            # 1. whole_documents matches doc_chunks (doc-t1 present, doc-t2 purged)
+            wd_ids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT doc_id FROM whole_documents WHERE domain_id = %s ORDER BY doc_id;",
+                    (dom_a,),
+                ).fetchall()
+            ]
+            assert wd_ids == ["doc-t1"]
+
+            # 2. doc_summaries / doc_entities / doc_edges: 0 doc-t2 / doc-empty-acl & synced ACLs
+            for dropped_did in ("doc-t2", "doc-empty-acl"):
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM doc_summaries WHERE domain_id = %s AND doc_id = %s;",
+                    (dom_a, dropped_did),
+                ).fetchone() == (0,)
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM doc_entities WHERE domain_id = %s AND doc_id = %s;",
+                    (dom_a, dropped_did),
+                ).fetchone() == (0,)
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM doc_edges "
+                    "WHERE domain_id = %s AND (src_doc_id = %s OR dst_doc_id = %s);",
+                    (dom_a, dropped_did, dropped_did),
+                ).fetchone() == (0,)
+            t1_sum_acl = conn.execute(
+                "SELECT acl_allow_principals FROM doc_summaries "
+                "WHERE domain_id = %s AND doc_id = 'doc-t1';",
+                (dom_a,),
+            ).fetchone()
+            t1_ent_acl = conn.execute(
+                "SELECT acl_allow_principals FROM doc_entities "
+                "WHERE domain_id = %s AND doc_id = 'doc-t1';",
+                (dom_a,),
+            ).fetchone()
+            assert t1_sum_acl is not None and t1_sum_acl[0] == ["public_docs"]
+            assert t1_ent_acl is not None and t1_ent_acl[0] == ["public_docs"]
+
+            # 3. doc_chunk_lexical repaired for chk_t1_id and 0 phantom terms
+            repaired_lex_cnt = conn.execute(
+                "SELECT COUNT(*) FROM doc_chunk_lexical WHERE domain_id = %s AND chunk_id = %s;",
+                (dom_a, chk_t1_id),
+            ).fetchone()
+            assert repaired_lex_cnt == (1,)
+            phantom_term_cnt = conn.execute(
+                "SELECT COUNT(*) FROM doc_term_stats "
+                "WHERE domain_id = %s AND term = 'pitrphantomterm99';",
+                (dom_a,),
+            ).fetchone()
+            assert phantom_term_cnt == (0,)
+            surviving_df = conn.execute(
+                "SELECT doc_freq FROM doc_term_stats "
+                "WHERE domain_id = %s AND term = 'survivingtermalpha11';",
+                (dom_a,),
+            ).fetchone()
+            assert surviving_df == (1,)
+
+        # 4. On-disk whole_doc_bm25s no longer serves doc-t2
+        if bm25s_dir.exists() and (bm25s_dir / "doc_ids.json").is_file():
+            rebuilt_ids = json.loads((bm25s_dir / "doc_ids.json").read_text(encoding="utf-8"))
+            assert "doc-t2" not in rebuilt_ids
+            assert "doc-empty-acl" not in rebuilt_ids
+            assert "doc-t1" in rebuilt_ids
+            chan = BM25sLexicalChannel(index_dir=bm25s_dir, require_acl_filter=True)
+            assert "doc-t2" not in chan.search(
+                "OrphanTermBeta22",
+                tenant_id=str(tenant_a),
+                principal_scopes=["public_docs"],
+                top_k=5,
+                allowed_doc_ids={"doc-t1", "doc-t2"},
+            )
+            assert "doc-t1" in chan.search(
+                "SurvivingTermAlpha11",
+                tenant_id=str(tenant_a),
+                principal_scopes=["public_docs"],
+                top_k=5,
+                allowed_doc_ids={"doc-t1"},
+            )
+
+        # 5. Canary tenant untouched
+        with app_mgr.scoped_transaction(principal_canary, enable_hnsw_iterative_scan=False) as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM whole_documents WHERE domain_id = %s;",
+                (dom_canary,),
+            ).fetchone() == (1,)
+    finally:
+        _cleanup_pg_tenants_and_domains([tenant_a, tenant_canary], [dom_a, dom_canary])

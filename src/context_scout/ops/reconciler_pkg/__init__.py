@@ -8,6 +8,7 @@ from context_scout.ops.reconciler_pkg.models import (
     EmbeddingWatermarkDrift,
     StateReconcilerError,
     StateReconciliationReport,
+    WholeDocAndLexicalDrift,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "EmbeddingWatermarkDrift",
     "StateReconcilerError",
     "StateReconciliationReport",
+    "WholeDocAndLexicalDrift",
 ]

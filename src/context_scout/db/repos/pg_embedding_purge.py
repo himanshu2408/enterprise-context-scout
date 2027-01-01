@@ -804,7 +804,7 @@ class _PgEmbeddingAndPurgeMixin:
             )
             counts["code_files"] += max(cur_cf.rowcount or 0, 0)
 
-        if include_derived_wiki and repo_name:
+        if include_derived_wiki and repo_name and not file_path and not blob_sha and not commit_sha:
             clean_repo = repo_name.replace("/", "_")
             counts["doc_chunk_lexical"] += purge_lexical_for_doc_filter(
                 conn, domain_id, wiki_doc_variants=(repo_name, clean_repo)

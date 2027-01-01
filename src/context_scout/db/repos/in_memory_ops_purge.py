@@ -360,7 +360,13 @@ class _InMemoryOpsAndPurgeMixin(_InMemoryStateBase):
                     self._files.pop(fid, None)
                 counts["code_files"] += len(target_file_ids)
 
-            if include_derived_wiki and repo_name:
+            if (
+                include_derived_wiki
+                and repo_name
+                and not file_path
+                and not blob_sha
+                and not commit_sha
+            ):
                 wiki_prefixes = (
                     f"repo_wiki:{repo_name}",
                     f"repo_wiki:{repo_name.replace('/', '_')}",

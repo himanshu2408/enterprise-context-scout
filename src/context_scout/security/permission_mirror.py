@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import json
 import os
@@ -600,6 +601,22 @@ class _StdlibRESP2Client:
             return 0
         return int(self._execute("DEL", *keys) or 0)
 
+    def sadd(self, key: str, *members: str) -> int:
+        if not members:
+            return 0
+        return int(self._execute("SADD", key, *members) or 0)
+
+    def srem(self, key: str, *members: str) -> int:
+        if not members:
+            return 0
+        return int(self._execute("SREM", key, *members) or 0)
+
+    def smembers(self, key: str) -> builtins.set[str]:
+        res = self._execute("SMEMBERS", key)
+        if isinstance(res, list):
+            return {str(item) for item in res}
+        return builtins.set()
+
     def scan_iter(self, match: str = "*", count: int = 100) -> list[str]:
         cursor = "0"
         collected: list[str] = []
@@ -687,18 +704,29 @@ class RedisACLCacheBackend:
         self._client.delete(self._full_key(key))
 
     def delete_prefix(self, prefix: str) -> int:
-        pattern = f"{self._full_key(prefix)}*"
-        if hasattr(self._client, "scan_iter"):
-            matched = list(self._client.scan_iter(match=pattern))
-        else:
-            matched = list(self._client.keys(pattern))
-        if not matched:
-            return 0
-        normalized = [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in matched]
-        return int(self._client.delete(*normalized) or 0)
+        matched = _scan_client_keys(self._client, f"{_escape_redis_glob(self._full_key(prefix))}*")
+        return int(self._client.delete(*matched) or 0) if matched else 0
 
     def clear(self) -> None:
         self.delete_prefix(self.key_prefix)
+
+
+def _escape_redis_glob(value: str) -> str:
+    """Escapes Redis SCAN MATCH / KEYS glob metacharacters (\\, *, ?, [, ])."""
+    return "".join(f"\\{ch}" if ch in {"\\", "*", "?", "[", "]"} else ch for ch in value)
+
+
+def _scan_client_keys(client: Any, pattern: str) -> list[str]:
+    if client is None:
+        return []
+    raw = (
+        client.scan_iter(match=pattern)
+        if hasattr(client, "scan_iter")
+        else client.keys(pattern)
+        if hasattr(client, "keys")
+        else ()
+    )
+    return [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in raw]
 
 
 def _extract_str(mapping: Mapping[str, Any], *keys: str) -> str | None:
@@ -746,17 +774,113 @@ class CachedPermissionMirrorService:
     def _cache_key(self, user_id: str, tenant_id: UUID = DEFAULT_TENANT_ID) -> str:
         return f"{self.key_prefix}{tenant_id}:{user_id}"
 
-    def _remove_user_from_reverse_index(self, composite_key: str) -> None:
+    def _index_prefix(self) -> str:
+        return self.key_prefix.rstrip(":")
+
+    def _idx_key(self, kind: str, tenant_id: UUID, scope: str | None = None) -> str:
+        base = self._index_prefix()
+        head = f"{base}:{kind}:{tenant_id}" if base else f"{kind}:{tenant_id}"
+        return f"{head}:{scope}" if scope is not None else head
+
+    def _full_key(self, key: str) -> str:
+        if self._backend is not None and hasattr(self._backend, "_full_key"):
+            return str(self._backend._full_key(key))
+        return key
+
+    def _backend_client(self) -> Any | None:
+        return getattr(self._backend, "_client", None) if self._backend is not None else None
+
+    def _run_set_op(self, client: Any, op: str, key: str, *members: str) -> Any:
+        fn = getattr(client, op, None) if client is not None else None
+        if fn is None:
+            return None
+        try:
+            res = fn(key, *members)
+            if op == "sadd" and hasattr(client, "expire"):
+                client.expire(key, self.ttl_seconds)
+            elif op == "srem" and hasattr(client, "smembers") and not client.smembers(key):
+                client.delete(key)
+            return res
+        except (AttributeError, NotImplementedError):
+            return None
+        except RuntimeError as exc:
+            err = str(exc).lower()
+            if "unknown command" in err or "unsupported command" in err:
+                return None
+            raise
+
+    @staticmethod
+    def _split_tenant_suffix(full_key: str, marker: str) -> tuple[UUID, str] | None:
+        if not full_key.startswith(marker):
+            return None
+        rem = full_key[len(marker) :]
+        if rem.startswith(("scope_idx:", "tenant_idx:")):
+            return None
+        tid_str, sep, tail = rem.partition(":")
+        if not sep or not tail:
+            return None
+        try:
+            return (UUID(tid_str), tail)
+        except ValueError:
+            return None
+
+    def _idx_marker(self, kind: str) -> str:
+        base = self._index_prefix()
+        return self._full_key(f"{base}:{kind}:" if base else f"{kind}:")
+
+    def _parse_user_cache_key(self, full_key: str) -> tuple[UUID, str] | None:
+        return self._split_tenant_suffix(full_key, self._full_key(self.key_prefix))
+
+    def _parse_scope_index_key(self, full_key: str) -> tuple[UUID, str] | None:
+        return self._split_tenant_suffix(full_key, self._idx_marker("scope_idx"))
+
+    def _scope_key(self, tenant_id: UUID, scope: str) -> str:
+        return self._full_key(self._idx_key("scope_idx", tenant_id, scope))
+
+    def _tenant_key(self, tenant_id: UUID) -> str:
+        return self._full_key(self._idx_key("tenant_idx", tenant_id))
+
+    def _sync_redis_indexes_on_write(
+        self, tid: UUID, uid: str, new_scopes: Sequence[str], old_scopes: Sequence[str]
+    ) -> None:
+        client = self._backend_client()
+        if client is None or self._run_set_op(client, "sadd", self._tenant_key(tid), uid) is None:
+            return
+        new_set = set(new_scopes)
+        for old_scope in set(old_scopes) - new_set:
+            self._run_set_op(client, "srem", self._scope_key(tid, old_scope), uid)
+        for scope in new_set:
+            self._run_set_op(client, "sadd", self._scope_key(tid, scope), uid)
+
+    def _cleanup_redis_indexes_on_evict(self, tid: UUID, uid: str, scopes: Sequence[str]) -> None:
+        client = self._backend_client()
+        if client is None:
+            return
+        for scope in set(scopes):
+            self._run_set_op(client, "srem", self._scope_key(tid, scope), uid)
+        self._run_set_op(client, "srem", self._tenant_key(tid), uid)
+
+    def _evict_backend_entry(self, tid: UUID, uid: str, mem_scopes: list[str] | None) -> int:
+        if self._backend is None:
+            return 1 if mem_scopes is not None else 0
+        ckey = self._cache_key(uid, tid)
+        b_scopes = self._backend.get(ckey)
+        self._backend.delete(ckey)
+        self._cleanup_redis_indexes_on_evict(
+            tid, uid, mem_scopes if mem_scopes is not None else (b_scopes or ())
+        )
+        return 1 if (mem_scopes is not None or b_scopes is not None) else 0
+
+    def _remove_user_from_reverse_index(self, composite_key: str) -> list[str] | None:
         entry = self._cache.pop(composite_key, None)
         if entry is None:
-            return
-        _, old_scopes = entry
-        for scope in old_scopes:
-            members = self._scope_to_users.get(scope)
-            if members is not None:
+            return None
+        for scope in entry[1]:
+            if (members := self._scope_to_users.get(scope)) is not None:
                 members.discard(composite_key)
                 if not members:
                     self._scope_to_users.pop(scope, None)
+        return list(entry[1])
 
     def _store_in_memory(self, composite_key: str, ts: float, scopes: Sequence[str]) -> list[str]:
         self._remove_user_from_reverse_index(composite_key)
@@ -773,70 +897,171 @@ class CachedPermissionMirrorService:
             now = self._clock()
             comp_key = self._composite_key(profile.tenant_id, profile.user_id)
             cache_key = self._cache_key(profile.user_id, profile.tenant_id)
-
+            prior = self._cache.get(comp_key)
+            old_scopes: list[str] = list(prior[1]) if prior is not None else []
             if not force_refresh:
-                cached = self._cache.get(comp_key)
-                if cached is not None:
-                    ts, scopes = cached
-                    if now - ts < self.ttl_seconds:
-                        return list(scopes)
+                if prior is not None:
+                    if now - prior[0] < self.ttl_seconds:
+                        return list(prior[1])
                     self._remove_user_from_reverse_index(comp_key)
-
                 if self._backend is not None:
                     backend_scopes = self._backend.get(cache_key)
                     if backend_scopes is not None:
                         return self._store_in_memory(comp_key, now, backend_scopes)
-
-            resolved = PermissionMirror.resolve_allowed_scopes(profile)
-            stored = self._store_in_memory(comp_key, now, resolved)
+            elif prior is None and self._backend is not None:
+                old_scopes = self._backend.get(cache_key) or []
+            stored = self._store_in_memory(
+                comp_key, now, PermissionMirror.resolve_allowed_scopes(profile)
+            )
             if self._backend is not None:
                 self._backend.set(cache_key, stored, self.ttl_seconds)
+                self._sync_redis_indexes_on_write(
+                    profile.tenant_id, profile.user_id, stored, old_scopes
+                )
             return list(stored)
+
+    def _invalidate_user_locked(self, user_id: str, tenant_id: UUID | None = None) -> int:
+        if tenant_id is not None:
+            mem_scopes = self._remove_user_from_reverse_index(
+                self._composite_key(tenant_id, user_id)
+            )
+            return self._evict_backend_entry(tenant_id, user_id, mem_scopes)
+        evicted = 0
+        matching_keys: list[str] = []
+        for k in self._cache:
+            _tid_part, sep, uid_part = k.partition(":")
+            if (sep and uid_part == user_id) or (not sep and k == user_id):
+                matching_keys.append(k)
+        for ck in matching_keys:
+            tid_str, sep, uid = ck.partition(":")
+            mem_scopes = self._remove_user_from_reverse_index(ck)
+            if sep:
+                with contextlib.suppress(ValueError):
+                    evicted += self._evict_backend_entry(UUID(tid_str), uid, mem_scopes)
+            elif mem_scopes is not None:
+                evicted += 1
+        if self._backend is not None:
+            evicted += self._evict_backend_entry(DEFAULT_TENANT_ID, user_id, None)
+            client = self._backend_client()
+            if client is not None:
+                esc_pfx = _escape_redis_glob(self._full_key(self.key_prefix))
+                esc_uid = _escape_redis_glob(user_id)
+                for full_key in _scan_client_keys(client, f"{esc_pfx}*:{esc_uid}"):
+                    parsed = self._parse_user_cache_key(full_key)
+                    if (
+                        parsed is not None
+                        and parsed[1] == user_id
+                        and parsed[0] != DEFAULT_TENANT_ID
+                    ):
+                        evicted += self._evict_backend_entry(parsed[0], parsed[1], None)
+        return evicted
 
     def invalidate_user(self, user_id: str, tenant_id: UUID | None = None) -> None:
         """Called upon receiving GitLab/GitHub/Confluence/Jira/SCIM change webhooks."""
         with self._lock:
-            if tenant_id is not None:
-                self._remove_user_from_reverse_index(self._composite_key(tenant_id, user_id))
-                if self._backend is not None:
-                    self._backend.delete(self._cache_key(user_id, tenant_id))
-                return
+            self._invalidate_user_locked(user_id, tenant_id=tenant_id)
 
-            suffix = f":{user_id}"
-            matching_comp_keys = [ck for ck in self._cache if ck == user_id or ck.endswith(suffix)]
-            for ck in matching_comp_keys:
-                self._remove_user_from_reverse_index(ck)
-            if self._backend is not None:
-                self._backend.delete(self._cache_key(user_id, DEFAULT_TENANT_ID))
-                client = getattr(self._backend, "_client", None)
-                pattern = f"{self.key_prefix}*{suffix}"
-                matched_redis_keys: list[str] = []
-                if client is not None and hasattr(client, "scan_iter"):
-                    matched_redis_keys = [str(k) for k in client.scan_iter(match=pattern)]
-                elif client is not None and hasattr(client, "keys"):
-                    matched_redis_keys = [str(k) for k in client.keys(pattern)]
-                if matched_redis_keys and client is not None:
-                    client.delete(*matched_redis_keys)
-
-    def invalidate_scope_prefix(self, scope_prefix: str) -> int:
-        """Evicts all cached users holding any scope matching scope_prefix."""
+    def invalidate_tenant(self, tenant_id: UUID | str) -> int:
+        """Evicts all cached user entries for tenant_id across local memory and Redis pods."""
+        tid = tenant_id if isinstance(tenant_id, UUID) else UUID(str(tenant_id).strip())
         with self._lock:
-            affected_keys: set[str] = set()
-            for scope, members in self._scope_to_users.items():
-                if scope.startswith(scope_prefix):
-                    affected_keys.update(members)
-            for comp_key in affected_keys:
-                if ":" in comp_key:
-                    tid_str, uid = comp_key.split(":", 1)
-                    try:
-                        self.invalidate_user(uid, tenant_id=UUID(tid_str))
-                        continue
-                    except ValueError:
-                        pass
-                self.invalidate_user(comp_key)
-            return len(affected_keys)
+            tid_prefix = f"{tid}:"
+            user_ids = {ck[len(tid_prefix) :] for ck in self._cache if ck.startswith(tid_prefix)}
+            client = self._backend_client()
+            if client is not None:
+                indexed = self._run_set_op(client, "smembers", self._tenant_key(tid))
+                if isinstance(indexed, set):
+                    user_ids.update(
+                        m.decode("utf-8") if isinstance(m, bytes) else str(m) for m in indexed
+                    )
+                esc_pfx = _escape_redis_glob(self._full_key(self.key_prefix))
+                esc_tid = _escape_redis_glob(str(tid))
+                for full_key in _scan_client_keys(client, f"{esc_pfx}{esc_tid}:*"):
+                    parsed = self._parse_user_cache_key(full_key)
+                    if parsed is not None and parsed[0] == tid:
+                        user_ids.add(parsed[1])
+            evicted = sum(
+                self._invalidate_user_locked(uid, tenant_id=tid) for uid in sorted(user_ids)
+            )
+            if client is not None:
+                client.delete(self._tenant_key(tid))
+                esc_marker = _escape_redis_glob(self._idx_marker("scope_idx"))
+                esc_tid = _escape_redis_glob(str(tid))
+                rem_idx = _scan_client_keys(client, f"{esc_marker}{esc_tid}:*")
+                if rem_idx:
+                    client.delete(*rem_idx)
+            return evicted
 
-    def process_revocation_webhook(self, source_type: str, payload: Mapping[str, Any]) -> list[str]:
+    def _collect_scope_prefix_targets(
+        self, scope_prefix: str, *, tenant_id: UUID | None = None
+    ) -> set[tuple[UUID, str]]:
+        targets: set[tuple[UUID, str]] = set()
+        for scope, members in self._scope_to_users.items():
+            if scope.startswith(scope_prefix):
+                for ck in members:
+                    parsed = self._split_tenant_suffix(ck, "")
+                    if parsed is not None and (tenant_id is None or parsed[0] == tenant_id):
+                        targets.add(parsed)
+        client = self._backend_client()
+        if client is not None and self._backend is not None:
+            esc_marker = _escape_redis_glob(self._idx_marker("scope_idx"))
+            esc_scope = _escape_redis_glob(scope_prefix)
+            tid_pat = _escape_redis_glob(str(tenant_id)) if tenant_id is not None else "*"
+            idx_pat = f"{esc_marker}{tid_pat}:{esc_scope}*"
+            sets_available = hasattr(client, "smembers")
+            if sets_available:
+                for idx_key in _scan_client_keys(client, idx_pat):
+                    p_idx = self._parse_scope_index_key(idx_key)
+                    if (
+                        p_idx is None
+                        or (tenant_id is not None and p_idx[0] != tenant_id)
+                        or not p_idx[1].startswith(scope_prefix)
+                    ):
+                        continue
+                    members_res = self._run_set_op(client, "smembers", idx_key)
+                    if not isinstance(members_res, set):
+                        sets_available = False
+                        break
+                    for m in members_res:
+                        uid_str = m.decode("utf-8") if isinstance(m, bytes) else str(m)
+                        targets.add((p_idx[0], uid_str))
+            if not sets_available:
+                esc_pfx = _escape_redis_glob(self._full_key(self.key_prefix))
+                user_pat = (
+                    f"{esc_pfx}{_escape_redis_glob(str(tenant_id))}:*"
+                    if tenant_id is not None
+                    else f"{esc_pfx}*"
+                )
+                for full_key in _scan_client_keys(client, user_pat):
+                    p_user = self._parse_user_cache_key(full_key)
+                    if p_user is None or (tenant_id is not None and p_user[0] != tenant_id):
+                        continue
+                    scopes = self._backend.get(self._cache_key(p_user[1], p_user[0]))
+                    if scopes and any(s.startswith(scope_prefix) for s in scopes):
+                        targets.add(p_user)
+        return targets
+
+    def invalidate_scope_prefix(
+        self, scope_prefix: str, *, tenant_id: UUID | str | None = None
+    ) -> int:
+        """Evicts all cached users holding any scope matching scope_prefix across pods."""
+        target_tid: UUID | None = None
+        if tenant_id is not None:
+            target_tid = tenant_id if isinstance(tenant_id, UUID) else UUID(str(tenant_id).strip())
+        with self._lock:
+            targets = self._collect_scope_prefix_targets(scope_prefix, tenant_id=target_tid)
+            evicted = 0
+            for tid, uid in sorted(targets, key=lambda item: (str(item[0]), item[1])):
+                evicted += self._invalidate_user_locked(uid, tenant_id=tid)
+            return evicted
+
+    def process_revocation_webhook(
+        self,
+        source_type: str,
+        payload: Mapping[str, Any],
+        *,
+        tenant_id: UUID | str | None = None,
+    ) -> list[str]:
         """Processes membership/permission/restriction revocation webhooks across providers."""
         src = source_type.strip().lower()
         supported = {
@@ -855,6 +1080,15 @@ class CachedPermissionMirrorService:
         }
         if src not in supported:
             raise ValueError(f"Unsupported revocation webhook source_type: '{source_type}'")
+
+        raw_tid: str | UUID | None = tenant_id
+        if raw_tid is None:
+            raw_tid = _extract_str(payload, "tenant_id", "tenantId")
+            if raw_tid is None and isinstance(payload.get("tenant"), Mapping):
+                raw_tid = _extract_str(payload["tenant"], "tenant_id", "id")
+        target_tid: UUID | None = None
+        if raw_tid is not None:
+            target_tid = raw_tid if isinstance(raw_tid, UUID) else UUID(str(raw_tid).strip())
 
         with self._lock:
             invalidated: set[str] = set()
@@ -939,25 +1173,17 @@ class CachedPermissionMirrorService:
                 if project_key:
                     scope_prefixes.append(f"jira:project:{sanitize_scope_identifier(project_key)}:")
 
-            invalidated_targets: set[tuple[str, UUID | None]] = set()
-            for uid in invalidated:
-                invalidated_targets.add((uid, None))
+            invalidated_targets: set[tuple[str, UUID | None]] = {
+                (uid, target_tid) for uid in invalidated
+            }
 
             for prefix in scope_prefixes:
-                for scope, comp_keys in list(self._scope_to_users.items()):
-                    if scope.startswith(prefix):
-                        for comp_key in comp_keys:
-                            if ":" in comp_key:
-                                tid_str, uid = comp_key.split(":", 1)
-                                try:
-                                    invalidated_targets.add((uid, UUID(tid_str)))
-                                    continue
-                                except ValueError:
-                                    pass
-                            invalidated_targets.add((comp_key, None))
+                targets = self._collect_scope_prefix_targets(prefix, tenant_id=target_tid)
+                for p_tid, p_uid in targets:
+                    invalidated_targets.add((p_uid, p_tid))
 
-            for uid, target_tid in invalidated_targets:
-                self.invalidate_user(uid, tenant_id=target_tid)
+            for uid, resolved_tid in invalidated_targets:
+                self._invalidate_user_locked(uid, tenant_id=resolved_tid)
 
             return sorted({uid for uid, _ in invalidated_targets})
 

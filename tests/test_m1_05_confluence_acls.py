@@ -411,3 +411,291 @@ def test_confluence_429_propagates_from_ancestor_and_restriction_fetches() -> No
         )
     assert exc_info_2.value.status_code == 429
     assert exc_info_2.value.retry_after_seconds == 9.0
+
+
+@pytest.mark.postgres
+def test_confluence_tombstone_and_scope_sync_purge_doc_graph_tables(
+    ephemeral_pg_domain: str,
+) -> None:
+    """Revoking scopes or tombstoning Confluence pages syncs/deletes graph & summary tables."""
+    from datetime import date
+    from uuid import uuid4
+
+    from context_scout.db.schema import ConfluencePageRecord, DocChunkRecord
+    from context_scout.schemas.contracts import DEFAULT_TENANT_ID, DocumentScope
+    from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
+
+    settings = ScoutSettings()
+    ingest_mgr = RLSConnectionManager(settings.db_app_url, pool_role=PoolRole.INGESTION)
+    read_mgr = RLSConnectionManager(settings.db_app_url)
+    pg_repo = PostgresRLSRepository()
+
+    alice_scope = "confluence:space:ENG:principal:alice:read"
+    bob_scope = "confluence:space:ENG:principal:bob:read"
+    shared_scopes = [alice_scope, bob_scope]
+    vec = [1.0 / (768.0**0.5)] * 768
+    now = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
+
+    ingest_principal = PrincipalContext(
+        user_id="conf-graph-ingest",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["system:connector_ingest", *shared_scopes],
+        tenant_id=DEFAULT_TENANT_ID,
+    )
+    alice_principal = PrincipalContext(
+        user_id="alice",
+        role=RoleType.ENGINEER,
+        allowed_scopes=[alice_scope],
+        tenant_id=DEFAULT_TENANT_ID,
+    )
+    bob_principal = PrincipalContext(
+        user_id="bob",
+        role=RoleType.ENGINEER,
+        allowed_scopes=[bob_scope],
+        tenant_id=DEFAULT_TENANT_ID,
+    )
+
+    with ingest_mgr.scoped_transaction(ingest_principal, enable_hnsw_iterative_scan=False) as conn:
+        for pid, title in (("cf-p1", "Restricted Design"), ("cf-p2", "Companion Runbook")):
+            pg_repo.insert_confluence_page(
+                conn,
+                ConfluencePageRecord(
+                    page_id=uuid4(),
+                    domain_id=ephemeral_pg_domain,
+                    confluence_page_id=pid,
+                    space_key="ENG",
+                    title=title,
+                    version_number=1,
+                    author_username="author-1",
+                    source_url=f"https://mock.atlassian.net/wiki/spaces/ENG/pages/{pid}",
+                    allowed_scopes=list(shared_scopes),
+                    last_modified_at=now,
+                    tenant_id=DEFAULT_TENANT_ID,
+                ),
+            )
+
+        chunks = [
+            DocChunkRecord(
+                chunk_id=uuid4(),
+                domain_id=ephemeral_pg_domain,
+                doc_id="confluence:cf-p1",
+                doc_title="Restricted Design",
+                source_uri="https://mock.atlassian.net/wiki/spaces/ENG/pages/cf-p1",
+                market_scope=DocumentScope.ENTERPRISE_DOC,
+                published_date=date(2026, 11, 18),
+                authority_weight=1.0,
+                section_heading="Overview",
+                contextual_header="Restricted Design",
+                verbatim_content="Payment gateway token rotation policy for cf-p1.",
+                metadata_json={},
+                allowed_scopes=list(shared_scopes),
+                embedding=vec,
+                source_type="confluence",
+                tenant_id=DEFAULT_TENANT_ID,
+            ),
+            DocChunkRecord(
+                chunk_id=uuid4(),
+                domain_id=ephemeral_pg_domain,
+                doc_id="confluence:cf-p2",
+                doc_title="Companion Runbook",
+                source_uri="https://mock.atlassian.net/wiki/spaces/ENG/pages/cf-p2",
+                market_scope=DocumentScope.ENTERPRISE_DOC,
+                published_date=date(2026, 11, 18),
+                authority_weight=1.0,
+                section_heading="Overview",
+                contextual_header="Companion Runbook",
+                verbatim_content="Payment gateway operational runbook for cf-p2.",
+                metadata_json={},
+                allowed_scopes=list(shared_scopes),
+                embedding=vec,
+                source_type="confluence",
+                tenant_id=DEFAULT_TENANT_ID,
+            ),
+        ]
+        pg_repo.insert_doc_chunks_batch(conn, chunks)
+        mirror_chunks_to_whole_docs(conn, chunks, tenant_id=DEFAULT_TENANT_ID)
+
+        for did, title in (
+            ("confluence:cf-p1", "Restricted Design"),
+            ("confluence:cf-p2", "Companion Runbook"),
+        ):
+            pg_repo.upsert_doc_summary(
+                conn,
+                tenant_id=DEFAULT_TENANT_ID,
+                domain_id=ephemeral_pg_domain,
+                doc_id=did,
+                source_type="confluence",
+                doc_title=title,
+                published_date=now,
+                summary_text=f"Summary for {title} covering payment-gateway.",
+                embedding=vec,
+                acl_allow_principals=list(shared_scopes),
+            )
+        pg_repo.upsert_doc_entities(
+            conn,
+            tenant_id=DEFAULT_TENANT_ID,
+            domain_id=ephemeral_pg_domain,
+            entities=[
+                {
+                    "doc_id": "confluence:cf-p1",
+                    "entity_norm": "payment-gateway",
+                    "entity_kind": "service",
+                    "mention_count": 2,
+                    "acl_allow_principals": list(shared_scopes),
+                },
+                {
+                    "doc_id": "confluence:cf-p2",
+                    "entity_norm": "payment-gateway",
+                    "entity_kind": "service",
+                    "mention_count": 2,
+                    "acl_allow_principals": list(shared_scopes),
+                },
+            ],
+        )
+        pg_repo.upsert_doc_edges(
+            conn,
+            tenant_id=DEFAULT_TENANT_ID,
+            domain_id=ephemeral_pg_domain,
+            edges=[
+                {
+                    "src_doc_id": "confluence:cf-p1",
+                    "dst_doc_id": "confluence:cf-p2",
+                    "edge_kind": "REFERENCES",
+                    "weight": 1.0,
+                    "acl_allow_principals": list(shared_scopes),
+                },
+                {
+                    "src_doc_id": "confluence:cf-p2",
+                    "dst_doc_id": "confluence:cf-p1",
+                    "edge_kind": "RELATED_TO",
+                    "weight": 1.0,
+                    "acl_allow_principals": list(shared_scopes),
+                },
+            ],
+        )
+
+        # Narrow cf-p1 ACL to bob only (revoking alice)
+        pg_repo.update_confluence_allowed_scopes(conn, ephemeral_pg_domain, "cf-p1", [bob_scope])
+
+    # Alice (revoked) must see zero summary, entity, edge, or whole-doc rows for cf-p1
+    with read_mgr.scoped_transaction(alice_principal, enable_hnsw_iterative_scan=False) as a_conn:
+        a_sum = a_conn.execute(
+            "SELECT doc_id FROM doc_summaries "
+            "WHERE domain_id = %s AND doc_id = 'confluence:cf-p1';",
+            (ephemeral_pg_domain,),
+        ).fetchall()
+        a_ent = a_conn.execute(
+            "SELECT doc_id FROM doc_entities WHERE domain_id = %s AND doc_id = 'confluence:cf-p1';",
+            (ephemeral_pg_domain,),
+        ).fetchall()
+        a_edg = a_conn.execute(
+            """
+            SELECT src_doc_id, dst_doc_id FROM doc_edges
+            WHERE domain_id = %s
+              AND (src_doc_id = 'confluence:cf-p1' OR dst_doc_id = 'confluence:cf-p1');
+            """,
+            (ephemeral_pg_domain,),
+        ).fetchall()
+        assert a_sum == []
+        assert a_ent == []
+        assert a_edg == []
+        assert [
+            h.doc_id
+            for h in pg_repo.search_docs_by_summary_vec(a_conn, ephemeral_pg_domain, vec, top_k=10)
+        ] == ["confluence:cf-p2"]
+        assert (
+            pg_repo.expand_entity_neighbors(a_conn, ephemeral_pg_domain, ["confluence:cf-p2"]) == []
+        )
+
+    # Bob retains access and sees synchronized acl_allow_principals on cf-p1
+    with read_mgr.scoped_transaction(bob_principal, enable_hnsw_iterative_scan=False) as b_conn:
+        b_sum_acl = b_conn.execute(
+            "SELECT acl_allow_principals FROM doc_summaries "
+            "WHERE domain_id = %s AND doc_id = 'confluence:cf-p1';",
+            (ephemeral_pg_domain,),
+        ).fetchone()
+        b_ent_acl = b_conn.execute(
+            "SELECT acl_allow_principals FROM doc_entities "
+            "WHERE domain_id = %s AND doc_id = 'confluence:cf-p1';",
+            (ephemeral_pg_domain,),
+        ).fetchone()
+        b_edg_acls = b_conn.execute(
+            """
+            SELECT acl_allow_principals FROM doc_edges
+            WHERE domain_id = %s
+              AND (src_doc_id = 'confluence:cf-p1' OR dst_doc_id = 'confluence:cf-p1');
+            """,
+            (ephemeral_pg_domain,),
+        ).fetchall()
+        assert b_sum_acl is not None and b_sum_acl[0] == [bob_scope]
+        assert b_ent_acl is not None and b_ent_acl[0] == [bob_scope]
+        assert len(b_edg_acls) == 2
+        assert all(row[0] == [bob_scope] for row in b_edg_acls)
+
+    # Tombstone cf-p1 -> deletes doc_summaries, doc_entities, doc_edges, and whole_documents
+    with ingest_mgr.scoped_transaction(ingest_principal, enable_hnsw_iterative_scan=False) as conn:
+        pg_repo.tombstone_confluence_pages(conn, ephemeral_pg_domain, ["cf-p1"])
+
+        for tbl, col in (
+            ("doc_summaries", "doc_id"),
+            ("doc_entities", "doc_id"),
+            ("whole_documents", "doc_id"),
+        ):
+            rem = conn.execute(
+                f"SELECT COUNT(*) FROM {tbl} WHERE domain_id = %s AND {col} = 'confluence:cf-p1';",
+                (ephemeral_pg_domain,),
+            ).fetchone()
+            assert rem == (0,), f"Expected 0 tombstoned rows in {tbl}, got {rem}"
+        rem_edges = conn.execute(
+            """
+            SELECT COUNT(*) FROM doc_edges
+            WHERE domain_id = %s
+              AND (src_doc_id = 'confluence:cf-p1' OR dst_doc_id = 'confluence:cf-p1');
+            """,
+            (ephemeral_pg_domain,),
+        ).fetchone()
+        assert rem_edges == (0,)
+        # Companion cf-p2 must stay intact
+        rem_p2 = conn.execute(
+            "SELECT COUNT(*) FROM doc_summaries "
+            "WHERE domain_id = %s AND doc_id = 'confluence:cf-p2';",
+            (ephemeral_pg_domain,),
+        ).fetchone()
+        assert rem_p2 == (1,)
+
+        # Empty-scope ([]) revocation on cf-p2 fail-closed deletes graph & whole-doc rows
+        pg_repo.upsert_doc_edges(
+            conn,
+            tenant_id=DEFAULT_TENANT_ID,
+            domain_id=ephemeral_pg_domain,
+            edges=[
+                {
+                    "src_doc_id": "confluence:cf-p2",
+                    "dst_doc_id": "confluence:cf-aux",
+                    "edge_kind": "REFERENCES",
+                    "weight": 1.0,
+                    "acl_allow_principals": list(shared_scopes),
+                }
+            ],
+        )
+        pg_repo.update_confluence_allowed_scopes(conn, ephemeral_pg_domain, "cf-p2", [])
+
+        for tbl, col in (
+            ("doc_summaries", "doc_id"),
+            ("doc_entities", "doc_id"),
+            ("whole_documents", "doc_id"),
+        ):
+            rem_empty = conn.execute(
+                f"SELECT COUNT(*) FROM {tbl} WHERE domain_id = %s AND {col} = 'confluence:cf-p2';",
+                (ephemeral_pg_domain,),
+            ).fetchone()
+            assert rem_empty == (0,), f"Expected 0 empty-scope rows in {tbl}, got {rem_empty}"
+        rem_empty_edges = conn.execute(
+            """
+            SELECT COUNT(*) FROM doc_edges
+            WHERE domain_id = %s
+              AND (src_doc_id = 'confluence:cf-p2' OR dst_doc_id = 'confluence:cf-p2');
+            """,
+            (ephemeral_pg_domain,),
+        ).fetchone()
+        assert rem_empty_edges == (0,)

@@ -13,6 +13,8 @@ Verifies:
 
 from __future__ import annotations
 
+import builtins
+
 import pytest
 from pydantic import ValidationError
 
@@ -404,3 +406,230 @@ def test_cache_ttl_clamped_to_60s() -> None:
     """M1-05: Cache TTL > 60s is clamped to MAX_ACL_CACHE_TTL_SECONDS."""
     svc = CachedPermissionMirrorService(ttl_seconds=300)
     assert svc.ttl_seconds == MAX_ACL_CACHE_TTL_SECONDS == 60
+
+
+class _RedisGlobSetMock:
+    """In-memory Redis mock supporting Sets (SADD/SREM/SMEMBERS) and escaped glob MATCH."""
+
+    def __init__(self) -> None:
+        self.kv: dict[str, str] = {}
+        self.sets: dict[str, builtins.set[str]] = {}
+        self.ttls: dict[str, int] = {}
+
+    @staticmethod
+    def _redis_glob_to_regex(pattern: str) -> str:
+        import re as _re
+
+        out: list[str] = ["^"]
+        i = 0
+        n = len(pattern)
+        while i < n:
+            ch = pattern[i]
+            if ch == "\\" and i + 1 < n:
+                out.append(_re.escape(pattern[i + 1]))
+                i += 2
+            elif ch == "*":
+                out.append(".*")
+                i += 1
+            elif ch == "?":
+                out.append(".")
+                i += 1
+            elif ch == "[":
+                j = i + 1
+                if j < n and pattern[j] == "]":
+                    j += 1
+                while j < n and pattern[j] != "]":
+                    j += 1
+                if j >= n:
+                    out.append(_re.escape(ch))
+                    i += 1
+                else:
+                    out.append(pattern[i : j + 1])
+                    i = j + 1
+            else:
+                out.append(_re.escape(ch))
+                i += 1
+        out.append("$")
+        return "".join(out)
+
+    def get(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    def set(self, key: str, value: str, ex: int | None = None) -> bool:
+        self.kv[key] = value
+        if ex is not None:
+            self.ttls[key] = ex
+        return True
+
+    def setex(self, key: str, ttl_seconds: int, value: str) -> bool:
+        self.kv[key] = value
+        self.ttls[key] = ttl_seconds
+        return True
+
+    def expire(self, key: str, ttl_seconds: int) -> int:
+        if key in self.kv or key in self.sets:
+            self.ttls[key] = ttl_seconds
+            return 1
+        return 0
+
+    def delete(self, *keys: str) -> int:
+        deleted = 0
+        for k in keys:
+            if k in self.kv:
+                del self.kv[k]
+                deleted += 1
+            if k in self.sets:
+                del self.sets[k]
+                deleted += 1
+        return deleted
+
+    def sadd(self, key: str, *members: str) -> int:
+        bucket = self.sets.setdefault(key, set())
+        before = len(bucket)
+        for m in members:
+            bucket.add(str(m))
+        return len(bucket) - before
+
+    def srem(self, key: str, *members: str) -> int:
+        bucket = self.sets.get(key)
+        if not bucket:
+            return 0
+        removed = 0
+        for m in members:
+            if str(m) in bucket:
+                bucket.discard(str(m))
+                removed += 1
+        return removed
+
+    def smembers(self, key: str) -> builtins.set[str]:
+        return set(self.sets.get(key, set()))
+
+    def scan_iter(self, match: str = "*") -> list[str]:
+        import re as _re
+
+        rx = _re.compile(self._redis_glob_to_regex(match))
+        all_keys = set(self.kv) | set(self.sets)
+        return sorted(k for k in all_keys if rx.match(k))
+
+    def keys(self, pattern: str = "*") -> list[str]:
+        return self.scan_iter(match=pattern)
+
+
+def test_multi_pod_redis_reverse_scope_index_revocation_with_tenant_id() -> None:
+    """Pod B with empty _scope_to_users evicts Pod A's cached user via Redis scope_idx."""
+    import uuid
+
+    shared_redis = _RedisGlobSetMock()
+    pod_a = CachedPermissionMirrorService(ttl_seconds=60, redis_client=shared_redis)
+    pod_b = CachedPermissionMirrorService(ttl_seconds=60, redis_client=shared_redis)
+    pod_c = CachedPermissionMirrorService(ttl_seconds=60, redis_client=shared_redis)
+
+    tenant_a = uuid.uuid4()
+    tenant_b = uuid.uuid4()
+
+    prof_a_alice = EnterpriseIdentityProfile(
+        user_id="alice",
+        tenant_id=tenant_a,
+        gitlab_memberships=[
+            GitLabProjectMembership(project_path="fin/ledger", role=GitLabRole.DEVELOPER)
+        ],
+    )
+    prof_b_alice = EnterpriseIdentityProfile(
+        user_id="alice",
+        tenant_id=tenant_b,
+        gitlab_memberships=[
+            GitLabProjectMembership(project_path="fin/ledger", role=GitLabRole.REPORTER)
+        ],
+    )
+    prof_a_carol = EnterpriseIdentityProfile(
+        user_id="carol",
+        tenant_id=tenant_a,
+        gitlab_memberships=[
+            GitLabProjectMembership(project_path="other/svc", role=GitLabRole.REPORTER)
+        ],
+    )
+
+    assert pod_a.get_user_scopes(prof_a_alice) == ["repo:fin/ledger:read", "repo:fin/ledger:write"]
+    assert pod_a.get_user_scopes(prof_b_alice) == ["repo:fin/ledger:read"]
+    assert pod_a.get_user_scopes(prof_a_carol) == ["repo:other/svc:read"]
+    assert any("scope_idx" in k for k in shared_redis.sets)
+
+    # Pod B has ZERO local cache or _scope_to_users entries
+    assert pod_b._cache == {}
+    assert pod_b._scope_to_users == {}
+
+    evicted = pod_b.process_revocation_webhook(
+        "gitlab",
+        {"project": {"path_with_namespace": "fin/ledger"}},
+        tenant_id=tenant_a,
+    )
+    assert "alice" in evicted
+    # Tenant A alice evicted from Redis; Tenant B alice and Tenant A carol untouched
+    assert shared_redis.get(pod_a._cache_key("alice", tenant_a)) is None
+    assert shared_redis.get(pod_a._cache_key("alice", tenant_b)) is not None
+    assert shared_redis.get(pod_a._cache_key("carol", tenant_a)) is not None
+
+    # Pod C (cold) observes mutated permissions for Tenant A alice without stale Redis hit
+    prof_a_alice.gitlab_memberships[0].role = GitLabRole.GUEST
+    assert pod_c.get_user_scopes(prof_a_alice) == []
+    assert PermissionMirror.create_principal_context(prof_a_alice).allowed_scopes == [
+        "unprivileged:user:alice"
+    ]
+
+    # Cross-pod invalidate_scope_prefix and invalidate_tenant also evict Redis entries
+    evicted_prefix = pod_b.invalidate_scope_prefix("repo:other/svc:", tenant_id=tenant_a)
+    assert evicted_prefix >= 1
+    assert shared_redis.get(pod_a._cache_key("carol", tenant_a)) is None
+    assert shared_redis.get(pod_a._cache_key("alice", tenant_b)) is not None
+
+    evicted_tenant = pod_b.invalidate_tenant(tenant_b)
+    assert evicted_tenant >= 1
+    assert shared_redis.get(pod_a._cache_key("alice", tenant_b)) is None
+
+
+def test_invalidate_user_escapes_redis_glob_metacharacters() -> None:
+    """user_id containing *, ?, [, ], \\ must not match or evict unrelated users in Redis."""
+    import uuid
+
+    shared_redis = _RedisGlobSetMock()
+    svc = CachedPermissionMirrorService(ttl_seconds=60, redis_client=shared_redis)
+    tid = uuid.uuid4()
+
+    user_ids = [
+        "alice_2",
+        "alice_admin",
+        "alice*",
+        "bob?1",
+        "bobX1",
+        "carol[1]",
+        "carol1",
+        "dave\\1",
+        "dave1",
+    ]
+    for uid in user_ids:
+        svc.get_user_scopes(
+            EnterpriseIdentityProfile(
+                user_id=uid,
+                tenant_id=tid,
+                gitlab_memberships=[
+                    GitLabProjectMembership(project_path="acme/core", role=GitLabRole.REPORTER)
+                ],
+            )
+        )
+
+    svc.invalidate_user("alice*")
+    assert shared_redis.get(svc._cache_key("alice*", tid)) is None
+    assert shared_redis.get(svc._cache_key("alice_2", tid)) is not None
+    assert shared_redis.get(svc._cache_key("alice_admin", tid)) is not None
+
+    svc.invalidate_user("bob?1")
+    assert shared_redis.get(svc._cache_key("bob?1", tid)) is None
+    assert shared_redis.get(svc._cache_key("bobX1", tid)) is not None
+
+    svc.invalidate_user("carol[1]")
+    assert shared_redis.get(svc._cache_key("carol[1]", tid)) is None
+    assert shared_redis.get(svc._cache_key("carol1", tid)) is not None
+
+    svc.invalidate_user("dave\\1")
+    assert shared_redis.get(svc._cache_key("dave\\1", tid)) is None
+    assert shared_redis.get(svc._cache_key("dave1", tid)) is not None

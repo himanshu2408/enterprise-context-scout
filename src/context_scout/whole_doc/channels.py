@@ -537,8 +537,14 @@ class BM25sLexicalChannel:
         assert self._retriever is not None and self._doc_ids is not None
         retriever = self._retriever
         doc_ids = self._doc_ids
+        if not doc_ids or top_k <= 0:
+            return []
         stemmer = self._get_stemmer()
-        fetch_k = top_k if allowed_doc_ids is None else min(len(doc_ids), max(top_k * 4, 1000))
+        fetch_k = (
+            min(len(doc_ids), top_k)
+            if allowed_doc_ids is None
+            else min(len(doc_ids), max(top_k * 4, 1000))
+        )
         q_tokens = bm25s.tokenize(
             [query], stopwords="en", lower=True, stemmer=stemmer, show_progress=False
         )

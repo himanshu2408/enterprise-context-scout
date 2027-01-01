@@ -26,6 +26,7 @@ import logging
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -61,7 +62,11 @@ from context_scout.ops.reconciler_pkg.models import (
 from context_scout.ops.reconciler_pkg.models import (
     StateReconciliationReport as StateReconciliationReport,
 )
+from context_scout.ops.reconciler_pkg.models import (
+    WholeDocAndLexicalDrift as WholeDocAndLexicalDrift,
+)
 from context_scout.ops.reconciler_pkg.pg_drift_scanner import _PgDriftScannerMixin
+from context_scout.ops.reconciler_pkg.whole_doc_and_lexical import _WholeDocAndLexicalMixin
 from context_scout.ops.reconciler_pkg.zoekt_and_adapters import _ZoektAndAdaptersMixin
 from context_scout.queue.task_queue import PostgresTaskQueue, TaskQueueProtocol
 from context_scout.retrieval.embedder import EmbeddingProviderSPI
@@ -80,6 +85,7 @@ class StateReconciler(
     _PgDriftScannerMixin,
     _EmbeddingReconcilerMixin,
     _ZoektAndAdaptersMixin,
+    _WholeDocAndLexicalMixin,
 ):
     """Post-PITR multi-store reconciler for PG17/Cloud SQL, Zoekt, GCS/S3, and vLLM pods."""
 
@@ -98,12 +104,17 @@ class StateReconciler(
         embedder: EmbeddingProviderSPI | None = None,
         permission_cache: Any | None = None,
         settings: ScoutSettings | None = None,
+        domains_dir: Path | str | None = None,
         promote_last_known_good_adapter: bool = True,
         prune_orphan_objects: bool = False,
         stale_task_seconds: int = 0,
         reconcile_batch_size: int = 64,
     ) -> None:
         self._settings = settings or ScoutSettings()
+        self._explicit_domains_dir = domains_dir is not None
+        self._domains_dir = (
+            Path(domains_dir) if domains_dir is not None else self._settings.domains_dir
+        )
         if connection_manager is not None:
             self._validate_non_admin_rls_manager(connection_manager, self._settings)
 
@@ -563,6 +574,28 @@ class StateReconciler(
             zoekt_reindexed_files += rf
 
         # ------------------------------------------------------------------
+        # Plane 1d: Reconcile whole_documents, doc graph, lexical stats, & bm25s
+        # ------------------------------------------------------------------
+        if is_pg:
+            assert self.connection_manager is not None
+            with self.connection_manager.scoped_transaction(
+                principal, enable_hnsw_iterative_scan=False
+            ) as conn:
+                self._assert_pg_session_non_bypass_rls(conn)
+                whole_doc_lexical_drift = self._reconcile_whole_docs_and_lexical_pg(
+                    conn,
+                    principal=principal,
+                    domain_id=clean_domain,
+                    warnings=warnings,
+                )
+        else:
+            whole_doc_lexical_drift = self._reconcile_whole_docs_bm25s_inmemory(
+                principal=principal,
+                domain_id=clean_domain,
+                warnings=warnings,
+            )
+
+        # ------------------------------------------------------------------
         # Plane 2: Reconcile Embedding Watermarks (`embedding_spaces`)
         # ------------------------------------------------------------------
         if is_pg:
@@ -630,6 +663,14 @@ class StateReconciler(
             or adapter_drift.retired_broken_artifacts
             or adapter_drift.orphaned_object_keys
             or stale_tasks_reclaimed > 0
+            or whole_doc_lexical_drift.whole_docs_mirrored > 0
+            or whole_doc_lexical_drift.whole_docs_pruned > 0
+            or whole_doc_lexical_drift.whole_docs_acl_synced > 0
+            or whole_doc_lexical_drift.doc_graph_orphans_deleted > 0
+            or whole_doc_lexical_drift.doc_graph_acls_synced > 0
+            or whole_doc_lexical_drift.lexical_rows_repaired > 0
+            or whole_doc_lexical_drift.lexical_stats_rebuilt
+            or whole_doc_lexical_drift.bm25s_action != "none"
         )
 
         unhealed_markers = (
@@ -640,6 +681,8 @@ class StateReconciler(
             "adaptersyncsidecar failed",
             "adaptersyncsidecar reconciliation failed",
             "fail-closed embedding reconciliation deferred",
+            "failed rebuilding whole_doc_bm25s",
+            "failed pruning whole_doc_bm25s",
         )
         healed = embedding_drift.unhealed_rows == 0 and not any(
             any(marker in w.lower() for marker in unhealed_markers) for w in warnings
@@ -666,6 +709,11 @@ class StateReconciler(
                 "retired_broken_artifacts": adapter_drift.retired_broken_artifacts,
                 "promoted_artifact_id": adapter_drift.promoted_artifact_id,
                 "stale_tasks_reclaimed": stale_tasks_reclaimed,
+                "whole_docs_mirrored": whole_doc_lexical_drift.whole_docs_mirrored,
+                "whole_docs_pruned": whole_doc_lexical_drift.whole_docs_pruned,
+                "doc_graph_orphans_deleted": whole_doc_lexical_drift.doc_graph_orphans_deleted,
+                "lexical_rows_repaired": whole_doc_lexical_drift.lexical_rows_repaired,
+                "bm25s_action": whole_doc_lexical_drift.bm25s_action,
             },
         )
 
@@ -687,6 +735,7 @@ class StateReconciler(
             permission_cache_invalidated=perm_invalidated,
             elapsed_seconds=elapsed_seconds,
             warnings=warnings,
+            whole_doc_lexical_drift=whole_doc_lexical_drift,
         )
 
 
@@ -697,4 +746,5 @@ __all__ = [
     "StateReconciler",
     "StateReconcilerError",
     "StateReconciliationReport",
+    "WholeDocAndLexicalDrift",
 ]

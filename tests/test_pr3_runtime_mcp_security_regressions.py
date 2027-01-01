@@ -890,3 +890,169 @@ def test_resp2_clients_private_ca_tls_handshake_and_fail_closed(
         stop_event.set()
         listener.close()
         srv_thread.join(timeout=2.0)
+
+
+def test_handoff_preview_server_side_quote_verification_and_doc_uri_brief_path() -> None:
+    """ASI09: preview_handoff verifies DocCitationSpan quotes server-side and maps doc:// URIs."""
+    from fastapi.testclient import TestClient
+
+    from context_scout.api.dependencies import create_signed_principal_token, get_repository
+    from context_scout.api.main import app
+    from context_scout.schemas.contracts import (
+        DocCitationSpan,
+        ImplementationContextPack,
+        PreFlightValidationReport,
+    )
+
+    repo = InMemoryRLSRepository()
+    tenant_id = uuid4()
+    eng_principal = PrincipalContext(
+        user_id="asi09_handoff_eng",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng"],
+        tenant_id=tenant_id,
+    )
+    ingest_principal = PrincipalContext(
+        user_id="asi09_ingest",
+        role=RoleType.ENGINEER,
+        allowed_scopes=["public_eng", "exec_only"],
+        tenant_id=tenant_id,
+    )
+    chunk_pub_id = uuid4()
+    chunk_secret_id = uuid4()
+    unit_vec = [1.0 / (768.0**0.5)] * 768
+    repo.insert_doc_chunks_batch(
+        ingest_principal,
+        [
+            DbDocChunkRecord(
+                chunk_id=chunk_pub_id,
+                domain_id="enterprise_docs_scout",
+                doc_id="runbook-auth",
+                doc_title="Auth Rotation Policy",
+                source_uri="doc://enterprise_docs_scout/runbook-auth",
+                market_scope=None,
+                published_date=None,
+                authority_weight=1.0,
+                section_heading="Rotation",
+                contextual_header="Auth Rotation Policy",
+                verbatim_content="API signing keys must be rotated every 90 days.",
+                metadata_json={},
+                allowed_scopes=["public_eng"],
+                embedding=unit_vec,
+                tenant_id=tenant_id,
+            ),
+            DbDocChunkRecord(
+                chunk_id=chunk_secret_id,
+                domain_id="enterprise_docs_scout",
+                doc_id="runbook-exec",
+                doc_title="Executive Breakglass",
+                source_uri="doc://enterprise_docs_scout/runbook-exec",
+                market_scope=None,
+                published_date=None,
+                authority_weight=1.0,
+                section_heading="Breakglass",
+                contextual_header="Executive Breakglass",
+                verbatim_content="Executive breakglass root token never expires.",
+                metadata_json={},
+                allowed_scopes=["exec_only"],
+                embedding=unit_vec,
+                tenant_id=tenant_id,
+            ),
+        ],
+    )
+
+    tok = create_signed_principal_token(
+        user_id=eng_principal.user_id,
+        role=RoleType.ENGINEER,
+        allowed_scopes=list(eng_principal.allowed_scopes),
+        tenant_id=tenant_id,
+    )
+    prev_override = app.dependency_overrides.get(get_repository)
+    app.dependency_overrides[get_repository] = lambda: repo
+    client = TestClient(app, headers={"Authorization": f"Bearer {tok}"})
+
+    def _build_doc_pack(citation: DocCitationSpan) -> dict[str, Any]:
+        pack = ImplementationContextPack(
+            trace_id=f"tr_{uuid4().hex[:8]}",
+            domain_id="enterprise_docs_scout",
+            user_task="Document auth key rotation cadence",
+            architectural_execution_plan=["Cite verified auth policy"],
+            code_slices=[],
+            supporting_doc_citations=[citation],
+            preflight_report=PreFlightValidationReport(
+                passed=True,
+                normalized_rrf_score=0.92,
+                citations_verified_100_pct=True,
+            ),
+            local_tokens_consumed=1200,
+            pack_token_count=300,
+        )
+        return pack.model_dump(mode="json")
+
+    try:
+        # 1. Forged quote despite citations_verified_100_pct=True -> HTTP 400
+        forged_res = client.post(
+            "/api/v1/handoff/preview",
+            json={
+                "pack": _build_doc_pack(
+                    DocCitationSpan(
+                        chunk_id=str(chunk_pub_id),
+                        doc_id="runbook-auth",
+                        doc_title="Auth Rotation Policy",
+                        source_uri="doc://enterprise_docs_scout/runbook-auth",
+                        section_heading="Rotation",
+                        verbatim_quote="API signing keys never need rotation.",
+                    )
+                ),
+                "model_id": "gemini-3.8-flash",
+            },
+        )
+        assert forged_res.status_code == 400
+
+        # 2. Unauthorized doc_id (exec_only) cited by public_eng engineer -> HTTP 400
+        unauth_doc_res = client.post(
+            "/api/v1/handoff/preview",
+            json={
+                "pack": _build_doc_pack(
+                    DocCitationSpan(
+                        chunk_id=str(chunk_secret_id),
+                        doc_id="runbook-exec",
+                        doc_title="Executive Breakglass",
+                        source_uri="doc://enterprise_docs_scout/runbook-exec",
+                        section_heading="Breakglass",
+                        verbatim_quote="Executive breakglass root token never expires.",
+                    )
+                ),
+                "model_id": "gemini-3.8-flash",
+            },
+        )
+        assert unauth_doc_res.status_code == 400
+
+        # 3. Verified doc://domain/doc_id citation -> HTTP 200 and clean CONTEXT_BRIEF.md path
+        ok_res = client.post(
+            "/api/v1/handoff/preview",
+            json={
+                "pack": _build_doc_pack(
+                    DocCitationSpan(
+                        chunk_id=str(chunk_pub_id),
+                        doc_id="runbook-auth",
+                        doc_title="Auth Rotation Policy",
+                        source_uri="doc://enterprise_docs_scout/runbook-auth",
+                        section_heading="Rotation",
+                        verbatim_quote="API signing keys must be rotated every 90 days.",
+                    )
+                ),
+                "model_id": "gemini-3.8-flash",
+            },
+        )
+        assert ok_res.status_code == 200, ok_res.text
+        payload = ok_res.json()
+        assert payload["target_files"] == ["CONTEXT_BRIEF.md"]
+        assert "--- a/CONTEXT_BRIEF.md" in payload["patch_diff"]
+        assert "+++ b/CONTEXT_BRIEF.md" in payload["patch_diff"]
+        assert "//enterprise_docs_scout/runbook-auth" not in payload["patch_diff"]
+    finally:
+        if prev_override is None:
+            app.dependency_overrides.pop(get_repository, None)
+        else:
+            app.dependency_overrides[get_repository] = prev_override
