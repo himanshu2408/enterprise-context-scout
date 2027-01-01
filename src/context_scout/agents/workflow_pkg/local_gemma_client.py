@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import logging
@@ -11,7 +12,7 @@ import urllib.request
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
@@ -400,14 +401,14 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
     def _get_or_load_mlx_model(
         self,
         mlx_model_id: str,
-        cache_key: str,
-        adapter_path: str | None,
+        cache_key: str = "",
+        adapter_path: str | None = None,
         loader_fn: Callable[..., Any] | None = None,
         *,
         use_helper_slot: bool = False,
     ) -> tuple[Any, Any]:
         """Loads primary (>=10B) and helper (<=4.5B) MLX weights in separate 1-slot caches."""
-        _ = use_helper_slot
+        _ = (cache_key, use_helper_slot)
         cache = (
             get_helper_mlx_cache()
             if is_compact_helper_mlx_model(mlx_model_id)
@@ -418,8 +419,47 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
             adapter_path=adapter_path,
             loader_fn=loader_fn,
             weight_format_fn=detect_adapter_weight_format,
-            legacy_key=cache_key,
         )
+
+    @contextlib.contextmanager
+    def _acquire_mlx_lease(
+        self,
+        mlx_model_id: str,
+        cache_key: str,
+        adapter_path: str | None,
+        loader_fn: Callable[..., Any] | None = None,
+        *,
+        use_helper_slot: bool = False,
+    ) -> Iterator[tuple[Any, Any]]:
+        """Acquires an eviction-blocking generation lease on the active MLX cache slot."""
+        cache = (
+            get_helper_mlx_cache()
+            if is_compact_helper_mlx_model(mlx_model_id)
+            else get_process_mlx_cache()
+        )
+        if getattr(self._get_or_load_mlx_model, "__func__", None) is (
+            LocalGemmaClient._get_or_load_mlx_model
+        ):
+            with cache.acquire_lease(
+                model_id=mlx_model_id,
+                adapter_path=adapter_path,
+                loader_fn=loader_fn,
+                weight_format_fn=detect_adapter_weight_format,
+            ) as pair:
+                yield pair
+            return
+        with cache.hold_lease(
+            model_id=mlx_model_id,
+            adapter_path=adapter_path,
+            weight_format_fn=detect_adapter_weight_format,
+        ):
+            yield self._get_or_load_mlx_model(
+                mlx_model_id=mlx_model_id,
+                cache_key=cache_key,
+                adapter_path=adapter_path,
+                loader_fn=loader_fn,
+                use_helper_slot=use_helper_slot,
+            )
 
     def get_active_adapter(self, domain_id: str) -> AdapterSlot | None:
         """Retrieves active adapter slot from pool for zero-cost in-memory swapping."""
@@ -724,14 +764,16 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         )
 
         lock_timeout_s = max(float(self.timeout_seconds), 60.0)
-        with GPUMutualExclusionLock(timeout_seconds=lock_timeout_s, poll_interval=0.01):
-            model, tokenizer = self._get_or_load_mlx_model(
+        with (
+            GPUMutualExclusionLock(timeout_seconds=lock_timeout_s, poll_interval=0.01),
+            self._acquire_mlx_lease(
                 mlx_model_id=mlx_model_id,
                 cache_key=cache_key,
                 adapter_path=adapter_path,
                 loader_fn=mlx_lm.load,
                 use_helper_slot=is_compact_helper_mlx_model(mlx_model_id),
-            )
+            ) as (model, tokenizer),
+        ):
             formatted = format_mlx_chat_prompt(
                 tokenizer,
                 prompt,

@@ -201,7 +201,7 @@ vllm:
     tag: "v0.34.0"
   amdImage:
     repository: rocm/vllm
-    tag: "latest"
+    tag: "rocm7.14.1_cdna_ubuntu24.04_py3.14_pytorch_2.11_vllm_0.23.0"
   modelCache:
     persistence:
       enabled: false
@@ -248,7 +248,7 @@ zoekt:
   replicaCount: 1
   image:
     repository: sourcegraph/zoekt-webserver
-    tag: "latest"
+    tag: "5.11.0"
   port: 6070
   service:
     type: ClusterIP

@@ -9,11 +9,11 @@ from datetime import UTC, datetime
 from typing import Any, Final
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
-import tree_sitter_language_pack as tslp
 import yaml
 from tree_sitter import Node, Parser
 
 from context_scout.ast_engine.extractor import ParseDiagnostics, _node_text, inspect_tree_errors
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.db.schema import (
     ASTSymbolRecord,
     CodeFileRecord,
@@ -25,7 +25,7 @@ from context_scout.schemas.contracts import DEFAULT_TENANT_ID
 
 logger = logging.getLogger(__name__)
 
-_PARSER_CACHE: dict[str, Parser] = {}
+_PARSER_STATE = ThreadLocalParserState()
 
 _LANG_TO_TSLP: Final[dict[str, str]] = {
     "python": "python",
@@ -152,16 +152,11 @@ def _get_parser(lang_key: str) -> Parser | None:
     ts_name = _LANG_TO_TSLP.get(lang_key.lower())
     if ts_name is None:
         return None
-    cached = _PARSER_CACHE.get(ts_name)
-    if cached is not None:
-        return cached
     try:
-        parser = tslp.get_parser(ts_name)  # type: ignore[arg-type]
+        return _PARSER_STATE.get_tslp_parser(ts_name)
     except Exception as exc:
         logger.debug("Tree-sitter parser lookup failed for '%s': %s", ts_name, exc)
         return None
-    _PARSER_CACHE[ts_name] = parser
-    return parser
 
 
 def _resolve_lang(language: str, file_path: str) -> str:
@@ -613,7 +608,15 @@ class SideEffectExtractor:
     """Tree-sitter AST-backed extractor cataloging Pillar 5 side effects with fail-closed bounds."""
 
     def __init__(self) -> None:
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     def extract_from_code_file(
         self,

@@ -95,7 +95,7 @@ jobs:
             | kubeconform -strict -ignore-missing-schemas \
               -schema-location "$SCHEMA_ROOT/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json" \
               -summary
-          trivy config --exit-code 1 --severity CRITICAL deploy/
+          trivy config --exit-code 1 --severity HIGH,CRITICAL deploy/
           for mod in gcp-gke aws-eks azure-aks onprem-k8s; do
             terraform -chdir="deploy/terraform/$mod" fmt -check
             rm -rf "/tmp/tf-mod-$mod"
@@ -417,10 +417,10 @@ jobs:
           docker run --rm --user 65532:65532 --read-only --cap-drop=ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,size=64m \
             --entrypoint /usr/bin/python3 ecs-ci-api:pr7 -c "import importlib.metadata as md, context_scout as cs, context_scout.api.main as m; pkg=md.version('enterprise-context-scout'); assert pkg == cs.__version__ == m.app.version, (pkg, cs.__version__, m.app.version)"
 
-      - name: Trivy CRITICAL Vulnerability & Secret Scan Across All 4 Images
+      - name: Trivy HIGH,CRITICAL Vulnerability & Secret Scan Across All 4 Images
         run: |
           export PATH="$HOME/.local/bin:$PATH"
           for img in ecs-ci-webui:pr7 ecs-ci-sidecar:pr7 ecs-ci-api:pr7 ecs-ci-worker:pr7; do
             echo "Scanning $img..."
-            trivy image --pkg-types library --scanners vuln,secret --ignore-unfixed --severity CRITICAL --exit-code 1 "$img"
+            trivy image --pkg-types os,library --scanners vuln,secret --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 "$img"
           done

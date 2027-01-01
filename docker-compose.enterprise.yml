@@ -56,7 +56,7 @@ services:
       - scout_data_plane
 
   zoekt:
-    image: sourcegraph/zoekt-webserver:latest
+    image: sourcegraph/zoekt-webserver:5.11.0
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
@@ -312,7 +312,7 @@ services:
           "CMD",
           "/usr/bin/python3",
           "-c",
-          "import os, redis; r = redis.from_url(os.environ['SCOUT_REDIS_URL']); r.ping()",
+          "import os, socket, urllib.parse; u = urllib.parse.urlparse(os.environ.get('SCOUT_REDIS_URL') or os.environ['REDIS_URL']);\nwith socket.create_connection((u.hostname or 'redis', u.port or 6379), timeout=3) as s:\n  f = s.makefile('rb')\n  if u.password:\n    args = [b'AUTH'] + ([urllib.parse.unquote(u.username).encode()] if u.username else []) + [urllib.parse.unquote(u.password).encode()]\n    s.sendall(b'*' + str(len(args)).encode() + b'\\r\\n' + b''.join(b'$' + str(len(a)).encode() + b'\\r\\n' + a + b'\\r\\n' for a in args))\n    assert f.readline().startswith(b'+OK'), 'Redis AUTH failed'\n  s.sendall(b'*1\\r\\n$4\\r\\nPING\\r\\n')\n  assert f.readline().startswith(b'+PONG'), 'Redis PING failed'",
         ]
       interval: 30s
       timeout: 5s

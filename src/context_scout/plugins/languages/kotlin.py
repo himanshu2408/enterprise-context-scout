@@ -6,7 +6,6 @@ import logging
 import re
 from pathlib import Path
 
-import tree_sitter_language_pack as tslp
 from tree_sitter import Node, Parser
 
 from context_scout.ast_engine.extractor import (
@@ -14,6 +13,7 @@ from context_scout.ast_engine.extractor import (
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -79,8 +79,11 @@ _GRADLE_KTS_DEP_RE = re.compile(
 )
 
 
+_KOTLIN_PARSER_STATE = ThreadLocalParserState()
+
+
 def _get_kotlin_parser() -> Parser:
-    return tslp.get_parser("kotlin")
+    return _KOTLIN_PARSER_STATE.get_tslp_parser("kotlin")
 
 
 def _unquote_kt_string(raw: str) -> str:
@@ -266,10 +269,23 @@ class KotlinPlugin:
     """Kotlin LanguagePlugin backed by tree-sitter-kotlin."""
 
     def __init__(self) -> None:
-        self._parser: Parser = _get_kotlin_parser()
-        self.last_parse_diagnostics: ParseDiagnostics = ParseDiagnostics(
-            parser_backend="tree-sitter-kotlin"
+        self._tl_state = ThreadLocalParserState(
+            default_diagnostics=ParseDiagnostics(parser_backend="tree-sitter-kotlin")
         )
+
+    @property
+    def _parser(self) -> Parser:
+        return self._tl_state.get_tslp_parser("kotlin")
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics:
+        diag = self._tl_state.last_parse_diagnostics
+        assert diag is not None
+        return diag
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

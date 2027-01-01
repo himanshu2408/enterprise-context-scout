@@ -18,6 +18,9 @@ from context_scout.ast_engine.extractor_types import (
     ParseDiagnostics as ParseDiagnostics,
 )
 from context_scout.ast_engine.extractor_types import (
+    ThreadLocalParserState,
+)
+from context_scout.ast_engine.extractor_types import (
     _derive_module_prefix as _derive_module_prefix,
 )
 from context_scout.ast_engine.extractor_types import (
@@ -41,14 +44,15 @@ from context_scout.ast_engine.ts_walker import _TypeScriptWalkerMixin
 
 logger = logging.getLogger(__name__)
 
-_HCL_PARSER: Parser | None = None
+_HCL_LANGUAGE: Language = Language(tshcl.language())
+_PY_LANGUAGE: Language = Language(tspython.language())
+_TS_LANGUAGE: Language = Language(tstypescript.language_typescript())
+_TSX_LANGUAGE: Language = Language(tstypescript.language_tsx())
+_HCL_PARSER_STATE = ThreadLocalParserState()
 
 
 def _get_hcl_parser() -> Parser:
-    global _HCL_PARSER
-    if _HCL_PARSER is None:
-        _HCL_PARSER = Parser(Language(tshcl.language()))
-    return _HCL_PARSER
+    return _HCL_PARSER_STATE.get_parser("hcl", _HCL_LANGUAGE)
 
 
 def _unquote_hcl_string(node: Node, code_bytes: bytes) -> str:
@@ -364,14 +368,38 @@ class ASTExtractor(_PythonWalkerMixin, _TypeScriptWalkerMixin):
     """Extracts symbols and relations from polyglot enterprise repositories."""
 
     def __init__(self) -> None:
-        self.py_lang = Language(tspython.language())
-        self.ts_lang = Language(tstypescript.language_typescript())
-        self.tsx_lang = Language(tstypescript.language_tsx())
-        self.py_parser = Parser(self.py_lang)
-        self.ts_parser = Parser(self.ts_lang)
-        self.tsx_parser = Parser(self.tsx_lang)
-        self._active_tree: Tree | None = None
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self.py_lang = _PY_LANGUAGE
+        self.ts_lang = _TS_LANGUAGE
+        self.tsx_lang = _TSX_LANGUAGE
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def py_parser(self) -> Parser:
+        return self._tl_state.get_parser("python", self.py_lang)
+
+    @property
+    def ts_parser(self) -> Parser:
+        return self._tl_state.get_parser("typescript", self.ts_lang)
+
+    @property
+    def tsx_parser(self) -> Parser:
+        return self._tl_state.get_parser("tsx", self.tsx_lang)
+
+    @property
+    def _active_tree(self) -> Tree | None:
+        return self._tl_state.active_tree
+
+    @_active_tree.setter
+    def _active_tree(self, value: Tree | None) -> None:
+        self._tl_state.active_tree = value
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     def parse_source(
         self,
@@ -466,8 +494,9 @@ class ASTExtractor(_PythonWalkerMixin, _TypeScriptWalkerMixin):
         raw_edges: list[ParsedEdge]
 
         def _parse_and_check(parser: Parser, backend: str) -> Node | None:
-            self._active_tree = parser.parse(code_bytes)
-            root = self._active_tree.root_node
+            tree = parser.parse(code_bytes)
+            self._active_tree = tree
+            root = tree.root_node
             has_err, err_cnt, miss_cnt = inspect_tree_errors(root)
             if has_err:
                 logger.warning(

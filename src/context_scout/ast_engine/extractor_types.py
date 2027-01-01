@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, cast
 
-from tree_sitter import Node, Parser
+from tree_sitter import Language, Node, Parser, Tree
 
 
 @dataclass(frozen=True)
@@ -201,11 +202,66 @@ def match_symbol_identifier(candidate: str, record_qualified_name: str) -> bool:
     return False
 
 
+_SHARED_LANGUAGES: dict[str, Language] = {}
+_SHARED_LANGUAGES_LOCK = threading.Lock()
+
+
+def get_shared_language(language_name: str) -> Language:
+    """Returns a process-wide immutable tree_sitter.Language singleton."""
+    cached = _SHARED_LANGUAGES.get(language_name)
+    if cached is not None:
+        return cached
+    with _SHARED_LANGUAGES_LOCK:
+        cached = _SHARED_LANGUAGES.get(language_name)
+        if cached is None:
+            import tree_sitter_language_pack as tslp
+
+            cached = tslp.get_language(language_name)  # type: ignore[arg-type]
+            _SHARED_LANGUAGES[language_name] = cached
+        return cached
+
+
+class ThreadLocalParserState:
+    """Per-instance, per-thread storage for C Parsers, active Tree, and diagnostics."""
+
+    def __init__(self, default_diagnostics: ParseDiagnostics | None = None) -> None:
+        self._local = threading.local()
+        self._default_diagnostics = default_diagnostics
+
+    def get_parser(self, key: str, language: Language) -> Parser:
+        parsers: dict[str, Parser] | None = getattr(self._local, "parsers", None)
+        if parsers is None:
+            parsers = {}
+            self._local.parsers = parsers
+        parser = parsers.get(key)
+        if parser is None:
+            parser = Parser(language)
+            parsers[key] = parser
+        return parser
+
+    def get_tslp_parser(self, language_name: str) -> Parser:
+        return self.get_parser(language_name, get_shared_language(language_name))
+
+    @property
+    def active_tree(self) -> Tree | None:
+        return cast("Tree | None", getattr(self._local, "active_tree", None))
+
+    @active_tree.setter
+    def active_tree(self, value: Tree | None) -> None:
+        self._local.active_tree = value
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        if not hasattr(self._local, "last_parse_diagnostics"):
+            return self._default_diagnostics
+        return cast("ParseDiagnostics | None", self._local.last_parse_diagnostics)
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._local.last_parse_diagnostics = value
+
+
 class _ASTExtractorStateBase:
     """Shared typed attributes for ASTExtractor language walker mixins."""
 
-    py_parser: Parser
-    ts_parser: Parser
-    tsx_parser: Parser
-    _active_tree: object | None
-    last_parse_diagnostics: ParseDiagnostics | None
+    _tl_state: ThreadLocalParserState

@@ -349,14 +349,14 @@ class CosignBlobVerifier:
 
 
 def parse_vllm_endpoints_from_env(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Resolves vLLM pod endpoints from SCOUT_VLLM_ENDPOINTS or SCOUT_VLLM_ADMIN_ENDPOINT."""
+    """Resolves vLLM pod endpoints, prioritizing SCOUT_VLLM_ADMIN_ENDPOINT."""
     env = os.environ if environ is None else environ
+    raw_single = str(env.get("SCOUT_VLLM_ADMIN_ENDPOINT") or "").strip()
+    if raw_single:
+        return (raw_single,)
     raw_multi = str(env.get("SCOUT_VLLM_ENDPOINTS") or "").strip()
     if raw_multi:
         parts = tuple(ep.strip() for ep in raw_multi.split(",") if ep.strip())
         if parts:
             return parts
-    raw_single = str(env.get("SCOUT_VLLM_ADMIN_ENDPOINT") or "").strip()
-    if raw_single:
-        return (raw_single,)
     return (DEFAULT_VLLM_ADMIN_ENDPOINT,)

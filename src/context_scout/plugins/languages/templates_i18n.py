@@ -11,7 +11,6 @@ from typing import Literal
 import jinja2
 import jinja2.meta
 import jinja2.nodes
-import tree_sitter_language_pack as tslp
 from tree_sitter import Node, Parser
 
 from context_scout.ast_engine.extractor import (
@@ -19,6 +18,7 @@ from context_scout.ast_engine.extractor import (
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -129,29 +129,21 @@ class TemplatesI18nPlugin:
     """Language plugin for MJML, Handlebars, Jinja2, Gettext (.po/.pot), and locale JSON/YAML."""
 
     def __init__(self) -> None:
-        self._html_parser: Parser | None = None
-        self._hbs_parser: Parser | None = None
-        self._po_parser: Parser | None = None
-        self._json_parser: Parser | None = None
-        self._yaml_parser: Parser | None = None
+        self._tl_state = ThreadLocalParserState()
         self._jinja_env = jinja2.Environment(autoescape=False)
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
 
     def _get_parser(
         self, lang: Literal["html", "embeddedtemplate", "po", "json", "yaml"]
     ) -> Parser:
-        cache_attr = {
-            "html": "_html_parser",
-            "embeddedtemplate": "_hbs_parser",
-            "po": "_po_parser",
-            "json": "_json_parser",
-            "yaml": "_yaml_parser",
-        }[lang]
-        cached: Parser | None = getattr(self, cache_attr)
-        if cached is None:
-            cached = tslp.get_parser(lang)
-            setattr(self, cache_attr, cached)
-        return cached
+        return self._tl_state.get_tslp_parser(lang)
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

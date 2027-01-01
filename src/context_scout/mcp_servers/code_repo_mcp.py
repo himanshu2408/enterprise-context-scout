@@ -289,7 +289,7 @@ def create_code_repo_mcp_server(
                     from context_scout.ast_engine.symbol_ranker import (
                         RankableEdge,
                         RankableSymbol,
-                        rank_symbols,
+                        rank_symbols_with_full_signals,
                     )
 
                     cand_ids = [s["symbol_id"] for s in symbols]
@@ -300,8 +300,9 @@ def create_code_repo_mcp_server(
                         sid = s["symbol_id"]
                         sym_by_id[sid] = s
                         fp = s["file_path"]
-                        exact_boost = 1.0 if s["qualified_name"] == clean_name else 0.0
-                        fscore = float(s["similarity"]) + exact_boost
+                        fscore = float(s["similarity"]) + (
+                            1.0 if s["qualified_name"] == clean_name else 0.0
+                        )
                         if fscore > file_scores.get(fp, -1.0):
                             file_scores[fp] = fscore
                         syms_by_file.setdefault(fp, []).append(
@@ -330,27 +331,35 @@ def create_code_repo_mcp_server(
                     ).fetchall()
                     rank_edges = [
                         RankableEdge(
-                            source_id=str(er[0]),
-                            target_id=str(er[1]),
-                            edge_kind=str(er[2]),
+                            source_id=str(er[0]), target_id=str(er[1]), edge_kind=str(er[2])
                         )
                         for er in edge_rows
                     ]
-                    ranked_files = sorted(file_scores.items(), key=lambda kv: (-kv[1], kv[0]))
-                    ranked = rank_symbols(
-                        ranked_files=ranked_files,
+                    file_rows = conn.execute(
+                        """
+                        SELECT file_path, raw_content
+                        FROM code_files
+                        WHERE domain_id = %s
+                          AND file_path = ANY(%s::text[])
+                        LIMIT 25;
+                        """,
+                        (target_domain_id, list(file_scores.keys())[:25]),
+                    ).fetchall()
+                    file_texts = {str(fr[0]): str(fr[1]) for fr in file_rows if fr[1]}
+                    ranked = rank_symbols_with_full_signals(
+                        file_scores=file_scores,
                         symbols_by_file=syms_by_file,
                         edges=rank_edges,
+                        query=clean_name,
                         query_terms=[clean_name],
+                        file_texts=file_texts,
                         include_classes=True,
                         max_results=clamped_limit,
                     )
                     ranked_ids = [rs.symbol_id for rs in ranked if rs.symbol_id in sym_by_id]
                     if ranked_ids:
                         ordered = [sym_by_id[rid] for rid in ranked_ids]
-                        for s in symbols:
-                            if s["symbol_id"] not in ranked_ids:
-                                ordered.append(s)
+                        ordered.extend(s for s in symbols if s["symbol_id"] not in ranked_ids)
                         symbols = ordered[:clamped_limit]
                     else:
                         symbols = symbols[:clamped_limit]

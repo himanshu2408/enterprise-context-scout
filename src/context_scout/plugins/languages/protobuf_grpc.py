@@ -9,20 +9,19 @@ from typing import Any
 
 import yaml
 from tree_sitter import Node, Parser
-from tree_sitter_language_pack import get_parser
 
 from context_scout.ast_engine.extractor import (
     ParseDiagnostics,
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
 logger = logging.getLogger(__name__)
 
-_PROTO_PARSER: Parser | None = None
-_YAML_PARSER: Parser | None = None
+_PARSER_STATE = ThreadLocalParserState()
 
 _MANIFEST_BASENAMES: frozenset[str] = frozenset({"buf.yaml", "buf.lock"})
 
@@ -48,17 +47,11 @@ _SCALAR_PROTO_TYPES: frozenset[str] = frozenset(
 
 
 def _get_proto_parser() -> Parser:
-    global _PROTO_PARSER
-    if _PROTO_PARSER is None:
-        _PROTO_PARSER = get_parser("proto")
-    return _PROTO_PARSER
+    return _PARSER_STATE.get_tslp_parser("proto")
 
 
 def _get_yaml_parser() -> Parser:
-    global _YAML_PARSER
-    if _YAML_PARSER is None:
-        _YAML_PARSER = get_parser("yaml")
-    return _YAML_PARSER
+    return _PARSER_STATE.get_tslp_parser("yaml")
 
 
 def _unquote(text: str) -> str:
@@ -74,7 +67,15 @@ class ProtobufGrpcPlugin:
     """Language plugin for Protocol Buffers (.proto) and Buf manifests (buf.yaml, buf.lock)."""
 
     def __init__(self) -> None:
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

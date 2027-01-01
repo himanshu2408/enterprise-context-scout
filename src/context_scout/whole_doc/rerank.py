@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -50,6 +52,8 @@ def rank_logit_cascade(
     max_out: int = 250,
     eps: float = DEFAULT_LOGIT_EPS,
     preserve_tail_after_k: int | None = None,
+    prior_logits: Mapping[str, Mapping[str, float]] | None = None,
+    prior_weight: float = 0.0,
 ) -> dict[str, list[str]]:
     """Equal-weight logit cascade tiered strictly by model coverage descending.
 
@@ -60,6 +64,7 @@ def rank_logit_cascade(
     scores cannot demote high-RRF recall-tail documents out of top-100.
     """
     n_models = len(score_maps)
+    eff_prior_w = max(0.0, float(prior_weight))
     out: dict[str, list[str]] = {}
     for qid, base_docs in pool.items():
         dedup_head: list[str] = []
@@ -72,12 +77,20 @@ def rank_logit_cascade(
             if len(dedup_head) >= top_k:
                 break
         idx_map = {d: i for i, d in enumerate(dedup_head)}
+        q_priors = prior_logits.get(qid, {}) if prior_logits is not None else {}
 
-        def _key(did: str, q: str = qid, im: dict[str, int] = idx_map) -> tuple[int, float, int]:
+        def _key(
+            did: str,
+            q: str = qid,
+            im: dict[str, int] = idx_map,
+            qp: Mapping[str, float] = q_priors,
+        ) -> tuple[int, float, int]:
             vals = [m[q][did] for m in score_maps if did in m.get(q, {})]
             if not vals:
                 return (n_models + 1, 0.0, im[did])
             mean_l = sum(logit(v, eps=eps) for v in vals) / len(vals)
+            if eff_prior_w > 0.0 and did in qp:
+                mean_l = mean_l + eff_prior_w * float(qp[did])
             return (n_models - len(vals), -mean_l, im[did])
 
         ranked_head = sorted(dedup_head, key=_key)
@@ -180,7 +193,7 @@ class MLXQwenRerankBackend:
 
 
 class LogitCascadeReranker:
-    """Runs the 3-stage B1_deep_logit cascade with per-(model, query, doc) memoization."""
+    """Runs the 3-stage B1_deep_logit cascade with thread-safe bounded LRU memoization."""
 
     def __init__(
         self,
@@ -192,10 +205,14 @@ class LogitCascadeReranker:
         stage2_top_k: int = 40,
         stage3_top_k: int = 25,
         eps: float = DEFAULT_LOGIT_EPS,
-        preserve_tail_after_k: int | None = None,
+        preserve_tail_after_k: int | None = 25,
+        max_cache_size: int = 16_384,
+        rrf_prior_weight: float = 0.0,
     ) -> None:
         if not stage1_scorers:
             raise ValueError("At least one stage-1 scorer is required")
+        if not math.isfinite(rrf_prior_weight) or rrf_prior_weight < 0.0:
+            raise ValueError("rrf_prior_weight must be a finite non-negative float")
         self._stage1 = list(stage1_scorers)
         self._stage2 = stage2_scorer
         self._stage3 = stage3_scorer
@@ -204,7 +221,10 @@ class LogitCascadeReranker:
         self._s3_k = max(1, int(stage3_top_k))
         self._eps = eps
         self._preserve_tail_after_k = preserve_tail_after_k
-        self._cache: dict[tuple[str, str, str], float] = {}
+        self._max_cache_size = max(1, int(max_cache_size))
+        self._rrf_prior_weight = float(rrf_prior_weight)
+        self._cache_lock = threading.Lock()
+        self._cache: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 
     def _score_cached(
         self,
@@ -217,23 +237,30 @@ class LogitCascadeReranker:
         result: dict[str, float] = {}
         missing: list[tuple[str, str]] = []
         seen: set[str] = set()
-        for did in doc_ids:
-            if did in seen:
-                continue
-            seen.add(did)
-            ckey = (scorer.model_id, q_hash, did)
-            if ckey in self._cache:
-                result[did] = self._cache[ckey]
-            elif did in doc_texts:
-                missing.append((did, doc_texts[did]))
+        with self._cache_lock:
+            for did in doc_ids:
+                if did in seen:
+                    continue
+                seen.add(did)
+                ckey = (scorer.model_id, q_hash, did)
+                if ckey in self._cache:
+                    self._cache.move_to_end(ckey)
+                    result[did] = self._cache[ckey]
+                elif did in doc_texts:
+                    missing.append((did, doc_texts[did]))
         if missing:
             fresh = scorer.score_pairs(query, missing)
-            for did, _txt in missing:
-                if did not in fresh:
-                    continue
-                val = float(fresh[did])
-                self._cache[(scorer.model_id, q_hash, did)] = val
-                result[did] = val
+            with self._cache_lock:
+                for did, _txt in missing:
+                    if did not in fresh:
+                        continue
+                    val = float(fresh[did])
+                    ckey = (scorer.model_id, q_hash, did)
+                    self._cache[ckey] = val
+                    self._cache.move_to_end(ckey)
+                    while len(self._cache) > self._max_cache_size:
+                        self._cache.popitem(last=False)
+                    result[did] = val
         return result
 
     def rerank(
@@ -243,6 +270,7 @@ class LogitCascadeReranker:
         doc_texts: Mapping[str, str],
         *,
         doc_sources: Mapping[str, str] | None = None,
+        prior_scores: Mapping[str, float] | None = None,
     ) -> list[CandidateRef]:
         if not pool_doc_ids:
             return []
@@ -256,6 +284,18 @@ class LogitCascadeReranker:
             if len(dedup_pool) >= self._s1_k:
                 break
 
+        prior_logit_map: dict[str, float] = {}
+        if self._rrf_prior_weight > 0.0:
+            n_pool = len(dedup_pool)
+            for idx, did in enumerate(dedup_pool):
+                p_prior = (
+                    float(prior_scores[did])
+                    if (prior_scores is not None and did in prior_scores)
+                    else ((n_pool - idx) / (n_pool + 1.0))
+                )
+                prior_logit_map[did] = logit(p_prior, eps=self._eps)
+        prior_arg = {"q": prior_logit_map} if prior_logit_map else None
+
         s1_maps = [self._score_cached(sc, query, dedup_pool, doc_texts) for sc in self._stage1]
         active_maps: list[dict[str, float]] = list(s1_maps)
         ordered = rank_logit_cascade(
@@ -264,6 +304,8 @@ class LogitCascadeReranker:
             top_k=len(dedup_pool),
             max_out=len(dedup_pool),
             eps=self._eps,
+            prior_logits=prior_arg,
+            prior_weight=self._rrf_prior_weight,
         )["q"]
 
         s2_map: dict[str, float] = {}
@@ -276,6 +318,8 @@ class LogitCascadeReranker:
                 top_k=len(ordered),
                 max_out=len(ordered),
                 eps=self._eps,
+                prior_logits=prior_arg,
+                prior_weight=self._rrf_prior_weight,
             )["q"]
 
         s3_map: dict[str, float] = {}
@@ -288,6 +332,8 @@ class LogitCascadeReranker:
                 top_k=len(ordered),
                 max_out=len(ordered),
                 eps=self._eps,
+                prior_logits=prior_arg,
+                prior_weight=self._rrf_prior_weight,
             )["q"]
 
         if self._preserve_tail_after_k is not None and self._preserve_tail_after_k >= 0:
@@ -300,7 +346,13 @@ class LogitCascadeReranker:
         out: list[CandidateRef] = []
         for rank, did in enumerate(ordered, start=1):
             vals = [m[did] for m in active_maps if did in m]
-            mean_l = sum(logit(v, eps=self._eps) for v in vals) / len(vals) if vals else None
+            if vals:
+                l_val = sum(logit(v, eps=self._eps) for v in vals) / len(vals)
+                if self._rrf_prior_weight > 0.0 and did in prior_logit_map:
+                    l_val += self._rrf_prior_weight * prior_logit_map[did]
+                mean_l: float | None = l_val
+            else:
+                mean_l = None
             out.append(
                 CandidateRef(
                     doc_id=did,
