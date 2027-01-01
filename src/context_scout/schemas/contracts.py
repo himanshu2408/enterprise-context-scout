@@ -489,7 +489,7 @@ class MissingItemRecord(BaseModel):
 
 
 class CodeSpanPointer(BaseModel):
-    """Extractive code span pointer emitted by local Gemma 4 Scout (M4 Requirement 4).
+    """Extractive code span pointer emitted by local Gemma 4 Scout.
 
     Zero re-typed code from LLM memory. Line bounds are 1-indexed, inclusive, and
     line_end >= line_start. Cryptographically anchored to commit_sha and blob_sha.
@@ -544,7 +544,7 @@ class RawQuoteItem(BaseModel):
 
 
 class ExtractiveDiscoveryPack(BaseModel):
-    """Strictly extractive discovery output emitted by local Gemma 4 Scout (M4 Requirement 4).
+    """Strictly extractive discovery output emitted by local Gemma 4 Scout.
 
     Contains ONLY pointers and verbatim quotes.
     `non_evidence_scratchpad` is strictly for local chain-of-thought and MUST NEVER be passed

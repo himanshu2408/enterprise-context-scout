@@ -1,4 +1,4 @@
-"""RRF ordering-only fusion, A5 soft router boost, and B0_views_250 pool assembly."""
+"""RRF ordering-only fusion, soft source-type router boost, and 250-doc pool assembly."""
 
 from __future__ import annotations
 
@@ -138,7 +138,7 @@ def build_b0_views_250(
     keep_head: int = 100,
     pool_size: int = 250,
 ) -> dict[str, list[str]]:
-    """Preserves B0_views_tail top-100 intact and fills 101..250 from P2 cached rankings."""
+    """Preserves tail-rescued top-100 intact and fills 101..250 from cached expansion rankings."""
     out: dict[str, list[str]] = {}
     for qid, head_src in b0_views_tail.items():
         cur: list[str] = []

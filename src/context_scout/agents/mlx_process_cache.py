@@ -145,7 +145,7 @@ class ProcessMLXModelCache:
         norm_adapter = normalize_mlx_adapter_key(adapter_path, weight_format_fn=weight_format_fn)
         return norm_adapter, (model_id, norm_adapter)
 
-    def _evict_unleased_locked(self, target_size: int) -> int:
+    def _evict_unleased_locked(self, target_size: int, *, count_evictions: bool = True) -> int:
         evicted = 0
         for key in list(self.entries.keys()):
             if len(self.entries) <= target_size:
@@ -155,7 +155,8 @@ class ProcessMLXModelCache:
             self.entries.pop(key)
             evicted += 1
         if evicted > 0:
-            self.evictions += evicted
+            if count_evictions:
+                self.evictions += evicted
             release_metal_memory_cache(reset_peak=True)
         return evicted
 
@@ -313,7 +314,7 @@ class ProcessMLXModelCache:
     def clear(self) -> int:
         """Evicts all unleased cached MLX models and releases Metal buffer cache."""
         with self.lock:
-            evicted = self._evict_unleased_locked(0)
+            evicted = self._evict_unleased_locked(0, count_evictions=False)
         return evicted
 
     def stats(self) -> dict[str, Any]:

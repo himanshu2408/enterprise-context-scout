@@ -523,7 +523,7 @@ def validate_model_id(
 
 
 class ClaimVerificationPolicy(StrEnum):
-    """Configurable policy governing claim verification in compiled gates (M4 Requirement 6)."""
+    """Configurable policy governing claim verification in compiled gates."""
 
     STRICT_ABSTAIN_ON_ANY_UNVERIFIED = "strict_abstain"
     PRUNE_AND_MARK_LOW_TRUST = "prune_and_warn"

@@ -1,4 +1,4 @@
-"""Equal-weight logit rerank cascade (P3.5 B1_deep_logit) with zero duplicate calls."""
+"""Equal-weight 4-model logit rerank cascade with zero duplicate calls."""
 
 from __future__ import annotations
 
@@ -193,7 +193,7 @@ class MLXQwenRerankBackend:
 
 
 class LogitCascadeReranker:
-    """Runs the 3-stage B1_deep_logit cascade with thread-safe bounded LRU memoization."""
+    """Runs the 3-stage logit cascade with thread-safe bounded LRU memoization."""
 
     def __init__(
         self,

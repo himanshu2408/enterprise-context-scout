@@ -1,4 +1,4 @@
-"""Serving-plane sidecars and multi-pod runtime LoRA synchronization (M4-01)."""
+"""Serving-plane sidecars and multi-pod runtime LoRA synchronization."""
 
 from __future__ import annotations
 

@@ -1,14 +1,13 @@
-# Task U2/U3 — Unified `v1.3.0` Evaluation Report (AST Localization, `C4 768d`, & `ERB-500 True-Tail v2`)
+# Unified `v1.3.0` Evaluation Report (AST Localization, Cross-Benchmark `768d` MRL, & `ERB-500 True-Tail Hybrid`)
 
 - **Date:** `2026-12-28`
-- **Base Commit:** `main` @ `9b5a36b3` (initial U2 AST/`C4`/`Pilot-100` runs from `e77e659a`; full `ERB-500 True-Tail v2` added on `feat/u3-erb500-selective-r2-v130`)
-- **Branch:** `feat/u3-erb500-selective-r2-v130`
+- **Base Commit:** `main` @ `9b5a36b3` (initial AST/Cross-Benchmark/`Pilot-100` runs from `e77e659a`; full `ERB-500 True-Tail Hybrid` added on `v1.3.0`)
 - **Honesty & Scope Disclosure:**
   - Zero dataset-specific hacks, zero hardcoded repo/symbol priors, and zero finance/domain hardcoding in `src/`, `sql/`, or `web-ui/src/`.
-  - `EnterpriseRAG-Bench` (`ERB`) results are on **`public-500` / `Pilot-100` (NOT a blind holdout)**. The `v1.2.0` `P57c` single-pass baseline (`76.99%` raw / `75.18%` bias-adjusted, `Test-350`: `77.23%` / `75.42%`) and the **`v1.3.0` full `500/500` `True-Tail v2` run (`79.40%` raw / `77.59%` bias-adjusted, `Test-350`: `80.50%` / `78.69%`)** use the identical frozen `Qwen/Qwen3.8-27B-FP8` reader + `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` `onyx_2stage` judge (`+1.81 pp` global bias, `+/- 3.54 pp` LOSO RMSE). Paired `True-Tail v2` vs `P57c` delta is **`+2.41 pp` (`95% CI [+0.09, +4.80] pp`, `p_non_pos = 0.0196`, `57W / 33L / 410T`)**.
+  - `EnterpriseRAG-Bench` (`ERB`) results are on **`public-500` / `Pilot-100` (NOT a blind holdout)**. The `v1.2.0` `Dense-27B Token-Routed` single-pass baseline (`76.99%` raw / `75.18%` bias-adjusted, `Test-350`: `77.23%` / `75.42%`) and the **`v1.3.0` full `500/500` `True-Tail Hybrid` run (`79.40%` raw / `77.59%` bias-adjusted, `Test-350`: `80.50%` / `78.69%`)** use the identical frozen `Qwen/Qwen3.8-27B-FP8` reader + `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` `onyx_2stage` judge (`+1.81 pp` global bias, `+/- 3.54 pp` LOSO RMSE). Paired `True-Tail Hybrid` vs `Dense-27B Token-Routed` delta is **`+2.41 pp` (`95% CI [+0.09, +4.80] pp`, `p_non_pos = 0.0196`, `57W / 33L / 410T`)**.
   - `BRIGHT` uses the full official short-doc splits (`362/362` queries, `578,372` docs, `excluded_ids` masked per `arXiv:2407.12883` Table 2). `FRAMES-100` uses the semi-open `2,521`-doc pre-`2024-09-19` Wikipedia snapshot (`khoaguin/frames-wikipedia-2024-09-19`), not full 6M Wikipedia.
-  - All `C4` unified retrieval runs use the **production `768d` MRL default** (`ScoutSettings.embedding_dimensions=768`, matching PG17 `halfvec(768)`), neutral `Qwen3-Embedding` & `Qwen3-Reranker` instructions, adaptive `robertson` `bm25s`, and `preserve_tail_after_k=25`.
-  - Live PG17 `:54330` `MH-160` true-IDF BM25 was not re-queried in this non-interactive shell because `SCOUT_BENCH_DB_APP_URL` was unset; verified `C5` live PG17 `:54330` results remain `nDCG@10 = 63.47`, `R@10 = 76.39%`, `R@20 = 90.00%`, `R@100 = 98.33%`, `0` ACL leaks.
+  - All Cross-Benchmark Suite unified retrieval runs use the **production `768d` MRL default** (`ScoutSettings.embedding_dimensions=768`, matching PG17 `halfvec(768)`), neutral `Qwen3-Embedding` & `Qwen3-Reranker` instructions, adaptive `robertson` `bm25s`, and `preserve_tail_after_k=25`.
+  - Live PG17 `:54330` `MH-160` true-IDF BM25 was not re-queried in this non-interactive shell because `SCOUT_BENCH_DB_APP_URL` was unset; verified Domain-General Retrieval Suite live PG17 `:54330` results remain `nDCG@10 = 63.47`, `R@10 = 76.39%`, `R@20 = 90.00%`, `R@100 = 98.33%`, `0` ACL leaks.
 
 ---
 
@@ -32,7 +31,7 @@
 
 ### 1.2 `SWE-bench Verified` Localization (`100q`, `seed=42`, `$0` Local)
 
-| Metric | `C4` Baseline | `u2` (v1) | `u2b` (BM25 sat + hub cap) | **`u2c` (final)** | Delta vs. `C4` |
+| Metric | Cross-Benchmark Baseline | AST Ranker Step 1 | BM25 Sat + Hub Cap | **AST Ranker Final** | Delta vs. Baseline |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | File `R@5` | `70.33%` | `70.33%` | `70.33%` | **`70.33%`** | `0.00 pp` |
 | File `R@10` | `80.17%` | `80.17%` | `80.17%` | **`80.17%`** | `0.00 pp` |
@@ -43,23 +42,23 @@
 | AST Func `any@10` (`95%` Wilson CI) | `42/96` (`43.8% [34.3%, 53.7%]`) | `40/96` | `47/96` | **`51/96` (`53.1% [43.2%, 62.8%]`)** | **`+9` issues** |
 | AST Func `MRR` | `0.2293` | `0.2650` | `0.3324` | **`0.3484`** | **`+0.1190` (`+51.9%` rel)** |
 
-Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`: `39.0% → 44.8%`), `sympy` (`n=12`) `16.7% → 35.0%`, `sphinx` (`n=8`) `20.8% → 30.2%`, `scikit-learn` (`n=7`) `45.1% → 51.1%`, `astropy` (`n=5`) `40.0% → 50.0%`, `xarray` (`n=4`) `50.0% → 91.7%`, `seaborn` (`n=2`) `50.0% → 75.0%`, `flask` (`n=1`) `0.0% → 100.0%`, `matplotlib` (`n=7`) `35.7% → 31.0%`, `pylint` (`n=2`) `50.0% → 0.0%`, `pytest` (`n=4`) `5.0% → 5.0%`, `requests` (`n=1`) `0.0% → 0.0%`.
+Per-repo `Func R@10` (`Baseline → Final`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`: `39.0% → 44.8%`), `sympy` (`n=12`) `16.7% → 35.0%`, `sphinx` (`n=8`) `20.8% → 30.2%`, `scikit-learn` (`n=7`) `45.1% → 51.1%`, `astropy` (`n=5`) `40.0% → 50.0%`, `xarray` (`n=4`) `50.0% → 91.7%`, `seaborn` (`n=2`) `50.0% → 75.0%`, `flask` (`n=1`) `0.0% → 100.0%`, `matplotlib` (`n=7`) `35.7% → 31.0%`, `pylint` (`n=2`) `50.0% → 0.0%`, `pytest` (`n=4`) `5.0% → 5.0%`, `requests` (`n=1`) `0.0% → 0.0%`.
 
 *(Honest gap note: zero-LLM `Func R@10` reached `44.51%`, short of `58–68%`. Because `81/96` gold functions reside in top-10 retrieved files, closing the remaining gap without dataset heuristics likely requires a semantic/neural code reranker over candidate method bodies.)*
 
 ---
 
-## 2. Part 2 — Unified `v1.3.0` `C4 768d` & `ERB Pilot-100` Evaluations
+## 2. Part 2 — Unified `v1.3.0` Cross-Benchmark `768d` MRL & `ERB Pilot-100` Evaluations
 
 ### 2.1 Hardware & Precision Disclosure
 - **Embeddings (`embed768`):** `Qwen/Qwen3-Embedding-0.6B` (`bf16` SDPA, neutral instruction, **`768d` MRL** truncated + L2-renormalized).
 - **Rerankers (`rerank_gen`):** `Qwen/Qwen3-Reranker-0.6B` (`top-100`) and `Qwen/Qwen3-Reranker-4B` (`top-40`) via pure PyTorch SDPA (`bf16`, last-token `lm_head`, neutral instruction) on `NVIDIA A100-SXM4-80GB`.
-- **Reader (`ERB Pilot-100`):** `Qwen/Qwen3.8-27B-FP8` (`vLLM`, FlashAttention-2, `NVIDIA A100-SXM4-80GB`), true 3-way `P57c` `<think>` router (`single_no_think` `6144`, `light_md_think` `8192`, `heavy_54k` `6144`, all `repetition_penalty=1.05`), Fix A non-destructive Round-2 tail append (`preserve_k=25, append_max=5`).
+- **Reader (`ERB Pilot-100`):** `Qwen/Qwen3.8-27B-FP8` (`vLLM`, FlashAttention-2, `NVIDIA A100-SXM4-80GB`), true 3-way `Dense-27B Token-Routed` `<think>` router (`single_no_think` `6144`, `light_md_think` `8192`, `heavy_54k` `6144`, all `repetition_penalty=1.05`), Fix A non-destructive Round-2 tail append (`preserve_k=25, append_max=5`).
 - **Judge (`ERB Pilot-100`):** `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` (exact frozen `onyx_2stage` rubric, `correct * completeness`, citation stripping, `enable_thinking=False` on **judge only**, `max_tokens=512`).
 
-### 2.2 External `C4` Benchmarks — Unified `v1.3.0` (`768d` MRL) vs. `C4` Baseline
+### 2.2 External Cross-Benchmark Suite — Unified `v1.3.0` (`768d` MRL) vs. Baseline
 
-| Benchmark | Split & Pool | `bm25s` Adaptive (`robertson`) | Dense `gen768` (Neutral) | Hybrid RRF (`768d`) | Post-Cascade `2m_t25` (`0.6B+4B`, `tail=25`) | `C4` Baseline (`wp768` + `lucene` + `wp` rr) |
+| Benchmark | Split & Pool | `bm25s` Adaptive (`robertson`) | Dense `gen768` (Neutral) | Hybrid RRF (`768d`) | Post-Cascade `2m_t25` (`0.6B+4B`, `tail=25`) | Cross-Benchmark Baseline (`wp768` + `lucene` + `wp` rr) |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **`BRIGHT biology`** | `103q`, `57,359` docs | `nDCG@10 = 18.22` | `12.62` (`+0.68`) | `17.02` (`R@100 = 51.28%`) | **`nDCG@10 = 23.39`**, **`R@10 = 26.64%`**, **`R@100 = 51.28%`**, **`MRR = 0.3339`** | `20.15` (`R@10 = 24.40%`, `R@100 = 41.26%`) |
 | **`BRIGHT stackoverflow`** | `117q`, `107,081` docs | `18.16` | `12.60` (`+0.13`) | **`24.82`** (`R@100 = 54.52%`) | **`nDCG@10 = 22.05`**, **`R@10 = 29.89%`**, `R@100 = 54.52%`, **`MRR = 0.2481`** | `19.52` *(RRF `21.58`)* (`R@10 = 25.05%`) |
@@ -67,31 +66,31 @@ Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`:
 | **`FRAMES-100`** | `100q`, `2,521`-doc snap | `68.98` | `80.02` (`+1.30`) | `78.17` (`R@100 = 97.50%`) | **`nDCG@10 = 90.71`**, `R@10 = 91.06%`, `R@25 = 93.13%`, **`R@100 = 97.50%`**, `all@25 = 84/100`, **`MRR = 0.9758`** | `91.72` *(3-model incl. `8B`)* (`R@100 = 95.42%`, `all@25 = 81/100`) |
 | **`MultiHopRAG MH-160`** | `120` gold, `609` docs | `70.22` | `65.81` (`+1.27`) | `69.33` (`R@100 = 99.58%`) | **`nDCG@10 = 76.88`**, `R@10 = 83.89%`, **`R@20 = 97.15%`**, `R@100 = 99.58%`, `all@25 = 112/120`, `MRR = 0.8740` | `78.16` *(2-model + PG lex)* / `81.15` *(4-model incl. `BGE-M3` + `8B`)* |
 
-*(Note: `BRIGHT leetcode` `36.44` exceeds `arXiv:2407.12883` Table 2 BM25 `24.4`, Qwen `7B` `25.5`, GritLM `7B` `29.9`, and Voyage `30.6`. On `BRIGHT stackoverflow`, neutral reranking improved `C4` post-rerank `+2.53` [`19.52 → 22.05`], though pre-rerank hybrid RRF remained higher [`24.82`], showing reranking still carries a mild penalty on Q&A-style queries.)*
+*(Note: `BRIGHT leetcode` `36.44` exceeds `arXiv:2407.12883` Table 2 BM25 `24.4`, Qwen `7B` `25.5`, GritLM `7B` `29.9`, and Voyage `30.6`. On `BRIGHT stackoverflow`, neutral reranking improved post-rerank `+2.53` [`19.52 → 22.05`] over Cross-Benchmark Baseline, though pre-rerank hybrid RRF remained higher [`24.82`], showing reranking still carries a mild penalty on Q&A-style queries.)*
 
-### 2.3 `ERB Pilot-100` (`n=100`, public-500 subset, NOT blind) — Fix A + Fix B vs. `P57c`
+### 2.3 `ERB Pilot-100` (`n=100`, public-500 subset, NOT blind) — Fix A + Fix B vs. `Dense-27B Token-Routed`
 - **Root-cause bug caught & fixed in local worker before Pilot-100:** Passing `chat_template_kwargs={"enable_thinking": False}` to `transformers`'s `tok.apply_chat_template(...)` was silently ignored via `**kwargs` (production `src/context_scout/whole_doc/verify.py:211` and `official_bench_exporter.py:614` were already passing `enable_thinking=False` directly). Added a fail-closed assertion (`"</think>" in rendered`) on Qwen tokenizers.
-- **5-query smoke check (`smoke5_v2`, `Gemma-4-26B` `onyx_2stage` judge):** **`51.07%`** vs. `P57c` `38.57%` (`+12.50 pp`; `qst_0445` `heavy_54k`: `0.0% → 62.5%`).
+- **5-query smoke check (`Gemma-4-26B` `onyx_2stage` judge):** **`51.07%`** vs. `Dense-27B Token-Routed` `38.57%` (`+12.50 pp`; `qst_0445` `heavy_54k`: `0.0% → 62.5%`).
 - **Paired `ERB Pilot-100` (`n=100`, `Qwen/Qwen3.5-35B-A3B-GPTQ-Int4` `onyx_2stage`, `10,000` bootstrap resamples):**
   - `parse_ok = 99/100`; routes: `single_no_think = 64`, `light_md_think = 5`, `heavy_54k = 31`
   - **Retrieval recall (Fix A non-destructive append past rank 25):** `R1 = 90.26% → R2 = 91.13%` (`+0.87 pp`, zero eviction)
-  - **Score:** `P57c = 73.42%` → **`U2_r2 = 74.75%`** (**`delta = +1.33 pp`, `95% CI [-7.27, +9.78]`, `16W / 17L / 67T`, `p_non_pos = 0.3825`**)
-  - **Comparison vs. prior `C5` `U2_gap54k` collapse (`-10.96 pp`):** `project_related` (`n=8`): `28.20% → 43.07%` (`+14.87 pp`); `high_level` (`n=2`): `50.00% → 100.00%` (`+50.00 pp`); `info_not_found` (`n=4`): `100.00% → 100.00%`; `semantic` (`n=25`): `70.33% → 74.00%` (`+3.67 pp`); `basic` (`n=35`): `77.76% → 77.29%` (`-0.48 pp`); `constrained` (`n=6`): `81.01% → 66.67%` (`-14.34 pp`); `conflicting_info` (`n=4`): `62.50% → 50.00%` (`-12.50 pp`).
-  - **Decision:** Reversed the `C5` regression (`-10.96 → +1.33 pp` swing) with positive point estimate, though CI crosses `0` at `n=100`. Followed by the full `500/500` `True-Tail v2` evaluation below (Section 2.4).
+  - **Score:** `Dense-27B Token-Routed = 73.42%` → **`Round-2 Lexical Gap Ablation = 74.75%`** (**`delta = +1.33 pp`, `95% CI [-7.27, +9.78]`, `16W / 17L / 67T`, `p_non_pos = 0.3825`**)
+  - **Comparison vs. prior `2-Stage 54k Map-Reduce Ablation` collapse (`-10.96 pp`):** `project_related` (`n=8`): `28.20% → 43.07%` (`+14.87 pp`); `high_level` (`n=2`): `50.00% → 100.00%` (`+50.00 pp`); `info_not_found` (`n=4`): `100.00% → 100.00%`; `semantic` (`n=25`): `70.33% → 74.00%` (`+3.67 pp`); `basic` (`n=35`): `77.76% → 77.29%` (`-0.48 pp`); `constrained` (`n=6`): `81.01% → 66.67%` (`-14.34 pp`); `conflicting_info` (`n=4`): `62.50% → 50.00%` (`-12.50 pp`).
+  - **Decision:** Reversed the Domain-General Retrieval Suite regression (`-10.96 → +1.33 pp` swing) with positive point estimate, though CI crosses `0` at `n=100`. Followed by the full `500/500` `True-Tail Hybrid` evaluation below (Section 2.4).
 
-### 2.4 Full `ERB-500 True-Tail v2` (`n=500`, `public-500`, NOT blind) vs. `P57c` Baseline
-- **Setup:** `NVIDIA A100-SXM4-80GB` (`85.1 GB` VRAM), `B1_deep_logit[:25] + B0_views_tail[25:100]` true `preserve_tail_after_k=25` pool (`erb_true_tail_500q.jsonl.gz`), full production hydration (`select_round2_nondestructive`), and `force_close_evidence`/`force_close_think` recovery (`src/context_scout/whole_doc/packing.py`). Combines **`228` bit-identical reused `P57c` `single_15` rows** + **`272` freshly executed `True-Tail v2` GPU rows** on the same reader (`Qwen/Qwen3.8-27B-FP8`) and frozen judge (`Qwen/Qwen3.5-35B-A3B-GPTQ-Int4`, `onyx_2stage`, `+1.81 pp` bias, `+/- 3.54 pp` LOSO RMSE).
+### 2.4 Full `ERB-500 True-Tail Hybrid` (`n=500`, `public-500`, NOT blind) vs. `Dense-27B Token-Routed` Baseline
+- **Setup:** `NVIDIA A100-SXM4-80GB` (`85.1 GB` VRAM), `B1_deep_logit[:25] + B0_views_tail[25:100]` true `preserve_tail_after_k=25` pool (`erb_true_tail_500q.jsonl.gz`), full production hydration (`select_round2_nondestructive`), and `force_close_evidence`/`force_close_think` recovery (`src/context_scout/whole_doc/packing.py`). Combines **`228` bit-identical reused `Dense-27B Token-Routed` `single_15` rows** + **`272` freshly executed `True-Tail Hybrid` GPU rows** on the same reader (`Qwen/Qwen3.8-27B-FP8`) and frozen judge (`Qwen/Qwen3.5-35B-A3B-GPTQ-Int4`, `onyx_2stage`, `+1.81 pp` bias, `+/- 3.54 pp` LOSO RMSE).
 - **Headline Scores (`n=500`, `10,000` paired bootstrap resamples):**
-  - **All-500 (`n=500`):** **`79.40%` raw** (`79.3997%`, `#22/51`) / **`77.59%` bias-adjusted** (`77.5897%`, `#23/51`; `+/- 3.54 pp` LOSO RMSE interval `[74.05%, 81.13%]`, `#27/51` to `#18/51`) vs. `v1.2.0` `P57c` `76.99%` raw / `75.18%` adj (**`+2.41 pp`, `95% CI [+0.09, +4.80] pp`, `57W / 33L / 410T`, `p_non_pos = 0.0196`**). Also `+1.17 pp` over interim `Selective-R2` (`78.23%` / `76.42%`, `95% CI [-1.50, +3.78] pp`, `59W / 54L / 387T`, `p_non_pos = 0.1926`).
+  - **All-500 (`n=500`):** **`79.40%` raw** (`79.3997%`, `#22/51`) / **`77.59%` bias-adjusted** (`77.5897%`, `#23/51`; `+/- 3.54 pp` LOSO RMSE interval `[74.05%, 81.13%]`, `#27/51` to `#18/51`) vs. `v1.2.0` `Dense-27B Token-Routed` `76.99%` raw / `75.18%` adj (**`+2.41 pp`, `95% CI [+0.09, +4.80] pp`, `57W / 33L / 410T`, `p_non_pos = 0.0196`**). Also `+1.17 pp` over interim `Selective-R2` (`78.23%` / `76.42%`, `95% CI [-1.50, +3.78] pp`, `59W / 54L / 387T`, `p_non_pos = 0.1926`).
   - `correctness = 83.40%` (vs `81.80%`), `completeness = 86.20%` (vs `84.53%`), `micro_cited_recall = 79.89%` (`592/741`), `macro_cited_recall = 87.80%` (`n=470`), `mean_cited = 3.07`, `R1 = 91.32% -> R2 = 91.41%`.
-  - **`Test-350` subset (`n=350`, public, not blind):** **`80.50%` raw / `78.69%` adj** (vs `P57c` `77.23%` / `75.42%`, **`+3.27 pp`**; `corr = 84.57%`, `comp = 87.44%`, `micro = 79.61%` [`410/515`], `macro = 87.94%` [`n=329`], `mean_cited = 3.16`, `R1 = 91.25% -> R2 = 91.33%`).
-  - **`Dev-150` subset (`n=150`):** `76.84%` raw / `75.03%` adj (vs `P57c` `76.44%`, `+0.40 pp`; `corr = 80.67%`, `comp = 83.31%`, `micro = 80.53%` [`182/226`], `macro = 87.48%` [`n=141`], `mean_cited = 2.87`, `R1 = 91.50% -> R2 = 91.58%`).
+  - **`Test-350` subset (`n=350`, public, not blind):** **`80.50%` raw / `78.69%` adj** (vs `Dense-27B Token-Routed` `77.23%` / `75.42%`, **`+3.27 pp`**; `corr = 84.57%`, `comp = 87.44%`, `micro = 79.61%` [`410/515`], `macro = 87.94%` [`n=329`], `mean_cited = 3.16`, `R1 = 91.25% -> R2 = 91.33%`).
+  - **`Dev-150` subset (`n=150`):** `76.84%` raw / `75.03%` adj (vs `Dense-27B Token-Routed` `76.44%`, `+0.40 pp`; `corr = 80.67%`, `comp = 83.31%`, `micro = 80.53%` [`182/226`], `macro = 87.48%` [`n=141`], `mean_cited = 2.87`, `R1 = 91.50% -> R2 = 91.58%`).
   - **Parse errors & recovery (`parse_errors = 0/500`, `empty_answers = 0/500`):** `none = 493`, `force_close_evidence = 5`, `force_close_think = 2`.
   - **Independent audit note — `7/500` `<think>` XML-tag leaks:** Seven `light_md_think` rows (`qst_0060`, `qst_0072`, `qst_0160`, `qst_0253`, `qst_0325`, `qst_0326`, `qst_0332`) contained `<evidence>...</evidence>` and `<answer>` tags leaked from `<think>` reasoning prose (`4` also contain `</think>`) because `parse_synthesis_response` did not skip past `</think>` before regex-matching `<answer>`. Fixed in `src/context_scout/whole_doc/packing.py` with a permanent regression test; the frozen exported JSONL retains exact judged parity (`sha256=497de7d5...`).
-- **By Route (`True-Tail v2` vs. `P57c`):** `single_no_think` (`n=336`): `78.71% -> 81.12%` (`+2.40 pp`); `light_md_think` (`n=25`): `79.00% -> 89.43%` (`+10.43 pp`); `heavy_54k` (`n=139`): `72.47% -> 73.45%` (`+0.98 pp`).
-- **Per-Category Breakdown (`True-Tail v2` vs. `P57c`):**
+- **By Route (`True-Tail Hybrid` vs. `Dense-27B Token-Routed`):** `single_no_think` (`n=336`): `78.71% -> 81.12%` (`+2.40 pp`); `light_md_think` (`n=25`): `79.00% -> 89.43%` (`+10.43 pp`); `heavy_54k` (`n=139`): `72.47% -> 73.45%` (`+0.98 pp`).
+- **Per-Category Breakdown (`True-Tail Hybrid` vs. `Dense-27B Token-Routed`):**
 
-| Category | `n` | `P57c` Raw | `True-Tail v2` Raw | Delta | Correctness | Completeness | Micro Cited | Macro Cited | Mean Cited |
+| Category | `n` | `Dense-27B Token-Routed` Raw | `True-Tail Hybrid` Raw | Delta | Correctness | Completeness | Micro Cited | Macro Cited | Mean Cited |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `basic` | `175` | `87.44%` | **`89.54%`** | `+2.10 pp` | `91.43%` | `91.86%` | `96.00%` | `96.00%` | `1.70` |
 | `completeness` | `20` | `39.23%` | **`46.24%`** | `+7.01 pp` | `55.00%` | `67.44%` | `50.77%` | `56.46%` | `8.55` |
@@ -105,7 +104,7 @@ Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`:
 | `semantic` | `125` | `69.88%` | **`69.68%`** | `-0.20 pp` | `73.60%` | `76.97%` | `78.40%` | `78.40%` | `2.64` |
 | **ALL-500** | **`500`** | **`76.99%`** | **`79.40%`** | **`+2.41 pp`** | **`83.40%`** | **`86.20%`** | **`79.89%`** | **`87.80%`** | **`3.07`** |
 
-*(Supersedes the interim `Selective-R2` `78.23%` / `76.42%` run above; `True-Tail v2` fixes the tail pool, restores `semantic` from `-3.89 pp` to `-0.20 pp`, raises `completeness` `+7.01 pp`, eliminates all `6` parse errors, and clears `p_non_pos = 0.0196`.)*
+*(Supersedes the interim `Selective-R2` `78.23%` / `76.42%` run above; `True-Tail Hybrid` fixes the tail pool, restores `semantic` from `-3.89 pp` to `-0.20 pp`, raises `completeness` `+7.01 pp`, eliminates all `6` parse errors, and clears `p_non_pos = 0.0196`.)*
 
 ---
 
@@ -113,8 +112,8 @@ Per-repo `Func R@10` (`C4 → u2c`): `django` (`n=43`) `46.5% → 50.0%` (`R@5`:
 
 | Artifact | SHA-256 |
 | --- | --- |
-| `swebench_loc_100.jsonl` (`C4` baseline) | `d4bb45ba67f8ca3f11414e63736acf37f7ecb201824efd02411b6ab38d51eaf7` |
-| `swebench_loc_100_u2c.jsonl` (`U2` final) | `fb006a44f3c7fc21c3887a00cca11d365a5eca6678a97a0528d2228a4f4f51d2` |
+| `swebench_loc_100.jsonl` (Cross-Benchmark baseline) | `d4bb45ba67f8ca3f11414e63736acf37f7ecb201824efd02411b6ab38d51eaf7` |
+| `swebench_loc_100_u2c.jsonl` (AST Ranker final) | `fb006a44f3c7fc21c3887a00cca11d365a5eca6678a97a0528d2228a4f4f51d2` |
 | `mh160_dense_gen768.jsonl.gz` | `4b45b5764da538eebc3a6a0adf67c5ebb5f58baf9169b4a33fe7e6bbdb65e4a8` |
 | `frames_dense_gen768.jsonl.gz` | `cfc552991f245ea4669d25e2ab2218edce4b8ea28657a400c2dcf2e333a0a7ff` |
 | `bright_biology_dense_gen768.jsonl.gz` | `9947ab78e65fc1331def795f175ccaee66741293a898a774d8dea449db63c277` |

@@ -1,4 +1,4 @@
-"""Multi-architecture Open-Weights vLLM/SGLang & Apple Silicon MLX-LM Executor (M4-01)."""
+"""Multi-architecture Open-Weights vLLM/SGLang & Apple Silicon MLX-LM Executor."""
 
 from __future__ import annotations
 

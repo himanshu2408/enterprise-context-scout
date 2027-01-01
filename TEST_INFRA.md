@@ -16,7 +16,7 @@ Enterprise Context Scout enforces a zero-skip, multi-layer verification pyramid 
 1. **Zero-Skip & Zero-Fake-Fallback Integrity:** Tests never bypass PostgreSQL RLS via mocks in live database gates, never skip suites via `-k "not ..."`, and never weaken assertions to turn CI green.
 2. **Strict Tenant Isolation in Shared-State Tests:** Every database integration test provisions unique per-test `tenant_id` UUIDs (never mutating `DEFAULT_TENANT_ID`) and runs canary checks confirming cleanup leaves unrelated rows untouched.
 3. **Dual-Track Methodology:**
-   - **Deterministic Engineering Track:** `133` Python `pytest` modules (`1,483` total collected tests, `0` skipped) + `11` TypeScript `vitest` files (`87/87` tests, `0` React `act(...)` / jsdom stderr warnings) covering `30/30` PG17 `FORCE RLS` tables (`0001`–`0037`, `36` forward revisions `0002`–`0037`), `15` built-in `LanguagePlugin`s (6 Tree-sitter + 9 structural/contract/SCIP extractors), transitive connector ACLs, `<60s` artifact purge, 3-graph ADK orchestration, BYO-LLM/multi-LoRA safety, 60-case `ops verify` middleware authenticity, `OWASP ASI01`–`ASI10`, Schemathesis & Hypothesis fuzzing, live 4-container + headless Chromium CDP smoke (`scripts/smoke_e2e_live_stack.py`), concurrent soak & PITR DR.
+   - **Deterministic Engineering Track:** `138` Python `pytest` modules + `12` TypeScript `vitest` files (`0` React `act(...)` / jsdom stderr warnings) covering `30/30` PG17 `FORCE RLS` tables (`0001`–`0039`, `38` forward revisions `0002`–`0039`, including `whole_documents`), `15` built-in `LanguagePlugin`s (`14` real Tree-sitter grammars + `1` `SCIPIndexPlugin`), evidence-driven post-retrieval routing (`evidence_router.py` + `whole_doc/` + `[lexical-bm25]`), transitive connector ACLs, `<60s` artifact purge, 3-graph ADK orchestration, BYO-LLM/multi-LoRA safety, 60-case `ops verify` middleware authenticity, `OWASP ASI01`–`ASI10`, Schemathesis & Hypothesis fuzzing, live 4-container + headless Chromium CDP smoke (`scripts/smoke_e2e_live_stack.py`), concurrent soak & PITR DR.
    - **Statistical Evaluation Track:** Exact 95% Wilson and Clopper-Pearson confidence bounds across retrieval recall, citation faithfulness, 10K-page wiki freshness/conflict resolution, token economics, and mutation kill rates.
 4. **Claim Hygiene:** Every reported rate includes raw counts ($k / N$), confidence interval, execution environment, and explicit disclosure of synthetic vs. real public corpora.
 
@@ -38,12 +38,15 @@ enterprise-context-scout/
 │   ├── enterprise_baseline.py                     # 10-dimension baseline capture, longitudinal diff & SLA CLI
 │   ├── run_test_batches.py                        # Parallel 18-batch full pytest orchestrator
 │   └── smoke_e2e_live_stack.py                    # 4-image Docker + live Nginx->Uvicorn->Redis->PG17 & CDP smoke
-├── tests/                                         # 133 Python test modules (1,483 total collected tests, 0 failed / 0 skipped)
+├── tests/                                         # 138 Python test modules (0 failed / 0 skipped)
 │   ├── e2e/                                       # Live CLI/worker E2E & concurrent soak + chaos failover suites
 │   ├── test_backend_middleware_authenticity.py    # 60-case 5-category backend & Stateless HTTP MCP middleware suite
-│   ├── test_m1_alembic_rls_pools.py               # Alembic 0001–0037, Squawk PG17, 30/30 FORCE RLS
+│   ├── test_m1_alembic_rls_pools.py               # Alembic 0001–0039, Squawk PG17, 30/30 FORCE RLS (whole_documents)
 │   ├── test_whole_doc_*.py                        # Whole-doc contracts, pool/rerank LOGIT cascade, hydrate, security/RLS
-│   ├── test_public_oss_hygiene_guard.py           # Zero secrets, local paths, scratch tokens, or competitor refs
+│   ├── test_evidence_router_and_llmspi.py         # Evidence-driven post-retrieval router, LLMSPI, & single-pass federated
+│   ├── test_security_acl_purge_reconciler_handoff.py # ACL sync, <60s 30-table purge, StateReconciler, & ASI09 handoff
+│   ├── test_concurrency_thread_safety_and_infra.py # Thread-local Tree-sitter, reranker/MLX locks, Compose/Helm/Trivy
+│   ├── test_public_oss_hygiene_guard.py           # Zero secrets, local paths, scratch tokens, or iteration labels
 │   ├── test_postgres_rls_live.py                  # Live PG17 cross-tenant isolation & HNSW iterative scan
 │   ├── test_m2_01..04_*.py                        # Zoekt CoW overlays, 15-plugin AST/SCIP, connectors, <60s purge
 │   ├── test_m3_01_02_reranker_and_three_graph_adk.py # Cross-encoder reranker & 3-graph ADK orchestrator
@@ -58,7 +61,7 @@ enterprise-context-scout/
 │   ├── test_enterprise_baseline_ledger.py         # 10-dimension EnterpriseBaselineSnapshot schema, diff & SLA checks
 │   ├── test_property_invariants_fuzz.py           # Hypothesis property-based invariants (RRF, HTML5 guard, slicer, pricing)
 │   └── test_release_readiness_and_seed_demo.py    # 1.3.0 version alignment, seed-demo, doc parity & tracked-file hygiene
-└── web-ui/src/__tests__/                          # 11 Vitest suites (84 tests, incl. WCAG 2.2 AA axe audit)
+└── web-ui/src/__tests__/                          # 12 Vitest suites (incl. WCAG 2.2 AA axe audit & API client)
 ```
 
 ---
@@ -98,7 +101,7 @@ npm --prefix web-ui run lint && npm --prefix web-ui run typecheck && npm --prefi
 
 1. **C# / .NET (`eShop`, `OrchardCore` patterns):** MediatR CQRS handlers, EF Core `DbContext` migrations, `.sln`/`.csproj` project graphs.
 2. **TypeScript / React 19 / Redux Toolkit / Storybook:** Hooks, `createSlice` reducers/selectors, CSF3 `.stories.tsx`, MDX documentation blocks.
-3. **Python / FastAPI / Multi-Tenant Platform Services (`code_architecture_scout`):** Async FastAPI routes, Pydantic v2 contracts, PostgreSQL 17 `FORCE RLS`, cross-service API/SQL contract edges.
+3. **Python / FastAPI / Multi-Tenant Platform Services (`code_architecture_scout`):** Async FastAPI routes, Pydantic contracts, PostgreSQL 17 `FORCE RLS`, cross-service API/SQL contract edges.
 4. **Terraform HCL & Cloud Infrastructure:** GKE Workload Identity, Cloud SQL PG17 PSC, KMS CMEK, AWS EKS / Azure AKS / On-Prem K8s modules, `sensitive = true` handling, provider DAG ordering.
 
 *(Finance/quant dogfooding workloads live strictly under [`examples/quant_dogfood/`](examples/quant_dogfood/) and are excluded from core contracts and domain-neutral gates.)*
@@ -128,7 +131,7 @@ npm --prefix web-ui run lint && npm --prefix web-ui run typecheck && npm --prefi
 ## 6. Quality & Release Gates
 
 All release candidates must pass [`reports/v1_ga_release_scorecard.md`](reports/v1_ga_release_scorecard.md) gates `L1`–`L12`:
-1. `uv run ruff check src tests scripts examples && uv run ruff format --check src tests scripts examples && uv run mypy --strict src tests scripts examples` (`0` errors across `463` mypy strict files).
-2. `squawk --pg-version=17.0` (`0` DDL lock violations across Alembic `0002`–`0037`) and `30/30` PG17 `FORCE RLS` catalog verification.
+1. `uv run ruff check src tests scripts examples && uv run ruff format --check src tests scripts examples && uv run mypy --strict src tests scripts examples` (`0` errors).
+2. `squawk --pg-version=17.0` (`0` DDL lock violations across Alembic `0002`–`0039`) and `30/30` PG17 `FORCE RLS` catalog verification (`--require-whole-docs`).
 3. Full zero-skip 18-batch `pytest` (`uv run python scripts/run_test_batches.py --mode full --workers 4`) + `web-ui` lint/typecheck/vitest/build + live container/CDP smoke (`scripts/smoke_e2e_live_stack.py`).
 4. Zero internal build-scaffolding identifiers across all tracked files (`tests/test_release_readiness_and_seed_demo.py::test_tracked_files_contain_zero_internal_build_scaffolding_identifiers`).

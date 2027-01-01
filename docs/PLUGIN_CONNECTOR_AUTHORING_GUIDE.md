@@ -44,7 +44,7 @@ PluginRegistry.register_language(plugin, priority=20)
 matched = PluginRegistry.get_plugin_for_file("src/example.toy")
 ```
 
-Note that `PluginRegistry.get_plugin_for_file(...)` triggers built-in initialization first (`python`, `typescript`, `csharp`, `react_redux`, `storybook`, `terraform`) and then returns the highest-priority plugin whose `can_handle(file_path)` returns `True`. Use `PluginRegistry.unregister_language(plugin.language_id)` in a `finally:` block if registering dynamically in tests.
+Note that `PluginRegistry.get_plugin_for_file(...)` triggers built-in initialization first (all `14` Tree-sitter language plugins plus `SCIPIndexPlugin`) and then returns the highest-priority plugin whose `can_handle(file_path)` returns `True`. Use `PluginRegistry.unregister_language(plugin.language_id)` in a `finally:` block if registering dynamically in tests.
 
 ---
 

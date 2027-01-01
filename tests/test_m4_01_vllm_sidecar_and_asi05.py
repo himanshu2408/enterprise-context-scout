@@ -2402,7 +2402,11 @@ def test_process_mlx_cache_active_lease_blocks_eviction_and_clear(
     assert m_b is loaded_models["mlx-community/model-b"]
     assert ("mlx-community/model-a", "") not in cache.entries
     assert ("mlx-community/model-b", "") in cache.entries
-    assert cache.clear() >= 1
+    # ECS-319: clear() clears unleased entries WITHOUT incrementing cache.evictions.
+    evictions_before_clear = cache.evictions
+    assert cache.clear() == 1
+    assert cache.entries == {}
+    assert cache.evictions == evictions_before_clear
 
     # Dead legacy_key parameter MUST be removed from get_or_load signature.
     sig = inspect.signature(ProcessMLXModelCache.get_or_load)

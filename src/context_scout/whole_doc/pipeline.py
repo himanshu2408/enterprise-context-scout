@@ -26,7 +26,7 @@ DocLoader = Callable[..., dict[str, dict[str, Any]]]
 
 
 class WholeDocPipeline:
-    """Executes the whole-doc retrieval recipe (B1_deep_logit + P5.7c token-routed hydrate)."""
+    """Executes the whole-doc retrieval recipe (4-model logit cascade + token-routed hydrate)."""
 
     def __init__(
         self,

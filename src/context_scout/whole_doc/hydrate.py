@@ -1,4 +1,4 @@
-"""P5.7b/P5.7c context hydration, colliding-doc merge, and token-routed packing."""
+"""Token-routed whole-doc context hydration, colliding-doc merge, and packing."""
 
 from __future__ import annotations
 
@@ -246,7 +246,7 @@ def is_multidoc_query_p57(
     candidates: Sequence[Mapping[str, Any]] | None = None,
     doc_sources: Mapping[str, str] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Tightened label-free multi-doc detector matching P5.7/P5.7c routing."""
+    """Tightened label-free multi-doc detector for token-routed whole-doc packing."""
     reasons: list[str] = []
     if _EXHAUSTIVE_RE.search(question_text):
         reasons.append("exhaustive_cue")

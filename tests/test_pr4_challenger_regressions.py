@@ -356,6 +356,22 @@ def test_pr4_mlx_process_cache_lease_contention_stress() -> None:
     assert cache.stats()["active_lease_count"] == 0
 
 
+def test_ecs319_mlx_cache_clear_does_not_increment_evictions() -> None:
+    """ECS-319: ProcessMLXModelCache.clear() resets unleased entries without bumping evictions."""
+    from context_scout.agents.mlx_process_cache import (
+        clear_all_process_mlx_caches,
+        get_helper_mlx_cache,
+    )
+
+    helper = get_helper_mlx_cache()
+    prior_evictions = helper.evictions
+    helper.get_or_load("mlx-community/dummy-helper", loader_fn=lambda m, **_kw: (m, "tok"))
+    cleared = clear_all_process_mlx_caches()
+    assert cleared >= 1
+    assert helper.evictions == prior_evictions
+    assert helper.entries == {}
+
+
 def test_pr4_logit_cascade_lru_bound_and_extreme_prior_blending() -> None:
     """LogitCascadeReranker bounds LRU at <=16,384 across threads and handles 0.0/1.0 priors."""
 

@@ -786,7 +786,7 @@ class DeterministicSlicer:
                 matched_source_segment=ws_span,
             )
 
-        # 2. SequenceMatcher REMOVED (M4 Requirement 3: Zero Tolerance Substring)
+        # 2. SequenceMatcher REMOVED (Zero-Tolerance Exact Substring Verification)
         # Token substitution, omission, negation change, or homoglyph is strictly rejected.
         q_tokens = self.tokenize(norm_quote)
         s_tokens_set = set(self.tokenize(norm_source))
