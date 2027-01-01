@@ -7,7 +7,6 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-import tree_sitter_language_pack as tslp
 from tree_sitter import Node, Parser
 
 from context_scout.ast_engine.extractor import (
@@ -15,6 +14,7 @@ from context_scout.ast_engine.extractor import (
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -83,8 +83,11 @@ _GRADLE_DEP_RE = re.compile(
 )
 
 
+_JAVA_PARSER_STATE = ThreadLocalParserState()
+
+
 def _get_java_parser() -> Parser:
-    return tslp.get_parser("java")
+    return _JAVA_PARSER_STATE.get_tslp_parser("java")
 
 
 def _unquote_java_string(raw: str) -> str:
@@ -225,10 +228,23 @@ class JavaSpringPlugin:
     """Java & Spring Boot LanguagePlugin backed by tree-sitter-java."""
 
     def __init__(self) -> None:
-        self._parser: Parser = _get_java_parser()
-        self.last_parse_diagnostics: ParseDiagnostics = ParseDiagnostics(
-            parser_backend="tree-sitter-java"
+        self._tl_state = ThreadLocalParserState(
+            default_diagnostics=ParseDiagnostics(parser_backend="tree-sitter-java")
         )
+
+    @property
+    def _parser(self) -> Parser:
+        return self._tl_state.get_tslp_parser("java")
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics:
+        diag = self._tl_state.last_parse_diagnostics
+        assert diag is not None
+        return diag
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

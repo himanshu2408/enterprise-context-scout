@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import tomllib
 from pathlib import Path
+from typing import cast
 
 from context_scout.ast_engine.extractor import ASTExtractor, ParseDiagnostics
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -43,13 +46,23 @@ class PythonPlugin:
     """First-class Python language plugin backed by tree-sitter-python."""
 
     def __init__(self) -> None:
-        self._extractor: ASTExtractor | None = None
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._local = threading.local()
+        self._tl_state = ThreadLocalParserState()
 
     def _get_extractor(self) -> ASTExtractor:
-        if self._extractor is None:
-            self._extractor = ASTExtractor()
-        return self._extractor
+        extractor = cast("ASTExtractor | None", getattr(self._local, "extractor", None))
+        if extractor is None:
+            extractor = ASTExtractor()
+            self._local.extractor = extractor
+        return extractor
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

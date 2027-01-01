@@ -492,3 +492,146 @@ def rank_symbols(
         )
     diversified.sort(key=lambda r: (-r.score, r.symbol_id))
     return diversified[: max(1, max_results)]
+
+
+_DOTTED_TERM_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+"
+)
+
+
+def rank_symbols_with_full_signals(
+    *,
+    ranked_files: Sequence[tuple[str, float]] | None = None,
+    file_scores: Mapping[str, float] | None = None,
+    symbols_by_file: Mapping[str, Sequence[RankableSymbol]],
+    edges: Sequence[RankableEdge] = (),
+    query: str = "",
+    query_terms: Sequence[str] = (),
+    file_texts: Mapping[str, str] | None = None,
+    file_contents: Mapping[str, str] | None = None,
+    matched_lines_by_file: Mapping[str, Sequence[tuple[int, float]]] | None = None,
+    exact_def_idf: Mapping[str, float] | None = None,
+    term_idf: Mapping[str, float] | None = None,
+    top_k_files: int = 25,
+    include_classes: bool = False,
+    file_anchor_weight: float = 5.5,
+    graph_alpha: float = 0.20,
+    max_per_file_undamped: int = 2,
+    max_results: int = 50,
+) -> list[RankedSymbolScore]:
+    """Ranks symbols with dotted module resolution, line hits, exact_def_idf, and term_idf."""
+    if not symbols_by_file:
+        return []
+
+    eff_terms: list[str] = []
+    seen_terms: set[str] = set()
+    for raw in (*query_terms, *([query] if query else ())):
+        cleaned = str(raw).strip()
+        if cleaned and cleaned not in seen_terms:
+            seen_terms.add(cleaned)
+            eff_terms.append(cleaned)
+        for tok in _TOKEN_RE.findall(cleaned):
+            if len(tok) >= 2 and tok not in seen_terms:
+                seen_terms.add(tok)
+                eff_terms.append(tok)
+
+    dotted_terms: list[str] = []
+    for item in eff_terms:
+        dotted_terms.extend(_DOTTED_TERM_RE.findall(item))
+
+    eff_file_scores: dict[str, float] = {}
+    if ranked_files:
+        for fp, sc in ranked_files:
+            eff_file_scores[fp] = float(sc)
+    if file_scores:
+        for fp, sc in file_scores.items():
+            eff_file_scores[fp] = float(sc)
+    for fp in symbols_by_file:
+        eff_file_scores.setdefault(fp, 0.5)
+
+    dotted_hits = resolve_dotted_module_paths(dotted_terms, list(eff_file_scores.keys()))
+    for fp, boost in dotted_hits.items():
+        eff_file_scores[fp] = eff_file_scores.get(fp, 0.0) + boost
+
+    ordered_files = sorted(eff_file_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    q_tokens: set[str] = set()
+    q_names_low: set[str] = set()
+    q_full_low: set[str] = set()
+    for term in eff_terms:
+        q_full_low.add(term.lower())
+        tail = term.split("::")[-1].split(".")[-1].lower()
+        if len(tail) >= 2 and tail not in _NOISE_PARTS:
+            q_names_low.add(tail)
+            q_tokens.add(tail)
+        q_tokens.update(split_identifier_tokens(term))
+
+    eff_matched_lines: dict[str, list[tuple[int, float]]] = {
+        fp: [(int(ln), float(w)) for ln, w in hits]
+        for fp, hits in (matched_lines_by_file or {}).items()
+    }
+    if q_tokens:
+        contents_map: dict[str, str] = {}
+        if file_contents:
+            contents_map.update(file_contents)
+        if file_texts:
+            contents_map.update(file_texts)
+        for fp in eff_file_scores:
+            raw_src = contents_map.get(fp)
+            if raw_src:
+                for line_no, line_txt in enumerate(raw_src.splitlines()[:5000], start=1):
+                    line_toks = split_identifier_tokens(line_txt)
+                    overlap = len(line_toks & q_tokens)
+                    if overlap > 0:
+                        eff_matched_lines.setdefault(fp, []).append((line_no, 1.5 * overlap))
+            elif fp not in eff_matched_lines:
+                for sym in symbols_by_file.get(fp, ()):
+                    sym_toks = split_identifier_tokens(
+                        f"{sym.qualified_name} {sym.signature} {sym.docstring[:400]}"
+                    )
+                    overlap = len(sym_toks & q_tokens)
+                    if overlap > 0:
+                        eff_matched_lines.setdefault(fp, []).append((sym.start_line, 1.5 * overlap))
+
+    all_syms = [sym for syms in symbols_by_file.values() for sym in syms]
+    n_syms = max(len(all_syms), 1)
+    eff_def_idf: dict[str, float] = dict(exact_def_idf or {})
+    if exact_def_idf is None and all_syms:
+        name_df: dict[str, int] = defaultdict(int)
+        for sym in all_syms:
+            name_df[sym.short_name.lower()] += 1
+        for sym in all_syms:
+            sname_low = sym.short_name.lower()
+            qname_low = sym.qualified_name.lower()
+            if sname_low in q_names_low or qname_low in q_full_low:
+                idf_val = math.log((n_syms + 1.0) / (name_df[sname_low] + 0.5)) + 1.0
+                eff_def_idf[sym.symbol_id] = idf_val
+                if sym.kind in _CLASS_KINDS:
+                    eff_def_idf[f"{sym.file_path}::{sym.qualified_name}"] = idf_val
+
+    eff_term_idf: dict[str, float] = dict(term_idf or {})
+    if term_idf is None and all_syms and q_tokens:
+        sym_tok_sets = [
+            split_identifier_tokens(f"{s.qualified_name} {s.signature} {s.docstring[:400]}")
+            | {s.short_name.lower()}
+            for s in all_syms
+        ]
+        for tok in q_tokens:
+            df = sum(1 for st in sym_tok_sets if tok in st)
+            eff_term_idf[tok] = max(0.5, math.log((n_syms + 1.0) / (df + 0.5)) + 0.5)
+
+    return rank_symbols(
+        ranked_files=ordered_files,
+        symbols_by_file=symbols_by_file,
+        edges=edges,
+        matched_lines_by_file=eff_matched_lines,
+        query_terms=eff_terms,
+        exact_def_idf=eff_def_idf,
+        term_idf=eff_term_idf,
+        top_k_files=top_k_files,
+        include_classes=include_classes,
+        file_anchor_weight=file_anchor_weight,
+        graph_alpha=graph_alpha,
+        max_per_file_undamped=max_per_file_undamped,
+        max_results=max_results,
+    )

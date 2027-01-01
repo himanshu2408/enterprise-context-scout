@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import re
 
-import tree_sitter_language_pack as tslp
 from tree_sitter import Node, Parser
 
 from context_scout.ast_engine.extractor import (
@@ -13,6 +12,7 @@ from context_scout.ast_engine.extractor import (
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -169,9 +169,23 @@ class GoPlugin:
     """Language plugin for Go (.go) source and go.mod/go.sum manifests."""
 
     def __init__(self) -> None:
-        self._parser: Parser = tslp.get_parser("go")
-        self._gomod_parser: Parser = tslp.get_parser("gomod")
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def _parser(self) -> Parser:
+        return self._tl_state.get_tslp_parser("go")
+
+    @property
+    def _gomod_parser(self) -> Parser:
+        return self._tl_state.get_tslp_parser("gomod")
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

@@ -917,6 +917,12 @@ def test_docker_compose_enterprise_alembic_migration_and_rls_isolation(
     assert parse_vllm_endpoints_from_env(
         {"SCOUT_VLLM_ADMIN_ENDPOINT": "http://127.0.0.1:8001"}
     ) == ("http://127.0.0.1:8001",)
+    assert parse_vllm_endpoints_from_env(
+        {
+            "SCOUT_VLLM_ADMIN_ENDPOINT": "http://127.0.0.1:8001",
+            "SCOUT_VLLM_ENDPOINTS": "http://vllm-0.headless:8001,http://vllm-1.headless:8001",
+        }
+    ) == ("http://127.0.0.1:8001",)
     with pytest.raises(AdapterVerificationError, match="SCOUT_DB_APP_URL"):
         build_sidecar_from_env({})
     sidecar_proc = subprocess.run(

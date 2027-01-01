@@ -11,20 +11,19 @@ import jinja2
 import jinja2.nodes
 import yaml
 from tree_sitter import Node, Parser
-from tree_sitter_language_pack import get_parser
 
 from context_scout.ast_engine.extractor import (
     ParseDiagnostics,
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
 logger = logging.getLogger(__name__)
 
-_SQL_PARSER: Parser | None = None
-_YAML_PARSER: Parser | None = None
+_PARSER_STATE = ThreadLocalParserState()
 
 _MANIFEST_BASENAMES: frozenset[str] = frozenset({"dbt_project.yml", "packages.yml", "schema.yml"})
 
@@ -125,17 +124,11 @@ _BQ_QUALIFY_RE = re.compile(r"\bQUALIFY\b[^;]+?(?=;|\Z)", re.IGNORECASE | re.DOT
 
 
 def _get_sql_parser() -> Parser:
-    global _SQL_PARSER
-    if _SQL_PARSER is None:
-        _SQL_PARSER = get_parser("sql")
-    return _SQL_PARSER
+    return _PARSER_STATE.get_tslp_parser("sql")
 
 
 def _get_yaml_parser() -> Parser:
-    global _YAML_PARSER
-    if _YAML_PARSER is None:
-        _YAML_PARSER = get_parser("yaml")
-    return _YAML_PARSER
+    return _PARSER_STATE.get_tslp_parser("yaml")
 
 
 def _preserve_newlines(text: str, replacement: str = " ") -> str:
@@ -310,7 +303,15 @@ class SqlDbtPlugin:
 
     def __init__(self, dialect: str = "auto") -> None:
         self.dialect = dialect
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

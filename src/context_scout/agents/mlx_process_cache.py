@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import logging
 import os
@@ -10,7 +11,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -126,11 +127,88 @@ class ProcessMLXModelCache:
     def __init__(self, max_models: int = MAX_LOADED_MLX_MODELS) -> None:
         self.max_models = max(1, int(max_models))
         self.lock = threading.Lock()
+        self._lease_cond = threading.Condition(self.lock)
         self.entries: OrderedDict[tuple[str, str], tuple[Any, Any]] = OrderedDict()
+        self._active_leases: dict[tuple[str, str], int] = {}
         self.hits = 0
         self.misses = 0
         self.evictions = 0
         self.last_load_ms = 0.0
+
+    def _resolve_cache_key(
+        self,
+        model_id: str,
+        adapter_path: str | Path | None = None,
+        *,
+        weight_format_fn: Callable[[Path | str | None], str] | None = None,
+    ) -> tuple[str, tuple[str, str]]:
+        norm_adapter = normalize_mlx_adapter_key(adapter_path, weight_format_fn=weight_format_fn)
+        return norm_adapter, (model_id, norm_adapter)
+
+    def _evict_unleased_locked(self, target_size: int) -> int:
+        evicted = 0
+        for key in list(self.entries.keys()):
+            if len(self.entries) <= target_size:
+                break
+            if self._active_leases.get(key, 0) > 0:
+                continue
+            self.entries.pop(key)
+            evicted += 1
+        if evicted > 0:
+            self.evictions += evicted
+            release_metal_memory_cache(reset_peak=True)
+        return evicted
+
+    def _get_or_load_locked(
+        self,
+        model_id: str,
+        norm_adapter: str,
+        cache_key: tuple[str, str],
+        *,
+        loader_fn: Callable[..., Any] | None = None,
+        tokenizer_config: dict[str, Any] | None = None,
+    ) -> tuple[Any, Any]:
+        if cache_key in self.entries:
+            self.hits += 1
+            self.entries.move_to_end(cache_key)
+            return self.entries[cache_key]
+
+        self.misses += 1
+        if len(self.entries) >= self.max_models:
+            self._evict_unleased_locked(self.max_models - 1)
+        if len(self.entries) >= self.max_models:
+            active_models = sorted({k[0] for k in self._active_leases})
+            raise RuntimeError(
+                f"Cannot evict active MLX model(s) while generation lease is held: {active_models}"
+            )
+
+        if loader_fn is None:
+            import mlx_lm
+
+            resolved_loader: Callable[..., Any] = mlx_lm.load
+        else:
+            resolved_loader = loader_fn
+
+        if os.environ.get("MLX_DISABLE_COMPILE") == "1":
+            try:
+                import mlx.core as mx
+
+                if hasattr(mx, "disable_compile"):
+                    mx.disable_compile()
+            except Exception as exc:
+                logger.debug("mx.disable_compile skipped (%s)", type(exc).__name__)
+
+        t0 = time.perf_counter()
+        load_kwargs: dict[str, Any] = {}
+        if norm_adapter:
+            load_kwargs["adapter_path"] = norm_adapter
+        if tokenizer_config is not None:
+            load_kwargs["tokenizer_config"] = tokenizer_config
+        loaded: Any = resolved_loader(model_id, **load_kwargs)
+        self.last_load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        model, tokenizer = loaded[0], loaded[1]
+        self.entries[cache_key] = (model, tokenizer)
+        return model, tokenizer
 
     def get_or_load(
         self,
@@ -140,66 +218,110 @@ class ProcessMLXModelCache:
         loader_fn: Callable[..., Any] | None = None,
         tokenizer_config: dict[str, Any] | None = None,
         weight_format_fn: Callable[[Path | str | None], str] | None = None,
-        legacy_key: str | None = None,
     ) -> tuple[Any, Any]:
-        """Returns cached `(model, tokenizer)` or loads once and evicts stale slot cleanly."""
-        if loader_fn is None:
-            import mlx_lm
-
-            resolved_loader: Callable[..., Any] = mlx_lm.load
-        else:
-            resolved_loader = loader_fn
-
-        norm_adapter = normalize_mlx_adapter_key(adapter_path, weight_format_fn=weight_format_fn)
-        cache_key = (model_id, norm_adapter)
-
+        """Returns cached `(model, tokenizer)` or loads once and evicts unleased slots cleanly."""
+        norm_adapter, cache_key = self._resolve_cache_key(
+            model_id, adapter_path, weight_format_fn=weight_format_fn
+        )
         with self.lock:
-            if cache_key in self.entries:
-                self.hits += 1
-                self.entries.move_to_end(cache_key)
-                return self.entries[cache_key]
+            return self._get_or_load_locked(
+                model_id,
+                norm_adapter,
+                cache_key,
+                loader_fn=loader_fn,
+                tokenizer_config=tokenizer_config,
+            )
 
-            self.misses += 1
-            if len(self.entries) >= self.max_models:
-                self.evictions += len(self.entries)
-                self.entries.clear()
-                release_metal_memory_cache(reset_peak=True)
+    @contextlib.contextmanager
+    def acquire_lease(
+        self,
+        model_id: str,
+        adapter_path: str | Path | None = None,
+        *,
+        loader_fn: Callable[..., Any] | None = None,
+        tokenizer_config: dict[str, Any] | None = None,
+        weight_format_fn: Callable[[Path | str | None], str] | None = None,
+    ) -> Iterator[tuple[Any, Any]]:
+        """Loads/hits `(model, tokenizer)` and holds an eviction-blocking generation lease."""
+        norm_adapter, cache_key = self._resolve_cache_key(
+            model_id, adapter_path, weight_format_fn=weight_format_fn
+        )
+        with self.lock:
+            model, tokenizer = self._get_or_load_locked(
+                model_id,
+                norm_adapter,
+                cache_key,
+                loader_fn=loader_fn,
+                tokenizer_config=tokenizer_config,
+            )
+            self._active_leases[cache_key] = self._active_leases.get(cache_key, 0) + 1
+        try:
+            yield model, tokenizer
+        finally:
+            with self.lock:
+                cur = self._active_leases.get(cache_key, 0)
+                if cur <= 1:
+                    self._active_leases.pop(cache_key, None)
+                else:
+                    self._active_leases[cache_key] = cur - 1
+                self._lease_cond.notify_all()
 
-            if os.environ.get("MLX_DISABLE_COMPILE") == "1":
-                try:
-                    import mlx.core as mx
+    @contextlib.contextmanager
+    def hold_lease(
+        self,
+        model_id: str,
+        adapter_path: str | Path | None = None,
+        *,
+        weight_format_fn: Callable[[Path | str | None], str] | None = None,
+    ) -> Iterator[None]:
+        """Tracks an active-generation lease on `cache_key` without triggering a load."""
+        _, cache_key = self._resolve_cache_key(
+            model_id, adapter_path, weight_format_fn=weight_format_fn
+        )
+        with self.lock:
+            self._active_leases[cache_key] = self._active_leases.get(cache_key, 0) + 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                cur = self._active_leases.get(cache_key, 0)
+                if cur <= 1:
+                    self._active_leases.pop(cache_key, None)
+                else:
+                    self._active_leases[cache_key] = cur - 1
+                self._lease_cond.notify_all()
 
-                    if hasattr(mx, "disable_compile"):
-                        mx.disable_compile()
-                except Exception as exc:
-                    logger.debug("mx.disable_compile skipped (%s)", type(exc).__name__)
-
-            t0 = time.perf_counter()
-            load_kwargs: dict[str, Any] = {}
-            if norm_adapter:
-                load_kwargs["adapter_path"] = norm_adapter
-            if tokenizer_config is not None:
-                load_kwargs["tokenizer_config"] = tokenizer_config
-            loaded: Any = resolved_loader(model_id, **load_kwargs)
-            self.last_load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            model, tokenizer = loaded[0], loaded[1]
-            self.entries[cache_key] = (model, tokenizer)
-            _ = legacy_key
-            return model, tokenizer
+    def evict(
+        self,
+        model_id: str,
+        adapter_path: str | Path | None = None,
+        *,
+        weight_format_fn: Callable[[Path | str | None], str] | None = None,
+    ) -> bool:
+        """Evicts a specific cached slot if present and unleased; refuses active leases."""
+        _, cache_key = self._resolve_cache_key(
+            model_id, adapter_path, weight_format_fn=weight_format_fn
+        )
+        with self.lock:
+            if cache_key not in self.entries or self._active_leases.get(cache_key, 0) > 0:
+                return False
+            self.entries.pop(cache_key)
+            self.evictions += 1
+        release_metal_memory_cache(reset_peak=True)
+        return True
 
     def clear(self) -> int:
-        """Evicts all cached MLX models and releases Metal buffer cache."""
+        """Evicts all unleased cached MLX models and releases Metal buffer cache."""
         with self.lock:
-            evicted = len(self.entries)
-            self.entries.clear()
-        if evicted > 0:
-            release_metal_memory_cache(reset_peak=True)
+            evicted = self._evict_unleased_locked(0)
         return evicted
 
     def stats(self) -> dict[str, Any]:
         with self.lock:
             return {
                 "loaded_keys": list(self.entries.keys()),
+                "active_leases": {f"{k[0]}|{k[1]}": cnt for k, cnt in self._active_leases.items()},
+                "active_lease_count": sum(self._active_leases.values()),
                 "hits": self.hits,
                 "misses": self.misses,
                 "evictions": self.evictions,

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fnmatch
 import inspect
 import os
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
 
 from context_scout.config import ModelGovernancePolicy
@@ -206,3 +210,33 @@ def merge_cascade_group(
         for i in tail:
             out[i] = round(min(float(s1[i]), tail_cap * (float(s1[i]) / denom)), 6)
     return out
+
+
+def verify_gpu_lock_fd(fd: int, lock_path: Path | str) -> None:
+    """Verifies an opened GPU lock fd is a regular file owned by current UID (0o600)."""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"GPU lock path is not a regular file: {lock_path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(
+                f"GPU lock path {lock_path} owned by uid {st.st_uid}, expected {os.getuid()}"
+            )
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            os.fchmod(fd, 0o600)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def open_verified_gpu_lock_fd(lock_path: Path | str, flags: int, mode: int = 0o600) -> int:
+    """Opens GPU lock file safely with O_NOFOLLOW and verifies regular-file ownership."""
+    try:
+        fd = os.open(str(lock_path), flags, mode)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing symlink GPU lock path: {lock_path}") from exc
+        raise
+    verify_gpu_lock_fd(fd, lock_path)
+    return fd

@@ -2342,3 +2342,98 @@ def test_cosign_x509_bundle_and_cli_bundle_flag_verification(tmp_path: Path) -> 
     cli_verifier.verify(payload, sign_blob_for_cosign(leaf_priv, payload), key_id="default")
     argv_sig = json.loads(cli_log.read_text(encoding="utf-8"))
     assert "--signature" in argv_sig and "--bundle" not in argv_sig
+
+
+# =============================================================================
+# 5. Wave 2c Concurrency: ProcessMLXModelCache Lease & legacy_key Removal
+# =============================================================================
+
+
+def test_process_mlx_cache_active_lease_blocks_eviction_and_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ProcessMLXModelCache.acquire_lease prevents eviction/unload while a generation is active."""
+    import inspect
+
+    from context_scout.agents.mlx_process_cache import ProcessMLXModelCache
+
+    cache = ProcessMLXModelCache(max_models=1)
+    assert hasattr(cache, "acquire_lease"), "ProcessMLXModelCache must expose acquire_lease"
+
+    release_calls = 0
+
+    def _spy_release(**_kw: object) -> None:
+        nonlocal release_calls
+        release_calls += 1
+
+    monkeypatch.setattr(
+        "context_scout.agents.mlx_process_cache.release_metal_memory_cache",
+        _spy_release,
+    )
+
+    loaded_models: dict[str, object] = {}
+
+    def _fake_loader(model_id: str, **_kwargs: object) -> tuple[object, object]:
+        handle = {"model_id": model_id}
+        loaded_models[model_id] = handle
+        return (handle, object())
+
+    m_a, _ = cache.get_or_load("mlx-community/model-a", loader_fn=_fake_loader)
+    assert ("mlx-community/model-a", "") in cache.entries
+
+    # While an active-generation lease is held on model-a, clear() and competing get_or_load()
+    # MUST NOT evict model-a.
+    with cache.acquire_lease("mlx-community/model-a"):
+        evicted_while_leased = cache.clear()
+        assert evicted_while_leased == 0
+        assert ("mlx-community/model-a", "") in cache.entries
+        assert release_calls == 0
+
+        import contextlib
+
+        # Concurrent/competing load while lease is active cannot evict the leased model.
+        with contextlib.suppress(RuntimeError, ValueError):
+            _ = cache.get_or_load("mlx-community/model-b", loader_fn=_fake_loader)
+        assert ("mlx-community/model-a", "") in cache.entries
+        assert cache.entries[("mlx-community/model-a", "")][0] is m_a
+
+    # Once lease is released, eviction proceeds cleanly.
+    m_b, _ = cache.get_or_load("mlx-community/model-b", loader_fn=_fake_loader)
+    assert m_b is loaded_models["mlx-community/model-b"]
+    assert ("mlx-community/model-a", "") not in cache.entries
+    assert ("mlx-community/model-b", "") in cache.entries
+    assert cache.clear() >= 1
+
+    # Dead legacy_key parameter MUST be removed from get_or_load signature.
+    sig = inspect.signature(ProcessMLXModelCache.get_or_load)
+    assert "legacy_key" not in sig.parameters
+
+
+def test_local_gemma_client_loads_mlx_model_without_legacy_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LocalGemmaClient._get_or_load_mlx_model calls ProcessMLXModelCache without legacy_key."""
+    import context_scout.agents.workflow_pkg.local_gemma_client as lgc_mod
+    from context_scout.agents.mlx_process_cache import ProcessMLXModelCache
+    from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
+
+    cache = ProcessMLXModelCache(max_models=1)
+    monkeypatch.setattr(lgc_mod, "get_process_mlx_cache", lambda: cache)
+    monkeypatch.setattr(lgc_mod, "get_helper_mlx_cache", lambda: cache)
+
+    seen: list[str] = []
+
+    def _loader(model_id: str, **_kwargs: object) -> tuple[object, object]:
+        seen.append(model_id)
+        return ({"id": model_id}, object())
+
+    client = LocalGemmaClient()
+    model, _tok = client._get_or_load_mlx_model(
+        "mlx-community/gemma-4-26b-a4b-it-4bit",
+        "unused-cache-key",
+        None,
+        loader_fn=_loader,
+    )
+    assert model == {"id": "mlx-community/gemma-4-26b-a4b-it-4bit"}
+    assert seen == ["mlx-community/gemma-4-26b-a4b-it-4bit"]
+    cache.clear()

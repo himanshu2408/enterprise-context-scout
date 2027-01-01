@@ -43,22 +43,10 @@ class GPUMutualExclusionLock:
         self._is_locked: bool = False
 
     def acquire(self, non_blocking: bool | None = None) -> None:
-        eff_non_blocking = self.non_blocking if non_blocking is None else non_blocking
+        eff_nb = self.non_blocking if non_blocking is None else non_blocking
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o666)
-        if eff_non_blocking:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except (BlockingIOError, OSError):
-                os.close(fd)
-                raise GPUContentionError(
-                    f"HW-01 GPU lock contention: non-blocking acquisition failed for "
-                    f"{self.lock_path}. Another QLoRA training or local inference is active."
-                ) from None
-            self._fd, self._is_locked = fd, True
-            logger.debug("Acquired non-blocking GPU mutual exclusion lock at %s", self.lock_path)
-            return
-
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+        fd = _s1.open_verified_gpu_lock_fd(self.lock_path, flags, 0o600)
         start_time = time.monotonic()
         while True:
             try:
@@ -67,11 +55,18 @@ class GPUMutualExclusionLock:
                 logger.debug("Acquired GPU mutual exclusion lock at %s", self.lock_path)
                 return
             except (BlockingIOError, OSError):
-                if time.monotonic() - start_time >= self.timeout_seconds:
+                if eff_nb or (time.monotonic() - start_time >= self.timeout_seconds):
                     os.close(fd)
+                    detail = (
+                        f"non-blocking acquisition failed for {self.lock_path}."
+                        if eff_nb
+                        else (
+                            f"could not acquire {self.lock_path} "
+                            f"within {self.timeout_seconds:.1f}s."
+                        )
+                    )
                     raise GPUContentionError(
-                        f"HW-01 GPU lock contention: could not acquire {self.lock_path} "
-                        f"within {self.timeout_seconds:.1f}s. "
+                        f"HW-01 GPU lock contention: {detail} "
                         "Another QLoRA training or local inference process is active."
                     ) from None
                 time.sleep(self.poll_interval)

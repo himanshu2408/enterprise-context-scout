@@ -10,6 +10,7 @@ Supports:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import re
@@ -18,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
+from weakref import WeakKeyDictionary
 
 import httpx
 import yaml
@@ -28,6 +30,7 @@ from context_scout.retrieval.rerank_utils import (
     build_cross_encoder_model_kwargs,
     format_reranker_pair,
     gpu_lock_for_device,
+    is_gpu_device_name,
     resolve_reranker_max_length,
     resolve_stage1_reranker_config,
 )
@@ -120,6 +123,23 @@ _STOPWORDS: Final[frozenset[str]] = frozenset(
 
 _CROSS_ENCODER_LOCK: Final[threading.Lock] = threading.Lock()
 _CROSS_ENCODER_CACHE: dict[tuple[str, int], Any] = {}
+_CROSS_ENCODER_PREDICT_LOCKS: WeakKeyDictionary[Any, threading.Lock] = WeakKeyDictionary()
+_CROSS_ENCODER_PREDICT_ID_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _cpu_predict_lock(model: Any, device: object) -> contextlib.AbstractContextManager[Any]:
+    """Returns a per-model threading.Lock on CPU so PyTorch/tokenizers never race."""
+    if is_gpu_device_name(device):
+        return contextlib.nullcontext()
+    with _CROSS_ENCODER_LOCK:
+        try:
+            lock = _CROSS_ENCODER_PREDICT_LOCKS.get(model)
+            if lock is None:
+                lock = threading.Lock()
+                _CROSS_ENCODER_PREDICT_LOCKS[model] = lock
+        except TypeError:
+            lock = _CROSS_ENCODER_PREDICT_ID_LOCKS.setdefault(id(model), threading.Lock())
+    return lock
 
 
 def _logit_to_prob(raw_logit: float) -> float:
@@ -862,18 +882,19 @@ class SentenceTransformersRerankerProvider:
         model_device = getattr(model, "device", None)
 
         def _predict_chunk(chunk: list[tuple[str, str]]) -> list[float]:
-            try:
-                preds = model.predict(chunk, batch_size=len(chunk), show_progress_bar=False)
-            except RuntimeError as exc:
-                err_l = str(exc).lower()
-                if "out of memory" in err_l or "mps" in err_l:
-                    import torch
+            with _cpu_predict_lock(model, model_device):
+                try:
+                    preds = model.predict(chunk, batch_size=len(chunk), show_progress_bar=False)
+                except RuntimeError as exc:
+                    err_l = str(exc).lower()
+                    if "out of memory" in err_l or "mps" in err_l:
+                        import torch
 
-                    if hasattr(torch, "mps") and torch.backends.mps.is_available():
-                        torch.mps.empty_cache()
-                    preds = model.predict(chunk, batch_size=8, show_progress_bar=False)
-                else:
-                    raise
+                        if hasattr(torch, "mps") and torch.backends.mps.is_available():
+                            torch.mps.empty_cache()
+                        preds = model.predict(chunk, batch_size=8, show_progress_bar=False)
+                    else:
+                        raise
             return [float(p) for p in list(preds)]
 
         sorted_preds: list[float] = []

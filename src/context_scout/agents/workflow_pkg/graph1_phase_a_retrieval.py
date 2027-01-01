@@ -848,19 +848,29 @@ class Graph1RetrievalMixin:
                     from context_scout.ast_engine.symbol_ranker import (
                         RankableEdge,
                         RankableSymbol,
-                        rank_symbols,
+                        rank_symbols_with_full_signals,
                     )
 
                     cand_pool = list(
                         {str(s.symbol_id): s for s in [*pushed_syms, *visible_symbols]}.values()
                     )
+                    file_path_by_id = {
+                        str(f_rec.file_id): f_rec.file_path
+                        for f_rec in files_by_path.values()
+                        if getattr(f_rec, "file_id", None) is not None
+                    }
                     file_scores_wf: dict[str, float] = {slice_item.file_path: 10.0}
                     syms_by_file_wf: dict[str, list[RankableSymbol]] = {}
                     by_sid_wf: dict[str, Any] = {}
                     for s in cand_pool:
                         sid = str(s.symbol_id)
                         by_sid_wf[sid] = s
-                        fp = str(getattr(s, "file_path", "") or slice_item.file_path)
+                        s_fid = getattr(s, "file_id", None)
+                        fp = str(
+                            getattr(s, "file_path", "")
+                            or (file_path_by_id.get(str(s_fid), "") if s_fid is not None else "")
+                            or slice_item.file_path
+                        )
                         file_scores_wf.setdefault(fp, 1.0)
                         syms_by_file_wf.setdefault(fp, []).append(
                             RankableSymbol(
@@ -894,11 +904,21 @@ class Graph1RetrievalMixin:
                                 exc,
                             )
                             wf_edges = []
-                    ranked_wf = rank_symbols(
-                        ranked_files=sorted(file_scores_wf.items(), key=lambda kv: (-kv[1], kv[0])),
+                    wf_file_contents = {
+                        fp: str(getattr(f_rec, "raw_content", "") or "")
+                        for fp, f_rec in files_by_path.items()
+                        if getattr(f_rec, "raw_content", "")
+                    }
+                    ranked_wf = rank_symbols_with_full_signals(
+                        file_scores=file_scores_wf,
                         symbols_by_file=syms_by_file_wf,
                         edges=wf_edges,
-                        query_terms=[slice_item.qualified_symbol],
+                        query=effective_query,
+                        query_terms=[slice_item.qualified_symbol, effective_query],
+                        file_contents=wf_file_contents,
+                        matched_lines_by_file={
+                            slice_item.file_path: [(int(slice_item.start_line), 4.0)]
+                        },
                         include_classes=True,
                         max_results=1,
                     )

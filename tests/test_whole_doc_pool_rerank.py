@@ -172,3 +172,92 @@ def test_cached_p2_and_p35_artifacts_if_present() -> None:
         if vals and c0.get("logit_score") is not None:
             mean_l = sum(logit(float(v)) for v in vals) / len(vals)
             assert mean_l == pytest.approx(float(c0["logit_score"]), abs=1e-4)
+
+
+def test_logit_cascade_reranker_lru_cap_16384_and_thread_safety() -> None:
+    """LogitCascadeReranker enforces thread-safe OrderedDict LRU cap 16,384."""
+    import concurrent.futures
+    from collections import OrderedDict
+
+    from context_scout.whole_doc.rerank import LogitCascadeReranker
+
+    class _ConstantScorer:
+        model_id = "const-s1"
+
+        def score_pairs(self, query: str, docs: list[tuple[str, str]]) -> dict[str, float]:
+            _ = query
+            return {did: 0.7 for did, _ in docs}
+
+    reranker = LogitCascadeReranker(stage1_scorers=[_ConstantScorer()], stage1_top_k=250)
+    assert isinstance(reranker._cache, OrderedDict)
+
+    # Populate > 16,384 distinct (query, doc_id) keys across batches
+    docs = {f"d{i}": f"text {i}" for i in range(250)}
+    pool = list(docs.keys())
+    for q_idx in range(70):  # 70 * 250 = 17,500 > 16,384
+        reranker.rerank(f"query_{q_idx}", pool, docs)
+
+    assert len(reranker._cache) == 16_384
+
+    # Concurrent multi-threaded rerank on the shared cache must not raise or exceed cap
+    def _worker(tid: int) -> int:
+        res = reranker.rerank(f"concurrent_q_{tid % 10}", pool[:40], docs)
+        return len(res)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as exec_pool:
+        counts = list(exec_pool.map(_worker, range(32)))
+    assert all(c == 40 for c in counts)
+    assert len(reranker._cache) <= 16_384
+
+
+def test_logit_cascade_reranker_defaults_preserve_tail_after_k_25() -> None:
+    """LogitCascadeReranker defaults preserve_tail_after_k == 25."""
+    from context_scout.whole_doc.rerank import LogitCascadeReranker
+
+    class _ReverseScorer:
+        model_id = "rev-s1"
+
+        def score_pairs(self, query: str, docs: list[tuple[str, str]]) -> dict[str, float]:
+            _ = query
+            return {did: 0.1 + 0.02 * int(did[1:]) for did, _ in docs}
+
+    reranker = LogitCascadeReranker(stage1_scorers=[_ReverseScorer()], stage1_top_k=50)
+    assert reranker._preserve_tail_after_k == 25
+
+    pool = [f"d{i}" for i in range(35)]
+    docs = {did: f"body {did}" for did in pool}
+    out = reranker.rerank("tail preservation", pool, docs)
+    ranked_ids = [c.doc_id for c in out]
+
+    # Top 25 are the highest-scoring docs; tail 26..35 keep upstream RRF order (d0..d9).
+    assert ranked_ids[:25] == [f"d{i}" for i in range(34, 9, -1)]
+    assert ranked_ids[25:] == [f"d{i}" for i in range(10)]
+
+
+def test_logit_cascade_reranker_rrf_prior_weight_log_odds_blending() -> None:
+    """rrf_prior_weight blends RRF log-odds prior so top-RRF candidates win near-ties."""
+    from context_scout.whole_doc.rerank import LogitCascadeReranker
+
+    class _NearTieScorer:
+        model_id = "tie-s1"
+
+        def score_pairs(self, query: str, docs: list[tuple[str, str]]) -> dict[str, float]:
+            _ = query
+            return {did: (0.75 if did == "d9" else 0.74) for did, _ in docs}
+
+    pool = [f"d{i}" for i in range(10)]
+    docs = {did: f"doc {did}" for did in pool}
+
+    reranker_no_prior = LogitCascadeReranker(
+        stage1_scorers=[_NearTieScorer()],
+        rrf_prior_weight=0.0,
+    )
+    out_no_prior = reranker_no_prior.rerank("no prior", pool, docs)
+    assert out_no_prior[0].doc_id == "d9"
+
+    reranker_with_prior = LogitCascadeReranker(
+        stage1_scorers=[_NearTieScorer()],
+        rrf_prior_weight=0.5,
+    )
+    out_with_prior = reranker_with_prior.rerank("blended prior", pool, docs)
+    assert out_with_prior[0].doc_id == "d0"

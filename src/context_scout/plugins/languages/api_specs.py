@@ -10,21 +10,19 @@ from typing import Any
 
 import yaml
 from tree_sitter import Node, Parser
-from tree_sitter_language_pack import get_parser
 
 from context_scout.ast_engine.extractor import (
     ParseDiagnostics,
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
 logger = logging.getLogger(__name__)
 
-_GRAPHQL_PARSER: Parser | None = None
-_YAML_PARSER: Parser | None = None
-_JSON_PARSER: Parser | None = None
+_PARSER_STATE = ThreadLocalParserState()
 
 _BUILTIN_GQL_SCALARS: frozenset[str] = frozenset({"Int", "Float", "String", "Boolean", "ID"})
 _HTTP_METHODS: frozenset[str] = frozenset(
@@ -34,24 +32,15 @@ _SPEC_NAME_RE = re.compile(r"(?:openapi|swagger|asyncapi)", re.IGNORECASE)
 
 
 def _get_graphql_parser() -> Parser:
-    global _GRAPHQL_PARSER
-    if _GRAPHQL_PARSER is None:
-        _GRAPHQL_PARSER = get_parser("graphql")
-    return _GRAPHQL_PARSER
+    return _PARSER_STATE.get_tslp_parser("graphql")
 
 
 def _get_yaml_parser() -> Parser:
-    global _YAML_PARSER
-    if _YAML_PARSER is None:
-        _YAML_PARSER = get_parser("yaml")
-    return _YAML_PARSER
+    return _PARSER_STATE.get_tslp_parser("yaml")
 
 
 def _get_json_parser() -> Parser:
-    global _JSON_PARSER
-    if _JSON_PARSER is None:
-        _JSON_PARSER = get_parser("json")
-    return _JSON_PARSER
+    return _PARSER_STATE.get_tslp_parser("json")
 
 
 def _find_descendants(node: Node, node_types: set[str]) -> list[Node]:
@@ -91,7 +80,15 @@ class ApiSpecsPlugin:
     """Language plugin for GraphQL (.graphql, .gql), OpenAPI 3.x, and AsyncAPI."""
 
     def __init__(self) -> None:
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

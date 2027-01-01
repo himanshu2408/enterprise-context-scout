@@ -17,6 +17,7 @@ from context_scout.ast_engine.extractor import (
     _unquote_hcl_string,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -125,7 +126,15 @@ class TerraformPlugin:
     """Language plugin for Terraform (.tf, .tfvars, .tf.json) and .terraform.lock.hcl."""
 
     def __init__(self) -> None:
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

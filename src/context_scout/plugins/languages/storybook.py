@@ -13,6 +13,7 @@ from context_scout.ast_engine.extractor import (
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -74,9 +75,23 @@ class StorybookPlugin:
     """Language plugin for Storybook stories (.stories.tsx/.ts/.jsx/.js and .mdx)."""
 
     def __init__(self) -> None:
-        self._ts_parser = Parser(_TS_LANGUAGE)
-        self._tsx_parser = Parser(_TSX_LANGUAGE)
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def _ts_parser(self) -> Parser:
+        return self._tl_state.get_parser("typescript", _TS_LANGUAGE)
+
+    @property
+    def _tsx_parser(self) -> Parser:
+        return self._tl_state.get_parser("tsx", _TSX_LANGUAGE)
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

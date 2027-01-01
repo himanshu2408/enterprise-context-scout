@@ -15,6 +15,7 @@ from context_scout.ast_engine.extractor import (
     _node_text,
     inspect_tree_errors,
 )
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -218,8 +219,19 @@ class CSharpPlugin:
     """Language plugin for C# (.cs) source and .csproj/.sln manifests."""
 
     def __init__(self) -> None:
-        self._parser = Parser(_CSHARP_LANGUAGE)
-        self.last_parse_diagnostics: ParseDiagnostics | None = None
+        self._tl_state = ThreadLocalParserState()
+
+    @property
+    def _parser(self) -> Parser:
+        return self._tl_state.get_parser("csharp", _CSHARP_LANGUAGE)
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics | None:
+        return self._tl_state.last_parse_diagnostics
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics | None) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     @property
     def language_id(self) -> str:

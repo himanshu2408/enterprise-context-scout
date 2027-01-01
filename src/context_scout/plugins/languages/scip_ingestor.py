@@ -7,12 +7,13 @@ import binascii
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from google.protobuf.internal import decoder, encoder, wire_format  # type: ignore[import-untyped]
 
 from context_scout.ast_engine.extractor import ParseDiagnostics
+from context_scout.ast_engine.extractor_types import ThreadLocalParserState
 from context_scout.ast_engine.models import ParsedEdge, ParsedSymbol
 from context_scout.plugins.base import DependencyEdge
 
@@ -669,13 +670,25 @@ def _line_range_from_scip(rng: tuple[int, ...]) -> tuple[int, int]:
     return start_line, end_line
 
 
-@dataclass
 class SCIPIngestor:
     """Ingests SCIP binary protobuf or JSON indices into ParsedSymbol and ParsedEdge."""
 
-    last_parse_diagnostics: ParseDiagnostics = field(
-        default_factory=lambda: ParseDiagnostics(parser_backend="scip-protobuf")
-    )
+    def __init__(self, last_parse_diagnostics: ParseDiagnostics | None = None) -> None:
+        self._tl_state = ThreadLocalParserState(
+            default_diagnostics=ParseDiagnostics(parser_backend="scip-protobuf")
+        )
+        if last_parse_diagnostics is not None:
+            self._tl_state.last_parse_diagnostics = last_parse_diagnostics
+
+    @property
+    def last_parse_diagnostics(self) -> ParseDiagnostics:
+        diag = self._tl_state.last_parse_diagnostics
+        assert diag is not None
+        return diag
+
+    @last_parse_diagnostics.setter
+    def last_parse_diagnostics(self, value: ParseDiagnostics) -> None:
+        self._tl_state.last_parse_diagnostics = value
 
     def _convert_index(
         self,
