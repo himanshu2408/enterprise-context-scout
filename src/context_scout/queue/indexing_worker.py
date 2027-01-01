@@ -610,12 +610,25 @@ class IndexingWorker:
                     linked_mrs=list(dto.linked_mrs),
                 )
                 repo = self.sync_coordinator.repository
-                chunks = connector.chunk_issue_verbatim(dto, task.domain_id)
+                try:
+                    chunks = connector.chunk_issue_verbatim(
+                        dto, task.domain_id, tenant_id=principal.tenant_id
+                    )
+                except TypeError:
+                    chunks = connector.chunk_issue_verbatim(dto, task.domain_id)
                 if conn is not None:
                     repo.purge_domain_artifacts(conn, task.domain_id, jira_issue_key=dto.issue_key)
                     repo.insert_jira_issue(conn, rec)
                     if chunks:
                         repo.insert_doc_chunks_batch(conn, chunks)
+                        from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
+
+                        mirror_chunks_to_whole_docs(
+                            conn,
+                            chunks,
+                            tenant_id=principal.tenant_id,
+                            allowed_scopes_override=scopes,
+                        )
                 else:
                     if hasattr(repo, "purge_domain_artifacts"):
                         repo.purge_domain_artifacts(

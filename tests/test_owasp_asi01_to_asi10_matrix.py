@@ -1034,7 +1034,7 @@ def test_asi02_code_repo_mcp_escapes_sql_like_wildcards_in_all_tools(
             await srv.call_tool("search_github_issues", {"query": "issue%_\\title"})
 
     asyncio.run(_run_tools())
-    assert len(executed) == 4
+    assert len(executed) == 5
     for sql, params in executed:
         assert "ESCAPE '\\'" in sql
         assert any(

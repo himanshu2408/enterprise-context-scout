@@ -164,6 +164,9 @@ export function streamScoutWorkflow(options: SSEStreamOptions): () => void {
     if (request.branch_id !== undefined) {
       requestBody.branch_id = request.branch_id;
     }
+    if (request.speed_tier !== undefined) {
+      requestBody.speed_tier = request.speed_tier;
+    }
 
     let response: Response;
     try {

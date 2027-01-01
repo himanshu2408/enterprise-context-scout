@@ -6,12 +6,12 @@ import asyncio
 import contextlib
 import logging
 import os
-import re
 import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from typing import Annotated, Any, cast
+from datetime import UTC, datetime
+from typing import Annotated, Any
 
 import anyio
 import psycopg.errors
@@ -19,11 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from context_scout.agents.domain_registry import DomainRegistry
-from context_scout.agents.intent_router import (
-    SourceFilter,
-    decompose_query_facets,
-    filter_doc_chunks_by_source,
-)
+from context_scout.agents.intent_router import decompose_query_facets
 from context_scout.agents.scout_workflow import (
     FederatedScoutCoordinator,
     LocalGemmaClient,
@@ -34,15 +30,11 @@ from context_scout.api.dependencies import (
     get_domain_registry,
     get_local_gemma_client,
     get_principal_context,
-    get_repo_root,
     get_repository,
     get_telemetry_tracer,
     get_workflow_singleton,
 )
-from context_scout.api.routes.evidence_router import (
-    _emit_whole_doc_stage_events,
-    _try_run_whole_doc_query,
-)
+from context_scout.api.routes.evidence_router import route_evidence_query
 from context_scout.api.schemas import (
     ScoutQueryResponse,
     ScoutStreamRequest,
@@ -89,81 +81,6 @@ _FEDERATED_STAGE_TITLES: dict[int, str] = {
     3: "Stage 3: Local Synthesis & Facet Grounding",
     4: "Stage 4: Pre-Flight Sufficiency Gate",
 }
-
-
-def _resolve_federated_doc_chunks(
-    repo: Any,
-    principal: PrincipalContext,
-    source_filter: SourceFilter = "all",
-    query_text: str = "",
-) -> dict[str, str]:
-    """Resolves visible doc_chunks dynamically across all authorized DomainRegistry domains."""
-    chunks_map: dict[str, str] = {}
-    registry = DomainRegistry(domains_dir=get_repo_root() / "domains")
-    manifests = registry.load_all()
-    principal_scopes = set(principal.allowed_scopes)
-    target_domains: list[str] = []
-    for manifest in manifests.values():
-        domain_scopes = set(manifest.default_scopes or [manifest.domain_id])
-        if "*" in principal_scopes or (principal_scopes & domain_scopes):
-            target_domains.append(manifest.domain_id)
-
-    for target_dom in target_domains:
-        if query_text.strip() and hasattr(repo, "search_visible_doc_chunks_calibrated"):
-            try:
-                hits = repo.search_visible_doc_chunks_calibrated(
-                    principal, target_dom, query_text, limit=8
-                )
-                filtered_hits = filter_doc_chunks_by_source(
-                    [h.doc_chunk for h in hits if h.doc_chunk is not None],
-                    source_filter,
-                )
-                for chk in filtered_hits:
-                    chunks_map[str(chk.chunk_id)] = chk.verbatim_content
-                continue
-            except Exception as exc:
-                logger.warning(
-                    "Calibrated doc search failed for domain '%s' (%s): %s",
-                    target_dom,
-                    type(exc).__name__,
-                    exc,
-                )
-        if query_text.strip() and hasattr(repo, "search_visible_doc_chunks"):
-            try:
-                searched = repo.search_visible_doc_chunks(
-                    principal, target_dom, query_text, limit=8
-                )
-                filtered_searched = filter_doc_chunks_by_source(list(searched), source_filter)
-                for chk in filtered_searched:
-                    chunks_map[str(chk.chunk_id)] = chk.verbatim_content
-                continue
-            except Exception as exc:
-                logger.warning(
-                    "Failed searching visible doc chunks for domain '%s' (%s): %s",
-                    target_dom,
-                    type(exc).__name__,
-                    exc,
-                )
-        if (
-            query_text.strip()
-            and not hasattr(repo, "search_visible_doc_chunks_calibrated")
-            and not hasattr(repo, "search_visible_doc_chunks")
-            and hasattr(repo, "list_visible_doc_chunks")
-        ):
-            q_terms = {tok for tok in re.findall(r"[A-Za-z0-9_]{3,}", query_text.lower())}
-            if q_terms:
-                visible = repo.list_visible_doc_chunks(principal, target_dom)
-                filtered_vis = filter_doc_chunks_by_source(list(visible), source_filter)
-                scored_vis: list[tuple[int, float, Any]] = []
-                for chk in filtered_vis:
-                    hay = (f"{chk.doc_title} {chk.section_heading} {chk.verbatim_content}").lower()
-                    hits_cnt = sum(1 for t in q_terms if t in hay)
-                    if hits_cnt > 0:
-                        scored_vis.append((hits_cnt, float(chk.authority_weight), chk))
-                scored_vis.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                for _, _, chk in scored_vis[:8]:
-                    chunks_map[str(chk.chunk_id)] = chk.verbatim_content
-    return chunks_map
 
 
 def _build_token_savings(
@@ -389,93 +306,37 @@ def query_scout(
                 speed_tier=request.speed_tier,
                 emit_token_deltas=False,
             ):
-                if request.domain_id == "federated_all":
-                    whole_doc_fed_out = (
-                        _try_run_whole_doc_query(
-                            repo=repo,
-                            principal=principal,
-                            domain_id=request.domain_id,
-                            query=request.query,
-                            trace_id=active_trace_id,
-                            source_filter=request.source_filter,
-                            local_client=local_client,
-                            registry=registry,
-                        )
-                        if request.source_filter == "wiki"
-                        else None
-                    )
-                    if whole_doc_fed_out is not None:
-                        result, whole_doc_trace_meta = whole_doc_fed_out
-                    else:
-                        coordinator = get_workflow_singleton(
-                            FederatedScoutCoordinator,
-                            http_request=http_request,
-                            registry=registry,
-                            repo=repo,
-                            local_client=local_client,
-                            federated_domain_id=request.domain_id,
-                        )
-                        result = coordinator.run(
-                            user_prompt=request.query,
-                            principal=principal,
-                            trace_id=active_trace_id,
-                            normalized_rrf_score=None,
-                            doc_chunks=None,
-                            max_bounce_backs=request.max_bounce_backs,
-                            source_filter=request.source_filter,
-                            session_id=request.session_id,
-                            branch_id=request.branch_id or request.snapshot_id,
-                            graph_mode=request.graph_mode,
-                        )
-                        if (
-                            not isinstance(result, ImplementationContextPack)
-                            and request.source_filter == "all"
-                        ):
-                            whole_doc_fallback_out = _try_run_whole_doc_query(
-                                repo=repo,
-                                principal=principal,
-                                domain_id=request.domain_id,
-                                query=request.query,
-                                trace_id=active_trace_id,
-                                source_filter=request.source_filter,
-                                local_client=local_client,
-                                registry=registry,
-                            )
-                            if whole_doc_fallback_out is not None:
-                                result, whole_doc_trace_meta = whole_doc_fallback_out
-                else:
-                    whole_doc_out = _try_run_whole_doc_query(
-                        repo=repo,
-                        principal=principal,
-                        domain_id=request.domain_id,
-                        query=request.query,
-                        trace_id=active_trace_id,
-                        source_filter=request.source_filter,
-                        local_client=local_client,
+                result, whole_doc_trace_meta = route_evidence_query(
+                    repo=repo,
+                    principal=principal,
+                    domain_id=request.domain_id,
+                    query=request.query,
+                    trace_id=active_trace_id,
+                    source_filter=request.source_filter,
+                    local_client=local_client,
+                    registry=registry,
+                    session_id=request.session_id,
+                    branch_id=request.branch_id or request.snapshot_id,
+                    graph_mode=request.graph_mode,
+                    max_bounce_backs=request.max_bounce_backs,
+                    speed_tier=request.speed_tier,
+                    push_stage_event=None,
+                    workflow_factory=lambda: get_workflow_singleton(
+                        ScoutWorkflow,
+                        http_request=http_request,
                         registry=registry,
-                    )
-                    if whole_doc_out is not None:
-                        result, whole_doc_trace_meta = whole_doc_out
-                    else:
-                        workflow = get_workflow_singleton(
-                            ScoutWorkflow,
-                            http_request=http_request,
-                            registry=registry,
-                            repo=repo,
-                            local_client=local_client,
-                        )
-                        result = workflow.run(
-                            user_prompt=request.query,
-                            principal=principal,
-                            domain_id=request.domain_id,
-                            trace_id=active_trace_id,
-                            normalized_rrf_score=None,
-                            max_bounce_backs=request.max_bounce_backs,
-                            source_filter=request.source_filter,
-                            session_id=request.session_id,
-                            branch_id=request.branch_id or request.snapshot_id,
-                            graph_mode=request.graph_mode,
-                        )
+                        repo=repo,
+                        local_client=local_client,
+                    ),
+                    coordinator_factory=lambda: get_workflow_singleton(
+                        FederatedScoutCoordinator,
+                        http_request=http_request,
+                        registry=registry,
+                        repo=repo,
+                        local_client=local_client,
+                        federated_domain_id=request.domain_id,
+                    ),
+                )
         except (ValueError, psycopg.errors.DataError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -666,6 +527,8 @@ async def stream_scout(
         def push_stage_event(ev: dict[str, Any]) -> None:
             if cancel_event.is_set() or loop.is_closed():
                 return
+            if "timestamp" not in ev:
+                ev = {**ev, "timestamp": datetime.now(UTC).isoformat()}
             try:
                 loop.call_soon_threadsafe(event_queue.put_nowait, ev)
             except RuntimeError:
@@ -683,97 +546,8 @@ async def stream_scout(
                         request.normalized_rrf_score,
                         active_trace_id,
                     )
-                if is_federated:
-                    coordinator = get_workflow_singleton(
-                        FederatedScoutCoordinator,
-                        http_request=http_request,
-                        registry=registry,
-                        repo=repo,
-                        local_client=local_client,
-                        federated_domain_id=request.domain_id,
-                    )
 
-                    def _run_fed() -> ImplementationContextPack | InsufficientContextDiagnostic:
-                        nonlocal whole_doc_stream_meta
-                        with stream_execution_context(
-                            on_token_delta=push_stage_event,
-                            principal=principal,
-                            session_id=request.session_id,
-                            speed_tier=request.speed_tier,
-                        ):
-                            if request.source_filter == "wiki":
-                                whole_doc_fed_out = _try_run_whole_doc_query(
-                                    repo=repo,
-                                    principal=principal,
-                                    domain_id=request.domain_id,
-                                    query=request.query,
-                                    trace_id=active_trace_id,
-                                    source_filter=request.source_filter,
-                                    local_client=local_client,
-                                    registry=registry,
-                                )
-                                if whole_doc_fed_out is not None:
-                                    wd_res, wd_meta = whole_doc_fed_out
-                                    whole_doc_stream_meta = wd_meta
-                                    _emit_whole_doc_stage_events(
-                                        push_stage_event,
-                                        wd_res,
-                                        wd_meta,
-                                        principal.allowed_scopes,
-                                    )
-                                    return wd_res
-                            fed_res = cast(
-                                ImplementationContextPack | InsufficientContextDiagnostic,
-                                coordinator.run(
-                                    user_prompt=request.query,
-                                    principal=principal,
-                                    trace_id=active_trace_id,
-                                    normalized_rrf_score=None,
-                                    doc_chunks=None,
-                                    max_bounce_backs=request.max_bounce_backs,
-                                    on_stage_event=push_stage_event,
-                                    source_filter=request.source_filter,
-                                    session_id=request.session_id,
-                                    branch_id=request.branch_id or request.snapshot_id,
-                                    graph_mode=request.graph_mode,
-                                ),
-                            )
-                            if (
-                                not isinstance(fed_res, ImplementationContextPack)
-                                and request.source_filter == "all"
-                            ):
-                                whole_doc_fb = _try_run_whole_doc_query(
-                                    repo=repo,
-                                    principal=principal,
-                                    domain_id=request.domain_id,
-                                    query=request.query,
-                                    trace_id=active_trace_id,
-                                    source_filter=request.source_filter,
-                                    local_client=local_client,
-                                    registry=registry,
-                                )
-                                if whole_doc_fb is not None:
-                                    wd_res, wd_meta = whole_doc_fb
-                                    whole_doc_stream_meta = wd_meta
-                                    _emit_whole_doc_stage_events(
-                                        push_stage_event,
-                                        wd_res,
-                                        wd_meta,
-                                        principal.allowed_scopes,
-                                    )
-                                    return wd_res
-                            return fed_res
-
-                    return await asyncio.to_thread(_run_fed)
-                workflow = get_workflow_singleton(
-                    ScoutWorkflow,
-                    http_request=http_request,
-                    registry=registry,
-                    repo=repo,
-                    local_client=local_client,
-                )
-
-                def _run_single() -> ImplementationContextPack | InsufficientContextDiagnostic:
+                def _run_routed() -> ImplementationContextPack | InsufficientContextDiagnostic:
                     nonlocal whole_doc_stream_meta
                     with stream_execution_context(
                         on_token_delta=push_stage_event,
@@ -781,7 +555,7 @@ async def stream_scout(
                         session_id=request.session_id,
                         speed_tier=request.speed_tier,
                     ):
-                        whole_doc_out = _try_run_whole_doc_query(
+                        routed_res, routed_meta = route_evidence_query(
                             repo=repo,
                             principal=principal,
                             domain_id=request.domain_id,
@@ -790,35 +564,32 @@ async def stream_scout(
                             source_filter=request.source_filter,
                             local_client=local_client,
                             registry=registry,
-                        )
-                        if whole_doc_out is not None:
-                            wd_res, wd_meta = whole_doc_out
-                            whole_doc_stream_meta = wd_meta
-                            _emit_whole_doc_stage_events(
-                                push_stage_event,
-                                wd_res,
-                                wd_meta,
-                                principal.allowed_scopes,
-                            )
-                            return wd_res
-                        return cast(
-                            ImplementationContextPack | InsufficientContextDiagnostic,
-                            workflow.run(
-                                user_prompt=request.query,
-                                principal=principal,
-                                domain_id=request.domain_id,
-                                trace_id=active_trace_id,
-                                normalized_rrf_score=None,
-                                max_bounce_backs=request.max_bounce_backs,
-                                on_stage_event=push_stage_event,
-                                source_filter=request.source_filter,
-                                session_id=request.session_id,
-                                branch_id=request.branch_id or request.snapshot_id,
-                                graph_mode=request.graph_mode,
+                            session_id=request.session_id,
+                            branch_id=request.branch_id or request.snapshot_id,
+                            graph_mode=request.graph_mode,
+                            max_bounce_backs=request.max_bounce_backs,
+                            speed_tier=request.speed_tier,
+                            push_stage_event=push_stage_event,
+                            workflow_factory=lambda: get_workflow_singleton(
+                                ScoutWorkflow,
+                                http_request=http_request,
+                                registry=registry,
+                                repo=repo,
+                                local_client=local_client,
+                            ),
+                            coordinator_factory=lambda: get_workflow_singleton(
+                                FederatedScoutCoordinator,
+                                http_request=http_request,
+                                registry=registry,
+                                repo=repo,
+                                local_client=local_client,
+                                federated_domain_id=request.domain_id,
                             ),
                         )
+                        whole_doc_stream_meta = routed_meta
+                        return routed_res
 
-                return await asyncio.to_thread(_run_single)
+                return await asyncio.to_thread(_run_routed)
             finally:
                 if not loop.is_closed():
                     with contextlib.suppress(RuntimeError):
@@ -940,6 +711,7 @@ async def stream_scout(
                         confidence=stage_conf,
                         stage_trace=stage_trace,
                         elapsed_ms=live_elapsed,
+                        timestamp=str(ev.get("timestamp") or datetime.now(UTC).isoformat()),
                     )
                     yield f"event: stage_update\ndata: {stage_ev.model_dump_json()}\n\n"
 

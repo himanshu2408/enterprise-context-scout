@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
 from context_scout.db.session import RLSConnectionManager
@@ -389,6 +392,65 @@ class PGWholeDocLexicalChannel:
         ]
 
 
+_BM25S_CACHE_MAX_ENTRIES: Final[int] = 64
+_BM25S_CACHE_LOCK = threading.Lock()
+_BM25S_INDEX_CACHE: OrderedDict[tuple[str, int], tuple[Any, list[str]]] = OrderedDict()
+_BM25S_CHANNEL_CACHE: OrderedDict[tuple[str, int, bool, bool], BM25sLexicalChannel] = OrderedDict()
+
+
+def _bm25s_index_mtime_ns(index_dir: str | Path) -> int:
+    """Returns a nanosecond freshness fingerprint across index_dir and manifest files."""
+    real_dir = os.path.realpath(str(index_dir))
+    mtimes: list[int] = [0]
+    for path in (
+        real_dir,
+        os.path.join(real_dir, "doc_ids.json"),
+        os.path.join(real_dir, "params.index.json"),
+    ):
+        try:
+            mtimes.append(int(os.stat(path).st_mtime_ns))
+        except OSError:
+            continue
+    return max(mtimes)
+
+
+def clear_bm25s_channel_cache() -> None:
+    """Clears cached BM25s retrievers and channel instances."""
+    with _BM25S_CACHE_LOCK:
+        _BM25S_INDEX_CACHE.clear()
+        _BM25S_CHANNEL_CACHE.clear()
+
+
+def get_cached_bm25s_channel(
+    index_dir: str | Path,
+    *,
+    use_stemming: bool = True,
+    require_acl_filter: bool = True,
+) -> BM25sLexicalChannel:
+    """Returns a thread-safe process-cached BM25sLexicalChannel keyed by `(realpath, mtime_ns)`."""
+    real_dir = os.path.realpath(str(index_dir))
+    mtime_ns = _bm25s_index_mtime_ns(real_dir)
+    key = (real_dir, mtime_ns, bool(use_stemming), bool(require_acl_filter))
+    with _BM25S_CACHE_LOCK:
+        cached = _BM25S_CHANNEL_CACHE.get(key)
+        if cached is not None:
+            _BM25S_CHANNEL_CACHE.move_to_end(key)
+        else:
+            stale_keys = [k for k in _BM25S_CHANNEL_CACHE if k[0] == real_dir and k[1] != mtime_ns]
+            for stale_k in stale_keys:
+                _BM25S_CHANNEL_CACHE.pop(stale_k, None)
+            cached = BM25sLexicalChannel(
+                index_dir=real_dir,
+                use_stemming=use_stemming,
+                require_acl_filter=require_acl_filter,
+            )
+            _BM25S_CHANNEL_CACHE[key] = cached
+            while len(_BM25S_CHANNEL_CACHE) > _BM25S_CACHE_MAX_ENTRIES:
+                _BM25S_CHANNEL_CACHE.popitem(last=False)
+    cached._ensure_loaded()
+    return cached
+
+
 class BM25sLexicalChannel:
     """Optional lazy bm25s adapter; enforces fail-closed allowed_doc_ids filtering when scoped."""
 
@@ -405,20 +467,55 @@ class BM25sLexicalChannel:
         self._retriever: Any | None = None
         self._doc_ids: list[str] | None = None
         self._stemmer: Any | None = None
+        self._stemmer_tls = threading.local()
+        self._loaded_key: tuple[str, int] | None = None
+
+    def _get_stemmer(self) -> Any | None:
+        if not self._use_stemming:
+            return None
+        stemmer = getattr(self._stemmer_tls, "stemmer", None)
+        if stemmer is None:
+            import Stemmer
+
+            stemmer = Stemmer.Stemmer("english")
+            self._stemmer_tls.stemmer = stemmer
+            self._stemmer = stemmer
+        return stemmer
 
     def _ensure_loaded(self) -> None:
-        if self._retriever is not None and self._doc_ids is not None:
+        real_dir = os.path.realpath(str(self._index_dir))
+        mtime_ns = _bm25s_index_mtime_ns(real_dir)
+        cache_key = (real_dir, mtime_ns)
+        if (
+            self._retriever is not None
+            and self._doc_ids is not None
+            and self._loaded_key == cache_key
+        ):
             return
         import json
 
         import bm25s
 
-        if self._use_stemming:
-            import Stemmer
-
-            self._stemmer = Stemmer.Stemmer("english")
-        self._doc_ids = json.loads((self._index_dir / "doc_ids.json").read_text(encoding="utf-8"))
-        self._retriever = bm25s.BM25.load(str(self._index_dir), mmap=True, load_corpus=False)
+        with _BM25S_CACHE_LOCK:
+            cached = _BM25S_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                _BM25S_INDEX_CACHE.move_to_end(cache_key)
+                self._retriever, self._doc_ids = cached
+                self._loaded_key = cache_key
+                return
+            stale_keys = [k for k in _BM25S_INDEX_CACHE if k[0] == real_dir and k[1] != mtime_ns]
+            for stale_k in stale_keys:
+                _BM25S_INDEX_CACHE.pop(stale_k, None)
+            doc_ids = list(
+                json.loads((Path(real_dir) / "doc_ids.json").read_text(encoding="utf-8"))
+            )
+            retriever = bm25s.BM25.load(real_dir, mmap=True, load_corpus=False)
+            _BM25S_INDEX_CACHE[cache_key] = (retriever, doc_ids)
+            while len(_BM25S_INDEX_CACHE) > _BM25S_CACHE_MAX_ENTRIES:
+                _BM25S_INDEX_CACHE.popitem(last=False)
+            self._retriever = retriever
+            self._doc_ids = doc_ids
+            self._loaded_key = cache_key
 
     def search(
         self,
@@ -438,16 +535,17 @@ class BM25sLexicalChannel:
 
         self._ensure_loaded()
         assert self._retriever is not None and self._doc_ids is not None
-        fetch_k = (
-            top_k if allowed_doc_ids is None else min(len(self._doc_ids), max(top_k * 4, 1000))
-        )
+        retriever = self._retriever
+        doc_ids = self._doc_ids
+        stemmer = self._get_stemmer()
+        fetch_k = top_k if allowed_doc_ids is None else min(len(doc_ids), max(top_k * 4, 1000))
         q_tokens = bm25s.tokenize(
-            [query], stopwords="en", lower=True, stemmer=self._stemmer, show_progress=False
+            [query], stopwords="en", lower=True, stemmer=stemmer, show_progress=False
         )
-        idxs, _scores = self._retriever.retrieve(q_tokens, k=fetch_k, show_progress=False)
+        idxs, _scores = retriever.retrieve(q_tokens, k=fetch_k, show_progress=False)
         out: list[str] = []
         for idx in idxs[0]:
-            did = self._doc_ids[int(idx)]
+            did = doc_ids[int(idx)]
             if allowed_doc_ids is not None and did not in allowed_doc_ids:
                 continue
             out.append(did)

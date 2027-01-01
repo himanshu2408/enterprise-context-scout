@@ -34,6 +34,10 @@ from context_scout.mcp_servers.common import (
     bound_payload_dict,
     create_stateless_mcp_http_app,
 )
+from context_scout.mcp_servers.whole_doc_helpers import (
+    build_whole_doc_chunks_for_pack,
+    search_whole_doc_github_issues,
+)
 from context_scout.plugins.registry import PluginRegistry
 from context_scout.security.rbac import (
     DomainAuthorizationGate,
@@ -698,6 +702,7 @@ def create_code_repo_mcp_server(
                 ).fetchall()
 
                 issues: list[dict[str, Any]] = []
+                seen_doc_ids: set[str] = set()
                 for r in rows:
                     doc_id = str(r[0])
                     title = str(r[1])
@@ -705,7 +710,7 @@ def create_code_repo_mcp_server(
                     section = str(r[3])
                     content = str(r[4])
                     meta = r[5] if isinstance(r[5], dict) else {}
-
+                    seen_doc_ids.add(doc_id)
                     issues.append(
                         {
                             "doc_id": doc_id,
@@ -716,6 +721,18 @@ def create_code_repo_mcp_server(
                             "labels": meta.get("labels", []),
                             "excerpt": content[:400],
                         }
+                    )
+                if len(issues) < clamped_limit:
+                    issues.extend(
+                        search_whole_doc_github_issues(
+                            conn,
+                            principal,
+                            target_domain_id,
+                            query,
+                            clean_state,
+                            clamped_limit - len(issues),
+                            seen_doc_ids,
+                        )
                     )
 
             return bound_payload_dict(
@@ -767,6 +784,9 @@ def create_code_repo_mcp_server(
             from context_scout.agents.scout_workflow import ScoutWorkflow
 
             clamped_bounces = min(max(0, max_bounce_backs), 3)
+            whole_doc_chunks = build_whole_doc_chunks_for_pack(
+                conn_mgr, graph_adapter, st, principal, target_domain_id, query
+            )
             workflow = ScoutWorkflow(
                 registry=registry,
                 repo=graph_adapter,
@@ -778,6 +798,7 @@ def create_code_repo_mcp_server(
                 user_prompt=query,
                 principal=principal,
                 domain_id=target_domain_id,
+                doc_chunks=whole_doc_chunks,
                 max_bounce_backs=clamped_bounces,
             )
             dumped: dict[str, Any] = pack_or_diag.model_dump(mode="json")

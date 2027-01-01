@@ -837,3 +837,385 @@ async def test_quant_corpus_legacy_tool_aliases(quant_principal: PrincipalContex
         )
         data_comp = _extract_tool_payload(res_comp)
         assert data_comp["friction_verdict"] == FrictionVerdict.REALISTIC_FRICTION.value
+
+
+def _write_temp_domain_manifest(
+    domains_dir: Path,
+    *,
+    domain_id: str,
+    scopes: list[str],
+    primary_truth_source: str = "document",
+) -> None:
+    dom_dir = domains_dir / domain_id
+    dom_dir.mkdir(parents=True, exist_ok=True)
+    tools = [
+        "doc_corpus_mcp:search_hybrid_rrf",
+        "doc_corpus_mcp:verify_citation_quote",
+        "doc_corpus_mcp:get_document_section",
+        "code_repo_mcp:search_code_trigram",
+        "code_repo_mcp:lookup_ast_symbol",
+        "code_repo_mcp:slice_file_lines",
+        "code_repo_mcp:search_github_issues",
+        "code_repo_mcp:assemble_verified_context_pack",
+    ]
+    (dom_dir / "domain.yaml").write_text(
+        json.dumps(
+            {
+                "domain_id": domain_id,
+                "display_name": domain_id,
+                "base_model_id": "google/gemma-4-26B-A4B-it",
+                "lora_adapter_id": f"gemma4_26b_{domain_id}",
+                "lora_adapter_path": f"domains/{domain_id}/adapters/gemma4_26b_{domain_id}",
+                "lora_enabled": False,
+                "default_scopes": scopes,
+                "mcp_read_tools_allowed": tools,
+                "authority_rules": {"primary_truth_source": primary_truth_source},
+                "output_contract": "ImplementationContextPack",
+                "description": f"Test domain {domain_id}",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _insert_whole_doc_row(
+    conn: Any,
+    *,
+    tenant_id: UUID,
+    domain_id: str,
+    doc_id: str,
+    title: str,
+    content: str,
+    scopes: list[str],
+    source_type: str = "enterprise_doc",
+) -> None:
+    sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    conn.execute(
+        """
+        INSERT INTO whole_documents (
+            tenant_id, domain_id, doc_id, source_type, doc_title, date_hint,
+            content, merged_row_count, content_sha256, doc_len_tokens, allowed_scopes
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s);
+        """,
+        (
+            tenant_id,
+            domain_id,
+            doc_id,
+            source_type,
+            title,
+            "2026-06-01",
+            content,
+            sha,
+            len(content.split()),
+            scopes,
+        ),
+    )
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio
+async def test_doc_corpus_mcp_get_document_section_escapes_like_wildcards(
+    tmp_path: Path,
+) -> None:
+    """doc_corpus_mcp.get_document_section escapes % and _ in doc_id with ESCAPE '\\\\'."""
+    from context_scout.db.session import PoolRole
+    from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
+    from context_scout.mcp_servers.doc_corpus_mcp import create_doc_corpus_mcp_server
+
+    settings = ScoutSettings()
+    tenant_id = uuid4()
+    domain_id = f"mcp_like_{uuid4().hex[:8]}"
+    scopes = ["public_docs"]
+    _write_temp_domain_manifest(tmp_path, domain_id=domain_id, scopes=scopes)
+
+    ing_principal = PrincipalContext(
+        user_id="test_mcp_like_seeder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=[*scopes, "system:connector_ingest"],
+        tenant_id=tenant_id,
+    )
+    reader_principal = PrincipalContext(
+        user_id="test_mcp_like_reader",
+        role=RoleType.DOMAIN_RESEARCHER,
+        allowed_scopes=scopes,
+        tenant_id=tenant_id,
+    )
+    ing_mgr = RLSConnectionManager(
+        settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION
+    )
+    query_mgr = RLSConnectionManager(settings.db_app_url, use_pool=False, pool_role=PoolRole.QUERY)
+    try:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            _insert_whole_doc_row(
+                conn,
+                tenant_id=tenant_id,
+                domain_id=domain_id,
+                doc_id="doc_exact",
+                title="Spec _Alpha 100%",
+                content="Exact underscore and percent title.",
+                scopes=scopes,
+            )
+            _insert_whole_doc_row(
+                conn,
+                tenant_id=tenant_id,
+                domain_id=domain_id,
+                doc_id="doc_other",
+                title="Spec XAlpha 1000",
+                content="Unintended wildcard match document.",
+                scopes=scopes,
+            )
+
+        adapter = PostgresScoutGraphAdapter(query_mgr, settings)
+        server = create_doc_corpus_mcp_server(
+            domains_dir=tmp_path,
+            repo=adapter,
+            settings=settings,
+        )
+        with bind_session_principal(reader_principal):
+            res_us = _extract_tool_payload(
+                await server.call_tool(
+                    "get_document_section", {"domain_id": domain_id, "doc_id": "_Alpha"}
+                )
+            )
+            assert [it["doc_id"] for it in res_us["items"]] == ["doc_exact"]
+
+            res_pct = _extract_tool_payload(
+                await server.call_tool(
+                    "get_document_section", {"domain_id": domain_id, "doc_id": "100%"}
+                )
+            )
+            assert [it["doc_id"] for it in res_pct["items"]] == ["doc_exact"]
+
+            res_all = _extract_tool_payload(
+                await server.call_tool(
+                    "get_document_section", {"domain_id": domain_id, "doc_id": "%"}
+                )
+            )
+            assert [it["doc_id"] for it in res_all["items"]] == ["doc_exact"]
+    finally:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            conn.execute("DELETE FROM whole_documents WHERE domain_id = %s;", (domain_id,))
+        ing_mgr.close()
+        query_mgr.close()
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio
+async def test_doc_corpus_mcp_verify_citation_quote_nfkc_and_skips_dense_on_no_chunks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_citation_quote enforces NFKC >= 0.98 and skips dense embeddings on --no-chunks."""
+    from context_scout.db.session import PoolRole
+    from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
+    from context_scout.mcp_servers.doc_corpus_mcp import create_doc_corpus_mcp_server
+
+    settings = ScoutSettings()
+    tenant_id = uuid4()
+    domain_id = f"mcp_nochunks_{uuid4().hex[:8]}"
+    scopes = ["public_docs"]
+    _write_temp_domain_manifest(tmp_path, domain_id=domain_id, scopes=scopes)
+
+    ing_principal = PrincipalContext(
+        user_id="test_mcp_nfkc_seeder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=[*scopes, "system:connector_ingest"],
+        tenant_id=tenant_id,
+    )
+    reader_principal = PrincipalContext(
+        user_id="test_mcp_nfkc_reader",
+        role=RoleType.DOMAIN_RESEARCHER,
+        allowed_scopes=scopes,
+        tenant_id=tenant_id,
+    )
+    ing_mgr = RLSConnectionManager(
+        settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION
+    )
+    query_mgr = RLSConnectionManager(settings.db_app_url, use_pool=False, pool_role=PoolRole.QUERY)
+    embed_calls: list[str] = []
+
+    class _SpyEmbedder:
+        model_id = "Qwen/Qwen3-Embedding-0.6B"
+        dimensions = 768
+
+        def embed_query(self, text: str) -> list[float]:
+            embed_calls.append(text)
+            raise AssertionError("Dense embedder must NOT be called on --no-chunks domains")
+
+    try:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            # Note NFKC ligature 'ﬁ' in 'ﬁnance' and zero rows in doc_chunks (--no-chunks)
+            _insert_whole_doc_row(
+                conn,
+                tenant_id=tenant_id,
+                domain_id=domain_id,
+                doc_id="nfkc_doc",
+                title="NFKC Budget Policy",
+                content=(
+                    "The \ufb01nance latency budget is strictly 42 ms across all production pods."
+                ),
+                scopes=scopes,
+            )
+
+        monkeypatch.setattr(
+            "context_scout.retrieval.embedder.get_embedding_provider",
+            lambda **_kw: _SpyEmbedder(),
+        )
+        monkeypatch.setattr(
+            "context_scout.agents.preflight_pkg.constants_and_state._get_custom_doc_embedder",
+            lambda: _SpyEmbedder(),
+        )
+
+        adapter = PostgresScoutGraphAdapter(query_mgr, settings)
+        server = create_doc_corpus_mcp_server(
+            domains_dir=tmp_path,
+            repo=adapter,
+            settings=settings,
+        )
+        with bind_session_principal(reader_principal):
+            res_ok = _extract_tool_payload(
+                await server.call_tool(
+                    "verify_citation_quote",
+                    {
+                        "domain_id": domain_id,
+                        "chunk_id": "nfkc_doc",
+                        "verbatim_quote": (
+                            "The finance latency budget is strictly 42 ms across all "
+                            "production pods."
+                        ),
+                    },
+                )
+            )
+            assert embed_calls == []
+            assert res_ok["verified"] is True
+            assert float(res_ok["token_overlap_ratio"]) >= 0.98
+
+            res_bad = _extract_tool_payload(
+                await server.call_tool(
+                    "verify_citation_quote",
+                    {
+                        "domain_id": domain_id,
+                        "chunk_id": "nfkc_doc",
+                        "verbatim_quote": (
+                            "The finance latency budget is strictly 99 ms across all "
+                            "production pods."
+                        ),
+                    },
+                )
+            )
+            assert res_bad["verified"] is False
+    finally:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            conn.execute("DELETE FROM whole_documents WHERE domain_id = %s;", (domain_id,))
+        ing_mgr.close()
+        query_mgr.close()
+
+
+@pytest.mark.postgres
+@pytest.mark.asyncio
+async def test_code_repo_mcp_search_github_issues_and_assemble_pack_support_whole_documents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """code_repo_mcp.search_github_issues & assemble_verified_context_pack read whole_documents."""
+    from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
+    from context_scout.db.session import PoolRole
+    from context_scout.mcp_servers.code_repo_mcp import create_code_repo_mcp_server
+
+    settings = ScoutSettings(domains_dir=tmp_path)
+    tenant_id = uuid4()
+    domain_id = f"mcp_wd_code_{uuid4().hex[:8]}"
+    scopes = ["public_eng", "public_docs"]
+    _write_temp_domain_manifest(
+        tmp_path,
+        domain_id=domain_id,
+        scopes=scopes,
+        primary_truth_source="code",
+    )
+    adr_quote = "Auth session timeout is 120 seconds across all gateway pods."
+
+    ing_principal = PrincipalContext(
+        user_id="test_code_mcp_wd_seeder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=[*scopes, "system:connector_ingest"],
+        tenant_id=tenant_id,
+    )
+    eng = PrincipalContext(
+        user_id="test_code_mcp_wd_eng",
+        role=RoleType.ENGINEER,
+        allowed_scopes=scopes,
+        tenant_id=tenant_id,
+    )
+    ing_mgr = RLSConnectionManager(
+        settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION
+    )
+    query_mgr = RLSConnectionManager(settings.db_app_url, use_pool=False, pool_role=PoolRole.QUERY)
+    try:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            _insert_whole_doc_row(
+                conn,
+                tenant_id=tenant_id,
+                domain_id=domain_id,
+                doc_id="gh-issue:404",
+                title="Resolve whole_documents issue search",
+                content=(
+                    "Issue #404 state: open — Resolve whole_documents fallback in "
+                    "search_github_issues."
+                ),
+                scopes=scopes,
+                source_type="github",
+            )
+            _insert_whole_doc_row(
+                conn,
+                tenant_id=tenant_id,
+                domain_id=domain_id,
+                doc_id="adr_auth_timeout",
+                title="Auth Timeout ADR",
+                content=f"# Auth Timeout\n\n{adr_quote}\n",
+                scopes=scopes,
+                source_type="internal_adr",
+            )
+
+        monkeypatch.setattr(LocalGemmaClient, "is_online", lambda _self: True)
+        monkeypatch.setattr(
+            LocalGemmaClient,
+            "complete",
+            lambda _self, _prompt, **_kw: (
+                f"<evidence>- [D1] {adr_quote}</evidence>\n"
+                "<answer>Auth session timeout is 120 seconds [D1].</answer>\n"
+                "<cited>D1</cited>\n"
+                "<abstained>false</abstained>"
+            ),
+        )
+
+        server = create_code_repo_mcp_server(
+            settings=settings,
+            connection_manager=query_mgr,
+            domain_id=domain_id,
+        )
+        with bind_session_principal(eng):
+            issue_res = _extract_tool_payload(
+                await server.call_tool(
+                    "search_github_issues",
+                    {"query": "whole_documents fallback", "domain_id": domain_id},
+                )
+            )
+            assert issue_res["total_matches"] >= 1
+            assert any(iss["doc_id"] == "gh-issue:404" for iss in issue_res["issues"])
+
+            pack_res = _extract_tool_payload(
+                await server.call_tool(
+                    "assemble_verified_context_pack",
+                    {"query": "What is the auth session timeout?", "domain_id": domain_id},
+                )
+            )
+            assert pack_res.get("preflight_report", {}).get("passed") is True
+            assert any(
+                str(c.get("source_uri", "")).startswith("doc://")
+                for c in (pack_res.get("supporting_doc_citations") or [])
+            )
+    finally:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            conn.execute("DELETE FROM whole_documents WHERE domain_id = %s;", (domain_id,))
+        ing_mgr.close()
+        query_mgr.close()

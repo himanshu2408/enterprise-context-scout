@@ -148,6 +148,46 @@ def compress_text_head_mid_tail(
     )
 
 
+_THINK_TAG_RE = re.compile(
+    r"<\s*(?:(?P<close>/)\s*think\s*|think(?:\s[^<>]*)?)>",
+    re.IGNORECASE,
+)
+_STREAM_TAG_RE = re.compile(
+    r"<\s*(?:(?P<close>/)\s*(?P<cname>think|answer)\s*|(?P<oname>think|answer)(?:\s[^<>]*)?)>",
+    re.IGNORECASE,
+)
+_PARTIAL_STREAM_TAG_RE = re.compile(
+    r"<\s*(?:"
+    r"/\s*(?:t(?:h(?:i(?:n(?:k\s*)?)?)?)?|a(?:n(?:s(?:w(?:e(?:r\s*)?)?)?)?)?)?"
+    r"|t(?:h(?:i(?:n(?:k(?:\s[^<>]*)?)?)?)?)?"
+    r"|a(?:n(?:s(?:w(?:e(?:r(?:\s[^<>]*)?)?)?)?)?)?"
+    r")?$",
+    re.IGNORECASE,
+)
+
+
+def _strip_think_blocks(raw_text: str) -> str:
+    """Strips balanced and unclosed `<think>` blocks using nesting depth tracking."""
+    out: list[str] = []
+    cursor = 0
+    depth = 0
+    for match in _THINK_TAG_RE.finditer(raw_text):
+        is_close = match.group("close") is not None
+        if not is_close:
+            if depth == 0:
+                out.append(raw_text[cursor : match.start()])
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+        else:
+            # Top-level </think> without an opening <think> (e.g. template-prefilled <think>).
+            out.clear()
+        cursor = match.end()
+    if depth == 0:
+        out.append(raw_text[cursor:])
+    return "".join(out)
+
+
 def parse_synthesis_response(
     raw_text: str,
     alias_map: Mapping[str, str],
@@ -156,11 +196,7 @@ def parse_synthesis_response(
     raw_id_pattern: re.Pattern[str] | None = None,
 ) -> dict[str, Any]:
     """Parses XML synthesis output expanding ONLY bracketed `[D#]` aliases in prose."""
-    lower_raw = raw_text.lower()
-    if "</think>" in lower_raw:
-        after_think = raw_text[lower_raw.rfind("</think>") + len("</think>") :]
-        if _XML_TAGS["answer"].search(after_think):
-            raw_text = after_think
+    raw_text = _strip_think_blocks(raw_text)
     m_evi = _XML_TAGS["evidence"].search(raw_text)
     m_ans = _XML_TAGS["answer"].search(raw_text)
     m_cit = _XML_TAGS["cited"].search(raw_text)
@@ -220,3 +256,60 @@ def build_force_close_suffix(*, enable_thinking: bool) -> str:
 def stitch_force_close_evidence(prefix_text: str, continuation_text: str) -> str:
     """Wraps a truncated evidence prefix and continuation into parseable XML tags."""
     return f"<evidence>\n{prefix_text}\n</evidence>\n<answer>\n{continuation_text}</answer>"
+
+
+class AnswerStreamFilter:
+    """Incrementally strips nested `<think>` blocks and emits only `<answer>` body deltas."""
+
+    def __init__(self) -> None:
+        self._think_depth: int = 0
+        self._in_answer: bool = False
+        self._done: bool = False
+        self._pending: str = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk or self._done:
+            return ""
+        text = self._pending + chunk
+        self._pending = ""
+        out: list[str] = []
+        while text and not self._done:
+            match = _STREAM_TAG_RE.search(text)
+            if match is not None:
+                if self._in_answer and self._think_depth == 0 and match.start() > 0:
+                    out.append(text[: match.start()])
+                is_close = match.group("close") is not None
+                name = (match.group("cname") or match.group("oname") or "").lower()
+                if name == "think":
+                    if not is_close:
+                        self._think_depth += 1
+                    elif self._think_depth > 0:
+                        self._think_depth -= 1
+                elif name == "answer" and self._think_depth == 0:
+                    if not is_close:
+                        self._in_answer = True
+                    elif self._in_answer:
+                        self._in_answer = False
+                        self._done = True
+                        break
+                text = text[match.end() :]
+                continue
+            lt = text.rfind("<")
+            if lt >= 0 and _PARTIAL_STREAM_TAG_RE.fullmatch(text[lt:]):
+                if self._in_answer and self._think_depth == 0 and lt > 0:
+                    out.append(text[:lt])
+                self._pending = text[lt:]
+            elif self._in_answer and self._think_depth == 0:
+                out.append(text)
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        rem = self._pending
+        self._pending = ""
+        if self._in_answer and self._think_depth == 0:
+            self._in_answer = False
+            self._done = True
+            return rem
+        self._done = True
+        return ""

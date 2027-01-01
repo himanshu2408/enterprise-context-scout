@@ -34,7 +34,10 @@ from context_scout.agents.workflow_pkg.cross_domain_coordinator import Federated
 from context_scout.agents.workflow_pkg.graph1_phase_a_retrieval import Graph1RetrievalMixin
 from context_scout.agents.workflow_pkg.graph1_phase_b_gate import Graph1GateMixin
 from context_scout.agents.workflow_pkg.graph2_mixin import Graph2Mixin
-from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
+from context_scout.agents.workflow_pkg.local_gemma_client import (
+    LocalGemmaClient,
+    get_domain_manifest_for_principal,
+)
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     HAS_GOOGLE_ADK,
     ADKContext,
@@ -668,7 +671,9 @@ class ScoutWorkflow(Graph1RetrievalMixin, Graph1GateMixin, Graph2Mixin, SliceCoa
             return
 
         try:
-            manifest = self.registry.get(domain_id)
+            manifest = get_domain_manifest_for_principal(
+                self.registry, domain_id, principal=principal, repo=self.repo
+            )
         except KeyError as exc:
             logger.warning(
                 "Domain '%s' not found in DomainRegistry (%s)",

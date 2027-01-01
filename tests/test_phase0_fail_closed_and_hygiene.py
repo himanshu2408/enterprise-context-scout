@@ -12,7 +12,8 @@ import pytest
 
 from context_scout.agents.preflight_pkg.bound_graph_pg import RepositoryQueryError
 from context_scout.agents.preflight_pkg.bound_graph_repo import BoundGraphRepository
-from context_scout.api.routes.scout import _resolve_federated_doc_chunks
+from context_scout.agents.workflow_pkg.federated_probing import pool_federated_whole_docs
+from context_scout.api.routes.evidence_router import route_evidence_query
 from context_scout.config import ScoutSettings
 from context_scout.db.repositories import PostgresRLSRepository
 from context_scout.ingestion.contextualizer import DeterministicContextualizer
@@ -83,26 +84,57 @@ def test_bound_graph_repo_propagates_pg_error_instead_of_list_fallback() -> None
 
 
 def test_api_scout_route_does_not_fallback_to_arbitrary_list_visible_slice() -> None:
-    """ECS-226: _resolve_federated_doc_chunks must not serve [:12] arbitrary chunks on failure."""
+    """ECS-226: federated pooling & router must not serve [:12] arbitrary chunks on failure."""
+    from context_scout.schemas.contracts import InsufficientContextDiagnostic
+
+    class _FakeConnMgr:
+        def scoped_transaction(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("pg timeout")
 
     class _BrokenRepo:
+        connection_manager = _FakeConnMgr()
+
         def search_visible_doc_chunks_calibrated(self, *_args: object, **_kwargs: object) -> object:
             raise RuntimeError("pg timeout")
 
         def search_visible_doc_chunks(self, *_args: object, **_kwargs: object) -> object:
             raise RuntimeError("pg timeout")
 
+        def search_visible_ast_symbols_calibrated(
+            self, *_args: object, **_kwargs: object
+        ) -> object:
+            raise RuntimeError("pg timeout")
+
         def list_visible_doc_chunks(self, *_args: object, **_kwargs: object) -> object:
             raise AssertionError("ECS-226: forbidden arbitrary [:12] fallback called")
 
+    class _BrokenWholeDocSvc:
+        def retrieve(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("pg timeout")
+
     principal = _make_principal()
-    chunks = _resolve_federated_doc_chunks(
+    pooled_ret, doc_lookup, _probes = pool_federated_whole_docs(
+        _BrokenWholeDocSvc(),
+        query="deployment policy",
+        principal=principal,
+        whole_doc_domains=["dom_a", "dom_b"],
+        reranker=None,
+    )
+    assert pooled_ret is None
+    assert doc_lookup == {}
+
+    res, _meta = route_evidence_query(
         repo=_BrokenRepo(),
         principal=principal,
+        domain_id="federated_all",
+        query="deployment policy",
+        trace_id="trace_ecs226",
         source_filter="all",
-        query_text="deployment policy",
+        local_client=None,
     )
-    assert chunks == {}
+    assert isinstance(res, InsufficientContextDiagnostic)
+    assert res.is_abstention is True
+    assert res.paid_tokens_spent == 0
 
 
 def test_local_reranker_honest_identity_and_no_chat_archived_false_penalty() -> None:

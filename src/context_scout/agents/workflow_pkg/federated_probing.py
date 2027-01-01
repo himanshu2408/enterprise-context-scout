@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
+import inspect
 import logging
+import math
 import re
 import time
+import unicodedata
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from context_scout.agents.domain_registry import DomainRegistry
@@ -24,6 +29,7 @@ from context_scout.agents.preflight_gate import (
 from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     CALIBRATED_RELEVANCE_FLOOR,
+    CONVERSATIONAL_AND_GENERIC_WORDS,
     _evaluate_query_domain_relevance,
 )
 from context_scout.agents.workflow_pkg.stage_citations_and_budget import (
@@ -31,12 +37,14 @@ from context_scout.agents.workflow_pkg.stage_citations_and_budget import (
     _build_retrieval_hit_traces,
 )
 from context_scout.agents.workflow_pkg.stage_traces_and_search import (
+    _compute_stage_confidences,
     _stage1_details,
     _stage4_failed_details,
 )
 from context_scout.db.repositories import (
     ASTSymbolRecord,
     CalibratedRankedSearchHit,
+    CodeFileRecord,
     DocChunkRecord,
 )
 from context_scout.plugins.registry import PluginRegistry
@@ -211,7 +219,7 @@ class FederatedProbingMixin:
         """Dynamically probe EVERY registered domain with per-domain timeout bounds under RLS."""
         import concurrent.futures
 
-        manifests = self.registry.load_all()
+        manifests = load_registry_manifests(self.registry, principal)
         probe_traces: list[DomainProbeTrace] = []
         domain_results: dict[str, dict[str, Any]] = {}
         if not manifests:
@@ -376,7 +384,7 @@ class FederatedProbingMixin:
         # Dynamic multi-domain routing path (all registered domains in DomainRegistry)
         if doc_chunks is None:
             s1_t0 = time.perf_counter()
-            all_domains = list(self.registry.load_all().keys())
+            all_domains = list(load_registry_manifests(self.registry, principal).keys())
             s1_ms = max(1, int((time.perf_counter() - s1_t0) * 1000))
             s1_trace = StageExecutionTrace(
                 stage=1,
@@ -709,6 +717,7 @@ class FederatedProbingMixin:
                                 elapsed_ms=s1_ms,
                             ),
                             "stage_trace": s1_trace.model_dump(),
+                            "timestamp": datetime.now(UTC).isoformat(),
                         }
                     )
                 s2_empty_trace = StageExecutionTrace(
@@ -732,6 +741,7 @@ class FederatedProbingMixin:
                             "status": "completed",
                             "details": s2_empty_trace.summary,
                             "stage_trace": s2_empty_trace.model_dump(),
+                            "timestamp": datetime.now(UTC).isoformat(),
                         }
                     )
                 s3_empty_trace = StageExecutionTrace(
@@ -783,9 +793,22 @@ class FederatedProbingMixin:
                                 total_ms=max(1, int((time.perf_counter() - dag_t0) * 1000)),
                             ),
                             "stage_trace": s4_fail_trace.model_dump(),
+                            "timestamp": datetime.now(UTC).isoformat(),
                         }
                     )
-                return InsufficientContextDiagnostic(
+                empty_confs = _compute_stage_confidences(
+                    principal=principal,
+                    plan=query_plan,
+                    normalized_rrf=max_observed,
+                    completeness_ratio=0.0,
+                    query_facets=[],
+                    code_slices=[],
+                    citations=[],
+                    synthesis_mode="deterministic_extractive_fallback",
+                    preflight_report=None,
+                    is_abstention=True,
+                )
+                empty_diag = InsufficientContextDiagnostic(
                     trace_id=active_trace_id,
                     domain_id=fed_domain,
                     reason=reason,
@@ -794,8 +817,19 @@ class FederatedProbingMixin:
                     partial_candidate_files=[],
                     paid_tokens_spent=0,
                     missing_or_unverified_aspects=[f.facet_query for f in query_plan.facets],
+                    stage_confidences=empty_confs,
                     stage_traces=[s1_trace, s2_empty_trace, s3_empty_trace, s4_fail_trace],
                 )
+                if session_id:
+                    self.session_manager.record_completed_turn(
+                        self.repo,
+                        principal,
+                        session_id=session_id,
+                        domain_id=fed_domain,
+                        user_prompt=user_prompt,
+                        result=empty_diag,
+                    )
+                return empty_diag
 
             # Single best domain above floor -> route cleanly to that single domain!
             if len(selected_ids) == 1:
@@ -852,7 +886,7 @@ class FederatedProbingMixin:
             code_candidates = [d for d in selected_ids if domain_results[d]["is_code"]]
             research_domain = doc_candidates[0] if doc_candidates else selected_ids[0]
             code_domain = code_candidates[0] if code_candidates else selected_ids[0]
-            active_principal = domain_results[research_domain]["principal"]
+            active_principal = domain_results.get(research_domain, {}).get("principal") or principal
             doc_records_multi: list[DocChunkRecord] = []
             multi_hits: list[CalibratedRankedSearchHit] = []
             doc_lists = [list(domain_results[d]["doc_records"]) for d in doc_candidates[:3]]
@@ -867,8 +901,16 @@ class FederatedProbingMixin:
                 for lst in hit_lists:
                     if idx < len(lst):
                         multi_hits.append(lst[idx])
-            for d in code_candidates[:2]:
+            for d in code_candidates[:3]:
                 multi_hits.extend(domain_results[d]["sym_hits"])
+            code_files_multi: list[CodeFileRecord] = []
+            seen_file_paths: set[str] = set()
+            for cdom in code_candidates[:3]:
+                cdom_principal = domain_results.get(cdom, {}).get("principal") or active_principal
+                for cf in fed_bound_repo.list_visible_code_files(cdom_principal, cdom):
+                    if cf.file_path not in seen_file_paths:
+                        seen_file_paths.add(cf.file_path)
+                        code_files_multi.append(cf)
         else:
             probe_traces = []
             research_domain = self.research_domain_id
@@ -885,6 +927,7 @@ class FederatedProbingMixin:
             )
             doc_records_multi = []
             multi_hits = []
+            code_files_multi = []
 
         return {
             "dag_t0": dag_t0,
@@ -906,4 +949,194 @@ class FederatedProbingMixin:
             "active_principal": active_principal,
             "doc_records_multi": doc_records_multi,
             "multi_hits": multi_hits,
+            "code_files_multi": code_files_multi,
         }
+
+
+_FED_STOPWORDS = PROMPT_STOPWORDS | CONVERSATIONAL_AND_GENERIC_WORDS | {"enforce", "enforces"}
+
+
+def _fed_sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-x)) if x >= 0.0 else math.exp(x) / (1.0 + math.exp(x))
+
+
+def _extract_fed_terms(query: str) -> list[str]:
+    found = [t.lower() for t in re.findall(r"[A-Za-z0-9_]{3,}", query)]
+    return list(dict.fromkeys(t for t in found if t not in _FED_STOPWORDS))
+
+
+def _fed_doc_lex_cov(terms: Sequence[str], title: str, content: str) -> float:
+    if not terms:
+        return 0.0
+    hay = unicodedata.normalize("NFKC", f"{title}\n{content[:8000]}").lower()
+    hits = sum(
+        1
+        for t in terms
+        if re.search(rf"\b{re.escape(t)}\b", hay) is not None or (len(t) >= 5 and t in hay)
+    )
+    return hits / len(terms)
+
+
+def load_registry_manifests(
+    registry: Any,
+    principal: PrincipalContext | None = None,
+) -> dict[str, Any]:
+    """Calls `registry.load_all(principal=...)` only when `load_all` accepts `principal`."""
+    load_fn = registry.load_all
+    try:
+        params = inspect.signature(load_fn).parameters
+        accepts_principal = "principal" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_principal = False
+    if principal is not None and accepts_principal:
+        return dict(load_fn(principal=principal))
+    return dict(load_fn())
+
+
+def score_whole_doc_retrieval(query: str, ret: Any) -> float:
+    """Computes calibrated [0.0, 1.0] evidence score for a WholeDocRetrievalResponse."""
+    docs = list(getattr(getattr(ret, "hydrated", None), "documents", None) or [])
+    if not docs:
+        return 0.0
+    terms = _extract_fed_terms(query)
+    best_lex = max((_fed_doc_lex_cov(terms, d.title, d.content) for d in docs[:10]), default=0.0)
+    probs = [
+        _fed_sigmoid(float(lv))
+        for c in list(getattr(ret, "candidates", None) or [])[:5]
+        if (lv := getattr(c, "logit_score", None)) is not None
+    ]
+    if probs:
+        return round(min(1.0, max(0.0, 0.65 * max(probs) + 0.35 * best_lex)), 4)
+    if best_lex <= 0.0:
+        return 0.0
+    if best_lex < 0.34 and len(terms) >= 3:
+        return round(min(0.32, 0.20 + 0.40 * best_lex), 4)
+    bonus = 0.05 if len(getattr(ret, "channels_used", []) or []) >= 2 else 0.0
+    return round(min(0.95, 0.30 + 0.60 * best_lex + bonus), 4)
+
+
+def pool_federated_whole_docs(
+    svc: Any,
+    *,
+    query: str,
+    principal: PrincipalContext,
+    whole_doc_domains: list[str],
+    reranker: Any | None,
+) -> tuple[Any | None, dict[str, str], list[DomainProbeTrace]]:
+    """Pools whole-doc candidates across ALL authorized domains in parallel (0 LLM calls)."""
+    from context_scout.whole_doc.contracts import CandidateRef, HydratedDocument
+    from context_scout.whole_doc.hydrate import build_hydrated_context
+    from context_scout.whole_doc.live_service import WholeDocRetrievalResponse
+
+    per_domain_rets: list[tuple[str, WholeDocRetrievalResponse]] = []
+    if len(whole_doc_domains) == 1:
+        dom = whole_doc_domains[0]
+        r = svc.retrieve(query, principal=principal, domain_id=dom, top_k=15, reranker=reranker)
+        per_domain_rets.append((dom, r))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, len(whole_doc_domains)), thread_name_prefix="wd-fed-ret"
+        ) as pool:
+            futs = {
+                dom: pool.submit(
+                    contextvars.copy_context().run,
+                    svc.retrieve,
+                    query,
+                    principal=principal,
+                    domain_id=dom,
+                    top_k=15,
+                    reranker=reranker,
+                )
+                for dom in whole_doc_domains
+            }
+            for dom, fut in futs.items():
+                try:
+                    per_domain_rets.append((dom, fut.result(timeout=20.0)))
+                except Exception as exc:
+                    logger.warning("Whole-doc retrieve skipped '%s': %s", dom, exc)
+
+    terms = _extract_fed_terms(query)
+    entries: list[
+        tuple[float, int, str, HydratedDocument, CandidateRef | None, tuple[str, str, str] | None]
+    ] = []
+    all_channels: list[str] = []
+    all_warnings: list[str] = []
+    probe_traces: list[DomainProbeTrace] = []
+
+    for dom, ret in per_domain_rets:
+        dom_score = score_whole_doc_retrieval(query, ret)
+        all_channels.extend(c for c in ret.channels_used if c not in all_channels)
+        all_warnings.extend(w for w in ret.warnings if w not in all_warnings)
+        cands_by_id = {c.doc_id: c for c in ret.candidates}
+        docs_in_dom = list(ret.hydrated.documents)
+        above = dom_score >= CALIBRATED_RELEVANCE_FLOOR
+        probe_traces.append(
+            DomainProbeTrace(
+                domain_id=dom,
+                display_name=dom,
+                authorized=bool(principal.allowed_scopes),
+                probed_hits=len(docs_in_dom),
+                accepted_hits=len(docs_in_dom) if above else 0,
+                rejected_hits=0 if above else len(docs_in_dom),
+                max_calibrated_score=dom_score,
+                selected=above,
+                selection_reason=f"Pooled {len(docs_in_dom)} doc(s) ({dom_score:.3f})",
+            )
+        )
+        for doc in docs_in_dom:
+            cand = cands_by_id.get(doc.doc_id)
+            lex = _fed_doc_lex_cov(terms, doc.title, doc.content)
+            rrf = 1.0 / (60.0 + float(doc.rank))
+            comb = (
+                0.65 * _fed_sigmoid(float(cand.logit_score)) + 0.35 * lex + rrf
+                if (cand is not None and cand.logit_score is not None)
+                else lex + rrf
+            )
+            entries.append((comb, doc.rank, dom, doc, cand, ret.linked_chunks.get(doc.doc_id)))
+
+    if not entries:
+        return None, {}, probe_traces
+
+    entries.sort(key=lambda item: (-item[0], item[1], item[2], item[3].doc_id))
+    id_counts: dict[str, int] = {}
+    for _, _, _, doc, _, _ in entries:
+        id_counts[doc.doc_id] = id_counts.get(doc.doc_id, 0) + 1
+
+    docs_map: dict[str, dict[str, Any]] = {}
+    pooled_cands: list[CandidateRef] = []
+    pooled_linked: dict[str, tuple[str, str, str]] = {}
+    domain_lookup: dict[str, str] = {}
+    for new_rank, (_sc, _old_r, dom, doc, cand, linked) in enumerate(entries, start=1):
+        pid = doc.doc_id if id_counts[doc.doc_id] == 1 else f"{dom}::{doc.doc_id}"
+        if pid in docs_map:
+            continue
+        docs_map[pid] = {
+            "doc_id": pid,
+            "source_type": doc.source_type,
+            "title": doc.title,
+            "date_hint": doc.date_hint,
+            "content": doc.content,
+            "merged_row_count": doc.merged_row_count,
+        }
+        domain_lookup[pid] = f"{dom}\x1f{doc.doc_id}"
+        if linked is not None:
+            pooled_linked[pid] = linked
+        pooled_cands.append(
+            cand.model_copy(update={"doc_id": pid, "rank": new_rank})
+            if cand is not None
+            else CandidateRef(doc_id=pid, rank=new_rank, source_type=doc.source_type)
+        )
+
+    hydrated = build_hydrated_context(query, [c.model_dump() for c in pooled_cands], docs_map)
+    pooled_ret = WholeDocRetrievalResponse(
+        domain_id="federated_all",
+        query=query,
+        hydrated=hydrated,
+        candidates=pooled_cands,
+        channels_used=all_channels,
+        linked_chunks=pooled_linked,
+        warnings=all_warnings,
+    )
+    return pooled_ret, domain_lookup, probe_traces
