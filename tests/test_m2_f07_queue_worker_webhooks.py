@@ -279,3 +279,144 @@ def test_f07_live_postgres_task_queue(ephemeral_pg_domain: str) -> None:
     finally:
         with psycopg.connect(settings.db_admin_url, autocommit=True) as admin_conn:
             admin_conn.execute("DELETE FROM indexing_queue WHERE task_id = %s;", (t_id,))
+
+
+@pytest.mark.postgres
+def test_f07_tier1_jira_webhook_mirrors_chunks_to_whole_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tier-1 Jira webhook upsert mirrors updated chunks into whole_documents under RLS."""
+    import uuid
+    from uuid import UUID
+
+    from context_scout.db.repositories import PostgresRLSRepository
+    from context_scout.db.session import PoolRole, RLSConnectionManager
+    from context_scout.plugins.connectors.jira import JiraConnectorPlugin
+    from context_scout.queue.task_queue import QueueTask
+    from context_scout.schemas.contracts import (
+        AuthorityRules,
+        DomainPackManifest,
+        PrincipalContext,
+        RoleType,
+    )
+
+    settings = ScoutSettings()
+    tenant_id = uuid.uuid4()
+    domain_id = f"jira_wh_{uuid.uuid4().hex[:8]}"
+    issue_key = "SEC-904"
+    scopes = ["public", "jira:project:SEC"]
+
+    ing_principal = PrincipalContext(
+        user_id="test_jira_wh_seeder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=[*scopes, "system:connector_ingest"],
+        tenant_id=tenant_id,
+    )
+    ing_mgr = RLSConnectionManager(
+        settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION
+    )
+
+    class _UnitEmbedder:
+        def embed_text(self, text: str, is_query: bool = False) -> list[float]:
+            _ = (text, is_query)
+            vec = [0.0] * 768
+            vec[0] = 1.0
+            return vec
+
+    monkeypatch.setattr(
+        "context_scout.plugins.connectors.jira.get_embedding_provider",
+        lambda **_kw: _UnitEmbedder(),
+    )
+    monkeypatch.setattr(
+        "context_scout.plugins.connectors.jira.JiraConnectorPlugin.resolve_issue_allowed_scopes",
+        lambda _self, _dto: list(scopes),
+    )
+
+    try:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            PostgresRLSRepository().upsert_domain_pack(
+                conn,
+                DomainPackManifest(
+                    domain_id=domain_id,
+                    display_name=domain_id,
+                    base_model_id="google/gemma-4-26B-A4B-it",
+                    lora_adapter_id=f"gemma4_26b_{domain_id}",
+                    lora_adapter_path=f"domains/{domain_id}/adapters/gemma4_26b_{domain_id}",
+                    lora_enabled=False,
+                    default_scopes=scopes,
+                    modalities=["issues", "document"],
+                    authority_rules=AuthorityRules(primary_truth_source="document"),
+                    mcp_read_tools_allowed=["doc_corpus_mcp:search_hybrid_rrf"],
+                    output_contract="ImplementationContextPack",
+                    description="Jira webhook test domain",
+                ),
+            )
+        task = QueueTask(
+            task_id=uuid.uuid4(),
+            tenant_id=tenant_id,
+            domain_id=domain_id,
+            event_type="jira_update",
+            payload={
+                "domain_id": domain_id,
+                "project_key": "SEC",
+                "issue_key": issue_key,
+                "issue": {
+                    "id": "90401",
+                    "key": issue_key,
+                    "fields": {
+                        "project": {"key": "SEC"},
+                        "summary": "Rotate webhook signing secret",
+                        "issuetype": {"name": "Story"},
+                        "status": {"name": "In Progress"},
+                        "resolution": None,
+                        "assignee": {"displayName": "Alice"},
+                        "reporter": {"displayName": "Bob"},
+                        "created": "2026-05-01T10:00:00Z",
+                        "updated": "2026-05-02T12:00:00Z",
+                        "description": (
+                            "Tier-1 Jira webhook updates must mirror into whole_documents."
+                        ),
+                        "issuelinks": [],
+                        "comment": {"comments": []},
+                    },
+                },
+            },
+            priority=10,
+            status="PROCESSING",
+            worker_id="test_worker",
+            attempts=1,
+            max_attempts=3,
+            error_message=None,
+            scheduled_at=datetime.now(UTC),
+            created_at=datetime.now(UTC),
+        )
+        worker = IndexingWorker(
+            task_queue=InMemoryTaskQueue(),
+            worker_id="test_jira_wh_worker",
+            repository=PostgresRLSRepository(),
+            connection_manager=ing_mgr,
+            jira_connector=JiraConnectorPlugin(),
+            allowed_scopes=[*scopes, "system:connector_ingest"],
+        )
+        worker._handle_jira_update(task)
+
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            row = conn.execute(
+                "SELECT doc_id, content FROM whole_documents "
+                "WHERE tenant_id = %s AND domain_id = %s AND doc_id = %s;",
+                (UUID(str(tenant_id)), domain_id, f"jira:{issue_key}"),
+            ).fetchone()
+        assert row is not None, (
+            "Tier-1 Jira webhook must mirror updated ticket into whole_documents"
+        )
+        assert "Tier-1 Jira webhook updates must mirror into whole_documents." in str(row[1])
+    finally:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            conn.execute("DELETE FROM whole_documents WHERE domain_id = %s;", (domain_id,))
+            conn.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (domain_id,))
+            conn.execute("DELETE FROM jira_issues WHERE domain_id = %s;", (domain_id,))
+            conn.execute(
+                "DELETE FROM connector_sync_watermarks WHERE domain_id = %s;", (domain_id,)
+            )
+            conn.execute("DELETE FROM domain_packs WHERE domain_id = %s;", (domain_id,))
+        ing_mgr.close()

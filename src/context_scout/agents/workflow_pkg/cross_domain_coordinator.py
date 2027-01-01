@@ -7,6 +7,8 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from context_scout.agents.domain_registry import DomainRegistry
@@ -28,7 +30,10 @@ from context_scout.agents.preflight_gate import (
 )
 from context_scout.agents.session_compactor import ScoutSessionManager
 from context_scout.agents.workflow_pkg.federated_gate_mixin import FederatedGateMixin
-from context_scout.agents.workflow_pkg.federated_probing import FederatedProbingMixin
+from context_scout.agents.workflow_pkg.federated_probing import (
+    FederatedProbingMixin,
+    load_registry_manifests,
+)
 from context_scout.agents.workflow_pkg.local_gemma_client import LocalGemmaClient
 from context_scout.agents.workflow_pkg.models_and_parsing import (
     CALIBRATED_RELEVANCE_FLOOR,
@@ -47,6 +52,7 @@ from context_scout.agents.workflow_pkg.stage_citations_and_budget import (
 )
 from context_scout.agents.workflow_pkg.stage_traces_and_search import (
     _build_domain_brief_from_citations,
+    _compute_stage_confidences,
     _detect_pack_conflicts,
     _evaluate_query_plan_coverage,
     _SourceFilteredGraphRepo,
@@ -58,6 +64,7 @@ from context_scout.agents.workflow_pkg.stage_traces_and_search import (
 from context_scout.ast_engine.dependency_expander import ASTDependencyExpander
 from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
 from context_scout.db.repositories import (
+    ASTSymbolRecord,
     CalibratedRankedSearchHit,
     CodeFileRecord,
     DocChunkRecord,
@@ -67,6 +74,7 @@ from context_scout.retrieval.reranker import (
     get_reranker_provider,
 )
 from context_scout.schemas.contracts import (
+    CodeSlicePointer,
     DocCitationSpan,
     DomainKnowledgeBrief,
     DomainProbeTrace,
@@ -74,6 +82,7 @@ from context_scout.schemas.contracts import (
     InsufficientContextDiagnostic,
     ModificationIntent,
     PrincipalContext,
+    RetrievalHitTrace,
     StageExecutionTrace,
     VerbatimCodeSlice,
 )
@@ -258,15 +267,20 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
         active_principal: PrincipalContext = prep["active_principal"]
         doc_records_multi: list[DocChunkRecord] = prep["doc_records_multi"]
         multi_hits: list[CalibratedRankedSearchHit] = prep["multi_hits"]
+        code_files_multi: list[CodeFileRecord] = list(prep.get("code_files_multi") or [])
 
         # ---------------------------------------------------------------------
         # Stage 1: Research / Documentation Domain Extraction
         # ---------------------------------------------------------------------
         s1_t0 = time.perf_counter()
         visible_files = (
-            fed_bound_repo.list_visible_code_files(active_principal, code_domain)
-            if (code_candidates or doc_chunks is not None)
-            else []
+            code_files_multi
+            if code_files_multi
+            else (
+                fed_bound_repo.list_visible_code_files(active_principal, code_domain)
+                if (code_candidates or doc_chunks is not None)
+                else []
+            )
         )
         fed_preflight_session = self.session_manager.preflight_session(
             self.repo,
@@ -338,15 +352,13 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
 
         domain_knowledge_brief: DomainKnowledgeBrief | None = None
         citations: list[DocCitationSpan] = []
-        res_manifest = self.registry.load_all().get(research_domain)
+        res_manifest = load_registry_manifests(self.registry, active_principal).get(research_domain)
 
         if intent_decision.mode == QueryIntentMode.PURE_CODE:
             s1_ms = max(1, int((time.perf_counter() - s1_t0) * 1000))
         else:
             cross_domain_chunks = (
-                list(active_chunks)
-                if (len(doc_candidates) >= 2 and isinstance(active_chunks, list) and active_chunks)
-                else None
+                list(active_chunks) if (isinstance(active_chunks, list) and active_chunks) else None
             )
             domain_knowledge_brief = self.local_client.generate_domain_knowledge_brief(
                 user_prompt=user_prompt,
@@ -413,6 +425,7 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                                 elapsed_ms=s1_ms,
                             ),
                             "stage_trace": s1_no_brief_trace.model_dump(),
+                            "timestamp": datetime.now(UTC).isoformat(),
                         }
                     )
                 s2_no_brief_trace = StageExecutionTrace(
@@ -469,9 +482,22 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                                 total_ms=max(1, int((time.perf_counter() - dag_t0) * 1000)),
                             ),
                             "stage_trace": s4_no_brief_trace.model_dump(),
+                            "timestamp": datetime.now(UTC).isoformat(),
                         }
                     )
-                return InsufficientContextDiagnostic(
+                no_brief_confs = _compute_stage_confidences(
+                    principal=principal,
+                    plan=query_plan,
+                    normalized_rrf=max((p.max_calibrated_score for p in probe_traces), default=0.0),
+                    completeness_ratio=0.0,
+                    query_facets=[],
+                    code_slices=[],
+                    citations=[],
+                    synthesis_mode="deterministic_extractive_fallback",
+                    preflight_report=None,
+                    is_abstention=True,
+                )
+                no_brief_diag = InsufficientContextDiagnostic(
                     trace_id=active_trace_id,
                     domain_id=(
                         fed_domain
@@ -483,6 +509,7 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                     partial_candidate_files=[],
                     paid_tokens_spent=0,
                     missing_or_unverified_aspects=[f.facet_query for f in query_plan.facets],
+                    stage_confidences=no_brief_confs,
                     stage_traces=[
                         s1_no_brief_trace,
                         s2_no_brief_trace,
@@ -490,6 +517,17 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                         s4_no_brief_trace,
                     ],
                 )
+                if session_id:
+                    self.session_manager.record_completed_turn(
+                        self.repo,
+                        principal,
+                        session_id=session_id,
+                        domain_id=no_brief_diag.domain_id,
+                        user_prompt=user_prompt,
+                        result=no_brief_diag,
+                        preflight=fed_preflight_session,
+                    )
+                return no_brief_diag
 
         s1_fed_trace = StageExecutionTrace(
             stage=1,
@@ -524,6 +562,7 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                         elapsed_ms=s1_ms,
                     ),
                     "stage_trace": s1_fed_trace.model_dump(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                 }
             )
 
@@ -537,8 +576,34 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
         else:
             code_prompt = user_prompt
 
+        code_pointers: list[Any] = []
         if intent_decision.mode == QueryIntentMode.PURE_DOCUMENTATION:
             code_pointers = []
+        elif len(code_candidates) >= 2:
+            # Pool code pointer candidates across ALL authorized code domains in a single pass.
+            seen_ptr_keys: set[tuple[str, str]] = set()
+            for cdom in code_candidates[:3]:
+                cdom_principal = domain_results.get(cdom, {}).get("principal") or active_principal
+                cdom_ptrs = self.local_client._deterministic_code_pointers_fallback(
+                    user_prompt=code_prompt,
+                    domain_id=cdom,
+                    repo=fed_bound_repo,
+                    principal=cdom_principal,
+                    bounce_back_feedback=None,
+                )
+                for p in cdom_ptrs:
+                    pk = (p.file_path, p.qualified_symbol)
+                    if pk not in seen_ptr_keys:
+                        seen_ptr_keys.add(pk)
+                        code_pointers.append(p)
+            if not code_pointers:
+                code_pointers = self.local_client.generate_code_pointers(
+                    user_prompt=code_prompt,
+                    domain_id=code_domain,
+                    repo=fed_bound_repo,
+                    principal=active_principal,
+                    bounce_back_feedback=None,
+                )
         else:
             code_pointers = self.local_client.generate_code_pointers(
                 user_prompt=code_prompt,
@@ -576,6 +641,7 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                         elapsed_ms=s2_ms,
                     ),
                     "stage_trace": s2_fed_trace.model_dump(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                 }
             )
 
@@ -609,7 +675,14 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                     ptr.file_path,
                 )
 
-        visible_symbols = bound_repo.list_visible_ast_symbols(active_principal, code_domain)
+        visible_symbols: list[ASTSymbolRecord] = []
+        seen_sym_ids: set[Any] = set()
+        for cdom in code_candidates[:3] if code_candidates else [code_domain]:
+            cdom_principal = domain_results.get(cdom, {}).get("principal") or active_principal
+            for sym in bound_repo.list_visible_ast_symbols(cdom_principal, cdom):
+                if sym.symbol_id not in seen_sym_ids:
+                    seen_sym_ids.add(sym.symbol_id)
+                    visible_symbols.append(sym)
         for s in list(hydrated_slices):
             if s.modification_intent == ModificationIntent.MODIFY_TARGET:
                 sym_rec = next(
@@ -804,6 +877,7 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                         budget_tokens=self.expander.max_expansion_token_budget,
                     ),
                     "stage_trace": s3_fed_trace.model_dump(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                 }
             )
 
@@ -853,3 +927,159 @@ class FederatedScoutCoordinator(FederatedProbingMixin, FederatedGateMixin):
                 "graph_mode": graph_mode,
             }
         )
+
+
+def retrieve_code_candidates(
+    *,
+    bound_repo: BoundGraphRepository,
+    principal: PrincipalContext,
+    domain_id: str,
+    query: str,
+    registry: Any | None,
+) -> tuple[float, dict[str, dict[str, Any]], list[DomainProbeTrace]]:
+    """Retrieves AST/code evidence across target domain or all authorized domains (0 LLM calls)."""
+    cand_domains = (
+        sorted(load_registry_manifests(registry, principal).keys())
+        if (domain_id == "federated_all" and registry is not None)
+        else [domain_id]
+    )
+    code_by_dom: dict[str, dict[str, Any]] = {}
+    probe_traces: list[DomainProbeTrace] = []
+    q_low = query.lower()
+
+    for dom in cand_domains:
+        try:
+            visible_files = bound_repo.list_visible_code_files(principal, dom)
+        except Exception as exc:
+            logger.debug("Visible code files probe skipped for '%s': %s", dom, exc)
+            continue
+        if not visible_files:
+            continue
+        try:
+            sym_records, sym_hits = bound_repo.search_visible_ast_symbols_calibrated(
+                principal=principal, domain_id=dom, query_text=query, limit=16
+            )
+        except Exception as exc:
+            logger.debug("AST symbol probe skipped for '%s': %s", dom, exc)
+            sym_records, sym_hits = [], []
+
+        max_sym = max((float(h.calibrated_score) for h in sym_hits), default=0.0)
+        explicit_file = any(
+            (f.file_path.lower() in q_low or Path(f.file_path).name.lower() in q_low)
+            for f in visible_files
+        )
+        dom_score = max(max_sym, 0.85 if explicit_file else 0.0)
+        code_by_dom[dom] = {
+            "score": dom_score,
+            "visible_files": visible_files,
+            "sym_records": sym_records,
+            "sym_hits": sym_hits,
+        }
+        probe_traces.append(
+            DomainProbeTrace(
+                domain_id=dom,
+                display_name=dom,
+                authorized=bool(principal.allowed_scopes),
+                probed_hits=len(sym_hits),
+                accepted_hits=sum(
+                    1 for h in sym_hits if h.calibrated_score >= CALIBRATED_RELEVANCE_FLOOR
+                ),
+                rejected_hits=sum(
+                    1 for h in sym_hits if h.calibrated_score < CALIBRATED_RELEVANCE_FLOOR
+                ),
+                max_calibrated_score=round(dom_score, 4),
+                selected=dom_score >= CALIBRATED_RELEVANCE_FLOOR,
+                selection_reason=f"AST probe score={dom_score:.3f} ({len(visible_files)} files)",
+                top_hits=[
+                    RetrievalHitTrace(
+                        item_id=str(h.item_id),
+                        domain_id=dom,
+                        title=h.qualified_name_or_title,
+                        modality="code",
+                        cosine_similarity=round(h.cosine_similarity, 4),
+                        bm25_score=round(h.bm25_score, 4),
+                        trigram_score=round(h.trigram_score, 4),
+                        calibrated_score=round(h.calibrated_score, 4),
+                        accepted=h.calibrated_score >= CALIBRATED_RELEVANCE_FLOOR,
+                    )
+                    for h in sym_hits[:5]
+                ],
+            )
+        )
+    best = max((float(v["score"]) for v in code_by_dom.values()), default=0.0)
+    return best, code_by_dom, probe_traces
+
+
+def hydrate_code_slices_from_candidates(
+    *,
+    bound_repo: BoundGraphRepository,
+    principal: PrincipalContext,
+    query: str,
+    local_client: Any,
+    code_by_dom: dict[str, dict[str, Any]],
+) -> tuple[list[VerbatimCodeSlice], dict[str, CodeFileRecord], list[ASTSymbolRecord], str]:
+    """Hydrates verified VerbatimCodeSlice blocks with 1-hop AST dependency expansion."""
+    slicer = DeterministicSlicer()
+    expander = ASTDependencyExpander(max_direct_callers=8, max_expansion_token_budget=10_000)
+    passing_doms = sorted(
+        (d for d, i in code_by_dom.items() if float(i["score"]) >= CALIBRATED_RELEVANCE_FLOOR),
+        key=lambda d: float(code_by_dom[d]["score"]),
+        reverse=True,
+    )
+    if not passing_doms:
+        return [], {}, [], "default"
+
+    hydrated: list[VerbatimCodeSlice] = []
+    files_by_path: dict[str, CodeFileRecord] = {}
+    all_symbols: list[ASTSymbolRecord] = []
+
+    def _try_append(ptr: CodeSlicePointer, *, auto_exp: bool) -> None:
+        if any(
+            ex.file_path == ptr.file_path and ex.qualified_symbol == ptr.qualified_symbol
+            for ex in hydrated
+        ):
+            return
+        f_rec = files_by_path.get(ptr.file_path)
+        if f_rec is None:
+            return
+        try:
+            hydrated.append(
+                slicer.slice_pointer(
+                    pointer=_snap_python_ast_pointer_bounds(ptr, f_rec),
+                    file_record=f_rec,
+                    auto_expanded_by_ast=auto_exp,
+                )
+            )
+        except Exception as exc:
+            logger.debug("Skipping slice %s (%s): %s", ptr.file_path, type(exc).__name__, exc)
+
+    for dom in passing_doms[:3]:
+        files_by_path.update({f.file_path: f for f in code_by_dom[dom]["visible_files"]})
+        dom_syms = bound_repo.list_visible_ast_symbols(principal, dom)
+        all_symbols.extend(dom_syms)
+        pointers: list[CodeSlicePointer] = local_client._deterministic_code_pointers_fallback(
+            user_prompt=query,
+            domain_id=dom,
+            repo=bound_repo,
+            principal=principal,
+            bounce_back_feedback=None,
+        )
+        for ptr in pointers:
+            _try_append(ptr, auto_exp=False)
+        for slc in list(hydrated):
+            if slc.modification_intent != ModificationIntent.MODIFY_TARGET:
+                continue
+            sym = next((s for s in dom_syms if s.qualified_name == slc.qualified_symbol), None)
+            if sym is None:
+                continue
+            exp = expander.expand_1hop(
+                focus_symbol=sym, repo=bound_repo, principal=principal, domain_id=dom
+            )
+            exp_ptrs = exp.imported_type_slices + exp.caller_slices + exp.test_fixture_slices
+            _hydrate_missing_files_for_paths(
+                bound_repo, principal, dom, [p.file_path for p in exp_ptrs], files_by_path
+            )
+            for auto_ptr in exp_ptrs:
+                _try_append(auto_ptr, auto_exp=True)
+
+    return hydrated, files_by_path, all_symbols, passing_doms[0]

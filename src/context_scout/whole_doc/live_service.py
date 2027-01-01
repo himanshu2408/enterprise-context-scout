@@ -12,12 +12,20 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from context_scout.agents.preflight_pkg.constants_and_state import _validate_domain_slug
+from context_scout.ast_engine.deterministic_slicer import (
+    DeterministicSlicer,
+    QuoteVerificationError,
+)
 from context_scout.config import ScoutSettings
 from context_scout.db.session import RLSConnectionManager
 from context_scout.retrieval.embedder import get_embedding_provider
@@ -30,12 +38,13 @@ from context_scout.schemas.contracts import (
     PreFlightValidationReport,
     PrincipalContext,
     StageConfidence,
+    StageExecutionTrace,
 )
 from context_scout.whole_doc.channels import (
-    BM25sLexicalChannel,
     DenseChunkChannel,
     PGWholeDocLexicalChannel,
     fetch_whole_docs_by_ids,
+    get_cached_bm25s_channel,
 )
 from context_scout.whole_doc.contracts import (
     CandidateRef,
@@ -43,15 +52,69 @@ from context_scout.whole_doc.contracts import (
     PipelineConfig,
 )
 from context_scout.whole_doc.hydrate import build_hydrated_context, parse_synthesis_response
+from context_scout.whole_doc.packing import AnswerStreamFilter
 from context_scout.whole_doc.pool import rrf_fuse
 from context_scout.whole_doc.rerank import (
     LogitCascadeReranker,
     MLXQwenRerankBackend,
     OpenAICompatibleRerankBackend,
 )
-from context_scout.whole_doc.verify import verify_quote_verbatim
+from context_scout.whole_doc.verify import invoke_llm_complete, verify_quote_verbatim
 
 logger = logging.getLogger(__name__)
+_RERANKER_CACHE_MAX: Final[int] = 32
+_RERANKER_CACHE_LOCK = threading.Lock()
+_RERANKER_CACHE: OrderedDict[tuple[Any, ...], tuple[LogitCascadeReranker, tuple[str, ...]]] = (
+    OrderedDict()
+)
+
+
+def _emit_stage(
+    cb: Callable[[int, str, str, float | None], None] | None,
+    stage: int,
+    status: str,
+    details: str,
+    elapsed_ms: float | None,
+) -> None:
+    if cb is not None:
+        cb(stage, status, details, elapsed_ms)
+
+
+def _stage_telemetry(
+    *,
+    stage: int,
+    stage_name: str,
+    status: str,
+    elapsed_ms: float,
+    summary: str,
+    score: float,
+    signals: dict[str, float | int | str | bool],
+    domain_id: str | None = None,
+    principal: PrincipalContext | None = None,
+    scopes: list[str] | None = None,
+    model_id: str | None = None,
+    chunks_fed: int | None = None,
+    local_tokens_read: int | None = None,
+    sufficiency_verdict: str | None = None,
+) -> tuple[StageConfidence, StageExecutionTrace]:
+    conf = StageConfidence.from_score(
+        stage=stage, stage_name=stage_name, score=score, signals=signals, summary=summary
+    )
+    trace = StageExecutionTrace(
+        stage=stage,
+        stage_name=stage_name,
+        status=status,  # type: ignore[arg-type]
+        elapsed_ms=elapsed_ms,
+        summary=summary,
+        principal_id=principal.user_id if principal is not None else None,
+        principal_scopes=scopes or [],
+        target_domains=[domain_id] if domain_id else [],
+        model_id=model_id,
+        chunks_fed=chunks_fed,
+        local_tokens_read=local_tokens_read,
+        sufficiency_verdict=sufficiency_verdict,  # type: ignore[arg-type]
+    )
+    return conf, trace
 
 
 def has_whole_docs(
@@ -174,7 +237,28 @@ def verify_whole_doc_quote(
             "reason": f"Document '{doc_id}' not found or not visible to principal.",
         }
     found_id, title, _src, content = str(row[0]), str(row[1] or ""), str(row[2] or ""), str(row[3])
-    ok = verify_quote_verbatim(verbatim_quote, content)
+    if len(verbatim_quote.strip()) < 6:
+        ok = False
+        matched_segment = ""
+        overlap_ratio = 0.0
+    else:
+        cit = DocCitationSpan(
+            chunk_id=found_id,
+            doc_id=found_id,
+            doc_title=title or found_id,
+            source_uri=f"doc://{domain_id}/{found_id}",
+            section_heading="full_document",
+            verbatim_quote=verbatim_quote,
+        )
+        try:
+            verif = DeterministicSlicer().verify_doc_citation(cit, content, min_overlap_ratio=0.98)
+            ok = bool(verif.is_valid and verif.token_overlap_ratio >= 0.98)
+            matched_segment = (verif.matched_source_segment or "") if ok else ""
+            overlap_ratio = float(verif.token_overlap_ratio)
+        except QuoteVerificationError:
+            ok = False
+            matched_segment = ""
+            overlap_ratio = 0.0
     return {
         "domain_id": domain_id,
         "chunk_id": found_id,
@@ -182,8 +266,8 @@ def verify_whole_doc_quote(
         "doc_title": title,
         "verified": ok,
         "is_valid": ok,
-        "matched_source_segment": verbatim_quote.strip() if ok else "",
-        "token_overlap_ratio": 1.0 if ok else 0.0,
+        "matched_source_segment": matched_segment,
+        "token_overlap_ratio": overlap_ratio,
     }
 
 
@@ -240,20 +324,43 @@ class WholeDocRetrievalResponse:
     warnings: list[str] = field(default_factory=list)
 
 
+def _reranker_settings_key(cfg: ScoutSettings, preserve_tail_after_k: int) -> tuple[Any, ...]:
+    return (
+        str(cfg.reranker_provider or "auto").strip().lower(),
+        str(cfg.reranker_model_id or "").strip(),
+        str(cfg.reranker_endpoint_url or "").strip(),
+        str(cfg.reranker_api_key or ""),
+        float(cfg.reranker_timeout_seconds),
+        str(cfg.reranker_stage2_model_id or ""),
+        int(cfg.reranker_stage2_top_n),
+        int(cfg.reranker_stage1_max_length),
+        int(cfg.reranker_stage2_max_length),
+        int(preserve_tail_after_k),
+        id(OpenAICompatibleRerankBackend),
+        id(MLXQwenRerankBackend),
+        id(LogitCascadeReranker),
+    )
+
+
 def build_configured_reranker(
     settings: ScoutSettings | None = None,
     *,
     preserve_tail_after_k: int = 25,
 ) -> tuple[LogitCascadeReranker | None, list[str]]:
-    """Builds the configured whole-doc cross-encoder reranker with fail-closed warnings.
-
-    Never silently drops an explicitly configured reranker endpoint/provider.
-    """
+    """Builds and caches the configured whole-doc cross-encoder reranker."""
     cfg = settings or ScoutSettings()
+    cache_key = _reranker_settings_key(cfg, preserve_tail_after_k)
+    with _RERANKER_CACHE_LOCK:
+        cached = _RERANKER_CACHE.get(cache_key)
+        if cached is not None:
+            _RERANKER_CACHE.move_to_end(cache_key)
+            return cached[0], list(cached[1])
+
     warnings: list[str] = []
     provider = str(cfg.reranker_provider or "auto").strip().lower()
     model_id = str(cfg.reranker_model_id or "").strip()
     endpoint = str(cfg.reranker_endpoint_url or "").strip()
+    reranker: LogitCascadeReranker | None = None
 
     if endpoint:
         try:
@@ -271,22 +378,18 @@ def build_configured_reranker(
                     api_key=cfg.reranker_api_key,
                     timeout_s=float(cfg.reranker_timeout_seconds),
                 )
-            return (
-                LogitCascadeReranker(
-                    stage1_scorers=[s1],
-                    stage2_scorer=s2,
-                    stage2_top_k=cfg.reranker_stage2_top_n,
-                    preserve_tail_after_k=preserve_tail_after_k,
-                ),
-                warnings,
+            reranker = LogitCascadeReranker(
+                stage1_scorers=[s1],
+                stage2_scorer=s2,
+                stage2_top_k=cfg.reranker_stage2_top_n,
+                preserve_tail_after_k=preserve_tail_after_k,
             )
         except Exception as exc:
             msg = f"reranker_unavailable:{type(exc).__name__}:{exc}"
             logger.warning("Configured whole-doc reranker endpoint failed init: %s", msg)
             warnings.append(msg)
             return None, warnings
-
-    if provider in {"mlx", "mlx-cascade"} and "qwen3-reranker" in model_id.lower():
+    elif provider in {"mlx", "mlx-cascade"} and "qwen3-reranker" in model_id.lower():
         try:
             s1_mlx = MLXQwenRerankBackend(
                 model_id=model_id,
@@ -300,29 +403,32 @@ def build_configured_reranker(
                     model_id=cfg.reranker_stage2_model_id,
                     max_length=cfg.reranker_stage2_max_length,
                 )
-            return (
-                LogitCascadeReranker(
-                    stage1_scorers=[s1_mlx],
-                    stage2_scorer=s2_mlx,
-                    stage2_top_k=cfg.reranker_stage2_top_n,
-                    preserve_tail_after_k=preserve_tail_after_k,
-                ),
-                warnings,
+            reranker = LogitCascadeReranker(
+                stage1_scorers=[s1_mlx],
+                stage2_scorer=s2_mlx,
+                stage2_top_k=cfg.reranker_stage2_top_n,
+                preserve_tail_after_k=preserve_tail_after_k,
             )
         except Exception as exc:
             msg = f"reranker_unavailable:{type(exc).__name__}:{exc}"
             logger.warning("Configured MLX whole-doc reranker failed init: %s", msg)
             warnings.append(msg)
             return None, warnings
-
-    if provider in {"vllm", "tei", "mlx", "mlx-cascade"}:
+    elif provider in {"vllm", "tei", "mlx", "mlx-cascade"}:
         msg = f"reranker_unavailable:provider_{provider}_missing_endpoint_or_model"
         logger.warning("Configured whole-doc reranker unavailable: %s", msg)
         warnings.append(msg)
         return None, warnings
+    else:
+        warnings.append("reranker_not_configured_using_rrf")
+        return None, warnings
 
-    warnings.append("reranker_not_configured_using_rrf")
-    return None, warnings
+    with _RERANKER_CACHE_LOCK:
+        _RERANKER_CACHE[cache_key] = (reranker, tuple(warnings))
+        _RERANKER_CACHE.move_to_end(cache_key)
+        while len(_RERANKER_CACHE) > _RERANKER_CACHE_MAX:
+            _RERANKER_CACHE.popitem(last=False)
+    return reranker, list(warnings)
 
 
 def _effective_whole_doc_ids_for_federated(
@@ -344,6 +450,7 @@ class LiveWholeDocService:
         config: PipelineConfig | None = None,
         domains_dir: Path | None = None,
         embed_fn_factory: Any | None = None,
+        online_probe_ttl_s: float = 5.0,
     ) -> None:
         self._pool = rls_pool
         self._settings = settings or ScoutSettings()
@@ -352,6 +459,98 @@ class LiveWholeDocService:
             Path(domains_dir) if domains_dir is not None else self._settings.domains_dir
         )
         self._embed_fn_factory = embed_fn_factory
+        self._reranker_lock = threading.Lock()
+        self._cached_reranker_key: tuple[Any, ...] | None = None
+        self._cached_reranker: LogitCascadeReranker | None = None
+        self._cached_reranker_warnings: list[str] = []
+        self._online_probe_ttl_s = max(0.0, float(online_probe_ttl_s))
+        self._online_probe_lock = threading.Lock()
+        self._online_probe_cache: dict[int, tuple[type[Any], Any, float]] = {}
+
+    def _resolve_default_reranker(
+        self, *, preserve_tail_after_k: int = 25
+    ) -> tuple[LogitCascadeReranker | None, list[str]]:
+        key = (
+            *_reranker_settings_key(self._settings, preserve_tail_after_k),
+            id(build_configured_reranker),
+        )
+        with self._reranker_lock:
+            if self._cached_reranker_key == key and (
+                self._cached_reranker is not None or self._cached_reranker_warnings
+            ):
+                return self._cached_reranker, list(self._cached_reranker_warnings)
+        rr, warns = build_configured_reranker(
+            self._settings, preserve_tail_after_k=preserve_tail_after_k
+        )
+        if rr is not None or warns == ["reranker_not_configured_using_rrf"]:
+            with self._reranker_lock:
+                self._cached_reranker_key = key
+                self._cached_reranker = rr
+                self._cached_reranker_warnings = list(warns)
+        return rr, list(warns)
+
+    def _invalidate_llm_probe(self, llm_backend: Any) -> None:
+        if llm_backend is None:
+            return
+        with self._online_probe_lock:
+            self._online_probe_cache.pop(id(llm_backend), None)
+
+    @staticmethod
+    def _abstain_diag(
+        *,
+        trace_id: str,
+        domain_id: str,
+        reason: str,
+        failure_check: str,
+        multi_doc_mode: bool | None = None,
+        confs: list[StageConfidence] | None = None,
+        traces: list[StageExecutionTrace] | None = None,
+    ) -> InsufficientContextDiagnostic:
+        return InsufficientContextDiagnostic(
+            trace_id=trace_id,
+            domain_id=domain_id,
+            reason=reason,
+            is_abstention=True,
+            failure_check=failure_check,
+            paid_tokens_spent=0,
+            multi_doc_mode=multi_doc_mode,
+            stage_confidences=confs or [],
+            stage_traces=traces or [],
+        )
+
+    def _is_llm_online(self, llm_backend: Any) -> bool:
+        if llm_backend is None or bool(getattr(llm_backend, "offline_mode", False)):
+            return False
+        if bool(getattr(llm_backend, "use_live_mlx", False)):
+            return True
+        is_online_fn = getattr(llm_backend, "is_online", None)
+        if not callable(is_online_fn):
+            return callable(getattr(llm_backend, "complete", None)) or callable(
+                getattr(llm_backend, "generate", None)
+            )
+        backend_id = id(llm_backend)
+        backend_type = type(llm_backend)
+        model_id = getattr(llm_backend, "model_id", None)
+        now = time.monotonic()
+        with self._online_probe_lock:
+            cached = self._online_probe_cache.get(backend_id)
+            if (
+                cached is not None
+                and self._online_probe_ttl_s > 0.0
+                and cached[0] is backend_type
+                and cached[1] == model_id
+                and (now - cached[2]) < self._online_probe_ttl_s
+            ):
+                return True
+        ok = bool(is_online_fn())
+        with self._online_probe_lock:
+            if ok and self._online_probe_ttl_s > 0.0:
+                if len(self._online_probe_cache) >= 16:
+                    self._online_probe_cache.clear()
+                self._online_probe_cache[backend_id] = (backend_type, model_id, time.monotonic())
+            else:
+                self._online_probe_cache.pop(backend_id, None)
+        return ok
 
     def _effective_config(self, domain_id: str) -> PipelineConfig:
         if self._cfg is not None:
@@ -440,7 +639,7 @@ class LiveWholeDocService:
         if bm_dir is not None:
             try:
                 allowed_ids = fetch_allowed_doc_ids(self._pool, principal, domain_id)
-                bm_ch = BM25sLexicalChannel(index_dir=bm_dir, require_acl_filter=True)
+                bm_ch = get_cached_bm25s_channel(bm_dir, require_acl_filter=True)
                 bm_ids = bm_ch.search(
                     query,
                     tenant_id=tid_str,
@@ -493,8 +692,8 @@ class LiveWholeDocService:
         t2 = time.perf_counter()
         active_reranker = reranker
         if active_reranker is None and pool_ids:
-            active_reranker, rerank_warnings = build_configured_reranker(
-                self._settings, preserve_tail_after_k=25
+            active_reranker, rerank_warnings = self._resolve_default_reranker(
+                preserve_tail_after_k=25
             )
             warnings.extend(rerank_warnings)
         if active_reranker is not None and pool_ids:
@@ -565,40 +764,131 @@ class LiveWholeDocService:
         llm_backend: Any | None = None,
         top_k: int = 15,
         reranker: LogitCascadeReranker | None = None,
+        stage_callback: Callable[[int, str, str, float | None], None] | None = None,
+        token_callback: Callable[[str], None] | None = None,
     ) -> tuple[
         ImplementationContextPack | InsufficientContextDiagnostic,
         WholeDocRetrievalResponse,
     ]:
         """Runs full whole-doc retrieval, fail-closed synthesis, and verified citation pack."""
+        t_s1 = time.perf_counter()
+        _emit_stage(
+            stage_callback,
+            1,
+            "in_progress",
+            f"Authorizing '{domain_id}' under PG17 FORCE RLS.",
+            None,
+        )
+        scopes_clean = [str(s).strip() for s in principal.allowed_scopes if str(s).strip()]
+        s1_ms = round((time.perf_counter() - t_s1) * 1000.0, 2)
+        s1_detail = (
+            f"Authorized '{domain_id}' under PostgreSQL 17 RLS ({len(scopes_clean)} scopes)."
+        )
+        s1_conf, s1_trace = _stage_telemetry(
+            stage=1,
+            stage_name="Stage 1: Auth, Guardrail & Query Plan",
+            status="completed",
+            elapsed_ms=s1_ms,
+            summary=s1_detail,
+            score=1.0 if scopes_clean else 0.0,
+            signals={"rls_scopes_count": len(scopes_clean)},
+            domain_id=domain_id,
+            principal=principal,
+            scopes=scopes_clean,
+        )
+        _emit_stage(stage_callback, 1, "completed", s1_detail, s1_ms)
+
+        t_s2 = time.perf_counter()
+        _emit_stage(
+            stage_callback,
+            2,
+            "in_progress",
+            f"Running whole-doc hybrid retrieval for '{domain_id}'.",
+            None,
+        )
         ret = self.retrieve(
             query, principal=principal, domain_id=domain_id, top_k=top_k, reranker=reranker
         )
+        s2_ms = round((time.perf_counter() - t_s2) * 1000.0, 2)
+
         if not ret.hydrated.documents:
-            diag = InsufficientContextDiagnostic(
+            s2_fail = "Zero visible documents matched query under current RLS scopes."
+            _emit_stage(stage_callback, 2, "completed", s2_fail, s2_ms)
+            _emit_stage(stage_callback, 3, "failed", "Skipped synthesis: no visible evidence.", 0.0)
+            _emit_stage(stage_callback, 4, "failed", "$0 abstention (NO_VISIBLE_EVIDENCE).", 0.0)
+            s2_conf, s2_trace = _stage_telemetry(
+                stage=2,
+                stage_name="Stage 2: Whole-Doc Hybrid Retrieval",
+                status="completed",
+                elapsed_ms=s2_ms,
+                summary=s2_fail,
+                score=0.0,
+                signals={"channels": ",".join(ret.channels_used), "docs_retrieved": 0},
+                domain_id=domain_id,
+                chunks_fed=0,
+                local_tokens_read=0,
+            )
+            return self._abstain_diag(
                 trace_id=trace_id,
                 domain_id=domain_id,
                 reason="No visible whole documents matched the query under current RLS scopes.",
-                is_abstention=True,
                 failure_check="NO_VISIBLE_EVIDENCE",
-                paid_tokens_spent=0,
-                stage_confidences=[
-                    StageConfidence.from_score(
-                        stage=2,
-                        stage_name="Stage 2: Whole-Doc Hybrid Retrieval",
-                        score=0.0,
-                        signals={"channels": ",".join(ret.channels_used), "docs_retrieved": 0},
-                        summary="Zero visible documents matched query.",
-                    )
-                ],
-            )
-            return diag, ret
+                confs=[s1_conf, s2_conf],
+                traces=[s1_trace, s2_trace],
+            ), ret
 
-        if llm_backend is None or (
-            hasattr(llm_backend, "is_online") and not bool(llm_backend.is_online())
-        ):
+        s2_detail = (
+            f"Retrieved {len(ret.hydrated.documents)} doc(s) via "
+            f"[{', '.join(ret.channels_used)}] (route={ret.hydrated.route})."
+        )
+        s2_conf, s2_trace = _stage_telemetry(
+            stage=2,
+            stage_name="Stage 2: Whole-Doc Hybrid Retrieval",
+            status="completed",
+            elapsed_ms=s2_ms,
+            summary=s2_detail,
+            score=1.0,
+            signals={
+                "channels": ",".join(ret.channels_used),
+                "docs_retrieved": len(ret.hydrated.documents),
+                "route": ret.hydrated.route,
+            },
+            domain_id=domain_id,
+            chunks_fed=len(ret.hydrated.documents),
+            local_tokens_read=ret.hydrated.raw_doc_tokens,
+        )
+        _emit_stage(stage_callback, 2, "completed", s2_detail, s2_ms)
+
+        t_s3 = time.perf_counter()
+        _emit_stage(
+            stage_callback,
+            3,
+            "in_progress",
+            f"Synthesizing grounded brief across {len(ret.hydrated.documents)} whole doc(s).",
+            None,
+        )
+        model_id = str(getattr(llm_backend, "model_id", "") or "local-open-weights")
+        if not self._is_llm_online(llm_backend):
+            s3_ms = round((time.perf_counter() - t_s3) * 1000.0, 2)
+            off_msg = "Local synthesis LLM offline; abstained without fabricating."
+            _emit_stage(stage_callback, 3, "failed", off_msg, s3_ms)
+            _emit_stage(stage_callback, 4, "failed", "$0 abstention (MODEL_UNAVAILABLE).", 0.0)
             hint_docs: list[MissingItemRecord | str] = [
                 f"whole_doc:{d.doc_id}" for d in ret.hydrated.documents[:5]
             ]
+            s3_conf, s3_trace = _stage_telemetry(
+                stage=3,
+                stage_name="Stage 3: Local Synthesis",
+                status="failed",
+                elapsed_ms=s3_ms,
+                summary=off_msg,
+                score=0.0,
+                signals={"llm_online": False},
+                model_id=model_id,
+                chunks_fed=len(ret.hydrated.documents),
+                local_tokens_read=ret.hydrated.raw_doc_tokens,
+                sufficiency_verdict="insufficient",
+            )
             diag = InsufficientContextDiagnostic(
                 trace_id=trace_id,
                 domain_id=domain_id,
@@ -615,55 +905,61 @@ class LiveWholeDocService:
                 missing_items=hint_docs,
                 partial_candidate_files=[d.doc_id for d in ret.hydrated.documents[:5]],
                 multi_doc_mode=ret.hydrated.is_multidoc,
-                stage_confidences=[
-                    StageConfidence.from_score(
-                        stage=2,
-                        stage_name="Stage 2: Whole-Doc Hybrid Retrieval",
-                        score=1.0,
-                        signals={
-                            "channels": ",".join(ret.channels_used),
-                            "docs_retrieved": len(ret.hydrated.documents),
-                            "route": ret.hydrated.route,
-                        },
-                        summary=(
-                            f"Retrieved {len(ret.hydrated.documents)} docs ({ret.hydrated.route})."
-                        ),
-                    ),
-                    StageConfidence.from_score(
-                        stage=3,
-                        stage_name="Stage 3: Local Synthesis",
-                        score=0.0,
-                        signals={"llm_online": False},
-                        summary="Local synthesis LLM offline; abstained without fabricating.",
-                    ),
-                ],
+                stage_confidences=[s1_conf, s2_conf, s3_conf],
+                stage_traces=[s1_trace, s2_trace, s3_trace],
             )
             return diag, ret
 
-        # Execute live synthesis against the token-routed P5.7c prompt.
+        streamed_live_tokens = 0
         try:
-            if hasattr(llm_backend, "complete"):
-                raw_out = llm_backend.complete(
+            stream_fn = getattr(llm_backend, "stream_complete", None)
+            if token_callback is not None and callable(stream_fn):
+                stream_filter = AnswerStreamFilter()
+
+                def _on_raw_token(piece: str) -> None:
+                    nonlocal streamed_live_tokens
+                    vis = stream_filter.feed(piece)
+                    if vis:
+                        streamed_live_tokens += 1
+                        token_callback(vis)
+
+                raw_out = str(
+                    stream_fn(
+                        ret.hydrated.user_prompt,
+                        system_instruction=ret.hydrated.system_prompt,
+                        max_tokens=2048,
+                        temperature=0.0,
+                        on_token=_on_raw_token,
+                    )
+                    or ""
+                )
+                if tail := stream_filter.flush():
+                    streamed_live_tokens += 1
+                    token_callback(tail)
+            else:
+                raw_out = invoke_llm_complete(
+                    llm_backend,
                     ret.hydrated.user_prompt,
                     system_instruction=ret.hydrated.system_prompt,
                     max_tokens=2048,
                     temperature=0.0,
-                )
-            else:
-                raw_out = llm_backend.generate(
-                    ret.hydrated.system_prompt,
-                    ret.hydrated.user_prompt,
+                    domain_id=domain_id,
+                    principal=principal,
                 )
         except Exception as exc:
-            diag = InsufficientContextDiagnostic(
+            self._invalidate_llm_probe(llm_backend)
+            s3_ms = round((time.perf_counter() - t_s3) * 1000.0, 2)
+            err_reason = f"Local synthesis LLM failed closed ({type(exc).__name__}): {exc}"
+            _emit_stage(stage_callback, 3, "failed", err_reason, s3_ms)
+            _emit_stage(stage_callback, 4, "failed", "$0 abstention (MODEL_UNAVAILABLE).", 0.0)
+            return self._abstain_diag(
                 trace_id=trace_id,
                 domain_id=domain_id,
-                reason=f"Local synthesis LLM failed closed ({type(exc).__name__}): {exc}",
-                is_abstention=True,
+                reason=err_reason,
                 failure_check="MODEL_UNAVAILABLE",
-                paid_tokens_spent=0,
-            )
-            return diag, ret
+                confs=[s1_conf, s2_conf],
+                traces=[s1_trace, s2_trace],
+            ), ret
 
         try:
             valid_ids = frozenset(ret.hydrated.alias_map.values())
@@ -673,29 +969,37 @@ class LiveWholeDocService:
                 valid_ids,
             )
         except ValueError as exc:
-            diag = InsufficientContextDiagnostic(
+            s3_ms = round((time.perf_counter() - t_s3) * 1000.0, 2)
+            err_reason = (
+                f"Whole-doc synthesis output failed schema validation ({exc}); failed closed."
+            )
+            _emit_stage(stage_callback, 3, "failed", err_reason, s3_ms)
+            _emit_stage(stage_callback, 4, "failed", "$0 abstention (EMPTY_SYNTHESIS).", 0.0)
+            return self._abstain_diag(
                 trace_id=trace_id,
                 domain_id=domain_id,
-                reason=(
-                    f"Whole-doc synthesis output failed schema validation ({exc}); failed closed."
-                ),
-                is_abstention=True,
+                reason=err_reason,
                 failure_check="EMPTY_SYNTHESIS",
-                paid_tokens_spent=0,
                 multi_doc_mode=ret.hydrated.is_multidoc,
-            )
-            return diag, ret
+                confs=[s1_conf, s2_conf],
+                traces=[s1_trace, s2_trace],
+            ), ret
         if parsed.get("abstained"):
-            diag = InsufficientContextDiagnostic(
+            s3_ms = round((time.perf_counter() - t_s3) * 1000.0, 2)
+            abs_reason = str(
+                parsed.get("answer") or "Model abstained due to insufficient evidence."
+            )
+            _emit_stage(stage_callback, 3, "failed", abs_reason, s3_ms)
+            _emit_stage(stage_callback, 4, "failed", "$0 abstention (INSUFFICIENT_EVIDENCE).", 0.0)
+            return self._abstain_diag(
                 trace_id=trace_id,
                 domain_id=domain_id,
-                reason=str(parsed.get("answer") or "Model abstained due to insufficient evidence."),
-                is_abstention=True,
+                reason=abs_reason,
                 failure_check="INSUFFICIENT_EVIDENCE",
-                paid_tokens_spent=0,
                 multi_doc_mode=ret.hydrated.is_multidoc,
-            )
-            return diag, ret
+                confs=[s1_conf, s2_conf],
+                traces=[s1_trace, s2_trace],
+            ), ret
 
         docs_by_id = {d.doc_id: d for d in ret.hydrated.documents}
         cited_doc_ids = [
@@ -736,31 +1040,71 @@ class LiveWholeDocService:
             )
 
         if not citations:
-            diag = InsufficientContextDiagnostic(
+            s3_ms = round((time.perf_counter() - t_s3) * 1000.0, 2)
+            cit_reason = (
+                "Whole-doc synthesis produced zero verbatim-verified citations; failed closed."
+            )
+            _emit_stage(stage_callback, 3, "failed", cit_reason, s3_ms)
+            _emit_stage(
+                stage_callback, 4, "failed", "$0 abstention (CITATION_VERIFICATION_FAILED).", 0.0
+            )
+            return self._abstain_diag(
                 trace_id=trace_id,
                 domain_id=domain_id,
-                reason=(
-                    "Whole-doc synthesis produced zero verbatim-verified citations; failed closed."
-                ),
-                is_abstention=True,
+                reason=cit_reason,
                 failure_check="CITATION_VERIFICATION_FAILED",
-                paid_tokens_spent=0,
                 multi_doc_mode=ret.hydrated.is_multidoc,
-            )
-            return diag, ret
+                confs=[s1_conf, s2_conf],
+                traces=[s1_trace, s2_trace],
+            ), ret
 
         answer_text = str(parsed.get("answer") or "").strip()
         if not answer_text:
-            diag = InsufficientContextDiagnostic(
+            s3_ms = round((time.perf_counter() - t_s3) * 1000.0, 2)
+            empty_reason = "Whole-doc synthesis returned an empty answer; failed closed."
+            _emit_stage(stage_callback, 3, "failed", empty_reason, s3_ms)
+            _emit_stage(stage_callback, 4, "failed", "$0 abstention (EMPTY_SYNTHESIS).", 0.0)
+            return self._abstain_diag(
                 trace_id=trace_id,
                 domain_id=domain_id,
-                reason="Whole-doc synthesis returned an empty answer; failed closed.",
-                is_abstention=True,
+                reason=empty_reason,
                 failure_check="EMPTY_SYNTHESIS",
-                paid_tokens_spent=0,
-            )
-            return diag, ret
+                confs=[s1_conf, s2_conf],
+                traces=[s1_trace, s2_trace],
+            ), ret
 
+        if token_callback is not None and streamed_live_tokens == 0:
+            for chunk in re.findall(r"\S+\s*", answer_text):
+                token_callback(chunk)
+
+        s3_ms = round((time.perf_counter() - t_s3) * 1000.0, 2)
+        s3_detail = (
+            f"Synthesized grounded brief with {len(citations)} verbatim-verified "
+            "citation(s) ($0 paid tokens)."
+        )
+        s3_conf, s3_trace = _stage_telemetry(
+            stage=3,
+            stage_name="Stage 3: Local Synthesis & Citation Grounding",
+            status="completed",
+            elapsed_ms=s3_ms,
+            summary=s3_detail,
+            score=1.0,
+            signals={"citations": len(citations), "model_id": model_id},
+            model_id=model_id,
+            chunks_fed=len(ret.hydrated.documents),
+            local_tokens_read=ret.hydrated.raw_doc_tokens,
+            sufficiency_verdict="sufficient",
+        )
+        _emit_stage(stage_callback, 3, "completed", s3_detail, s3_ms)
+
+        t_s4 = time.perf_counter()
+        _emit_stage(
+            stage_callback,
+            4,
+            "in_progress",
+            f"Verifying citations and packing '{domain_id}' context.",
+            None,
+        )
         brief = DomainKnowledgeBrief(
             brief_title=f"Whole-Doc Brief — {domain_id}",
             domain_id=domain_id,
@@ -795,6 +1139,23 @@ class LiveWholeDocService:
                 "check_3_whole_doc_hybrid": True,
             },
         )
+        s4_ms = round((time.perf_counter() - t_s4) * 1000.0, 2)
+        s4_detail = (
+            f"Verified citations and RLS scope isolation for '{domain_id}'; "
+            f"packed {pack_tokens:,} token(s)."
+        )
+        s4_conf, s4_trace = _stage_telemetry(
+            stage=4,
+            stage_name="Stage 4: Pre-Flight Sufficiency Gate",
+            status="completed",
+            elapsed_ms=s4_ms,
+            summary=s4_detail,
+            score=1.0,
+            signals={"pack_tokens": pack_tokens, "citations": len(citations)},
+            domain_id=domain_id,
+            sufficiency_verdict="sufficient",
+        )
+        _emit_stage(stage_callback, 4, "completed", s4_detail, s4_ms)
         pack = ImplementationContextPack(
             trace_id=trace_id,
             domain_id=domain_id,
@@ -816,6 +1177,8 @@ class LiveWholeDocService:
             pack_token_count=pack_tokens,
             multi_doc_mode=ret.hydrated.is_multidoc,
             synthesis_mode="live_base_gemma4_json",
+            stage_confidences=[s1_conf, s2_conf, s3_conf, s4_conf],
+            stage_traces=[s1_trace, s2_trace, s3_trace, s4_trace],
         )
         return pack, ret
 

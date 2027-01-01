@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -81,6 +82,46 @@ _CLIENT_LAST_RETRIEVED_CHUNKS: ContextVar[
 _CLIENT_LAST_DOC_SCORES: ContextVar[tuple[weakref.ReferenceType[Any], dict[str, float]] | None] = (
     ContextVar("context_scout_client_last_doc_scores", default=None)
 )
+
+
+def _is_pg_registry_active(registry: Any, repo: Any = None) -> bool:
+    if not getattr(registry, "_enable_pg", False):
+        return False
+    if getattr(registry, "_connection_manager", None) is not None:
+        return True
+    return repo is not None and (
+        getattr(repo, "connection_manager", None) is not None
+        or type(repo).__name__ == "PostgresRLSRepository"
+    )
+
+
+def get_domain_manifest_for_principal(
+    registry: Any,
+    domain_id: str,
+    principal: PrincipalContext | None = None,
+    *,
+    repo: Any = None,
+) -> DomainPackManifest:
+    """Fetches a DomainPackManifest under principal RLS; only falls back in non-PG memory tests."""
+    get_fn = registry.get
+    try:
+        get_params = inspect.signature(get_fn).parameters
+        accepts_principal = "principal" in get_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in get_params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_principal = False
+    if principal is not None and accepts_principal:
+        try:
+            manifest: DomainPackManifest = get_fn(domain_id, principal=principal)
+            return manifest
+        except (KeyError, FileNotFoundError):
+            if _is_pg_registry_active(registry, repo):
+                raise
+            fallback_manifest: DomainPackManifest = get_fn(domain_id)
+            return fallback_manifest
+    plain_manifest: DomainPackManifest = get_fn(domain_id)
+    return plain_manifest
 
 
 class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
@@ -206,11 +247,18 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
     def _last_doc_scores(self, value: dict[str, float]) -> None:
         _CLIENT_LAST_DOC_SCORES.set((weakref.ref(self), dict(value)))
 
-    def _get_domain_manifest(self, domain_id: str | None) -> DomainPackManifest | None:
+    def _get_domain_manifest(
+        self,
+        domain_id: str | None,
+        *,
+        principal: PrincipalContext | None = None,
+    ) -> DomainPackManifest | None:
         if not domain_id:
             return None
         if self._domain_registry is not None:
-            reg_manifest = self._domain_registry.get(domain_id)
+            reg_manifest = get_domain_manifest_for_principal(
+                self._domain_registry, domain_id, principal=principal
+            )
             if reg_manifest is not None:
                 return reg_manifest
         if self._manifest_cache is None:
@@ -234,7 +282,7 @@ class LocalGemmaClient(CodePointerFallbackMixin, DocBriefSynthesizerMixin):
         runtime_backend: Literal["any", "mlx_lm", "vllm"] = "any",
     ) -> tuple[str, str | None, bool, AdapterRouteDecision]:
         """Resolve (base_model_id, adapter_path_or_none, uses_lora, decision) under OWASP ASI06."""
-        manifest = self._get_domain_manifest(domain_id)
+        manifest = self._get_domain_manifest(domain_id, principal=principal)
         decision = self.adapter_router.route(
             domain_id,
             principal,

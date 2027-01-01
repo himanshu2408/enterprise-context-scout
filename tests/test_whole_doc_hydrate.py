@@ -151,3 +151,111 @@ def test_token_routed_context_packing_single_compact_and_heavy_54k() -> None:
     )
     assert packed_tokens <= P57C_DOC_TOKEN_BUDGET + 50  # small marker allowance
     assert ctx_heavy.system_prompt == P57C_HEAVY_SYSTEM_PROMPT
+
+
+def test_parse_synthesis_response_strips_closed_and_unclosed_think_blocks_fail_closed() -> None:
+    """Regression: <think> blocks must NEVER leak <answer> tags into parsed output."""
+    import pytest
+
+    from context_scout.whole_doc.packing import parse_synthesis_response
+
+    alias_map = {"D1": "dsid_safe"}
+    valid_ids = {"dsid_safe"}
+
+    # 1. Closed </think> followed by text WITHOUT <answer> must fail closed (never leak)
+    closed_leak = (
+        "<think>fake reasoning <answer>leak [D1]</answer></think> real text without answer"
+    )
+    with pytest.raises(ValueError, match="Missing <answer>"):
+        parse_synthesis_response(closed_leak, alias_map, valid_ids)
+
+    # 2. Unclosed <think> (truncated generation) must strip to EOF and fail closed
+    unclosed_leak = "<think>truncated reasoning <answer>leak [D1]</answer>"
+    with pytest.raises(ValueError, match="Missing <answer>"):
+        parse_synthesis_response(unclosed_leak, alias_map, valid_ids)
+
+    # 3. Closed </think> followed by real <answer> uses ONLY post-</think> content
+    valid_after_think = (
+        "<think>draft <answer>wrong [D1]</answer></think>\n"
+        "<evidence>- [D1] exact quote</evidence>\n"
+        "<answer>Verified answer [D1].</answer>\n"
+        "<cited>D1</cited>\n"
+        "<abstained>false</abstained>"
+    )
+    parsed = parse_synthesis_response(valid_after_think, alias_map, valid_ids)
+    assert parsed["answer"] == "Verified answer [dsid_safe]."
+    assert "wrong" not in parsed["answer"]
+    assert parsed["cited_doc_ids"] == ["dsid_safe"]
+
+
+def test_parse_synthesis_response_nested_and_whitespace_think_blocks_fail_closed() -> None:
+    """Regression (PR-2 Gate 2): nested unclosed <think> and whitespace <think > must not leak."""
+    import pytest
+
+    from context_scout.whole_doc.packing import parse_synthesis_response
+
+    alias_map = {"D1": "dsid_safe", "D2": "dsid_other"}
+    valid_ids = {"dsid_safe", "dsid_other"}
+
+    # 1. Unclosed outer <think> wrapping a closed inner <think>...</think> must fail closed
+    nested_unclosed_outer = (
+        "<think>outer <think>inner</think> STILL_IN_OUTER "
+        "<answer>leak [D1]</answer><cited>D1</cited>"
+    )
+    with pytest.raises(ValueError, match="Missing <answer>"):
+        parse_synthesis_response(nested_unclosed_outer, alias_map, valid_ids)
+
+    # 2. Whitespace inside <think > / </think > or <think\n> must still strip <think> blocks
+    ws_think = (
+        "<think >reasoning <answer>leak [D1]</answer></think >\n"
+        "<evidence>- [D2] exact quote</evidence>\n"
+        "<answer>Real answer [D2].</answer>\n"
+        "<cited>D2</cited>"
+    )
+    parsed_ws = parse_synthesis_response(ws_think, alias_map, valid_ids)
+    assert parsed_ws["answer"] == "Real answer [dsid_other]."
+    assert parsed_ws["cited_doc_ids"] == ["dsid_other"]
+
+
+def test_answer_stream_filter_nested_and_whitespace_think_blocks_do_not_leak() -> None:
+    """Regression (PR-2 Gate 2): AnswerStreamFilter must track <think> nesting & whitespace tags."""
+    from context_scout.whole_doc.packing import AnswerStreamFilter
+
+    # 1. Nested closed <think> must NOT exit think state on inner </think>
+    flt_nested = AnswerStreamFilter()
+    nested_payload = (
+        "<think>outer <think>inner</think> mid <answer>leak</answer></think><answer>real</answer>"
+    )
+    out_nested = "".join(flt_nested.feed(ch) for ch in nested_payload) + flt_nested.flush()
+    assert out_nested == "real"
+
+    # 2. Nested unclosed outer <think> must emit nothing
+    flt_unclosed = AnswerStreamFilter()
+    unclosed_payload = "<think>outer <think>inner</think> mid <answer>leak</answer>"
+    out_unclosed = flt_unclosed.feed(unclosed_payload) + flt_unclosed.flush()
+    assert out_unclosed == ""
+
+    # 3. Whitespace <think > / </think > must be stripped rather than leaking <answer>
+    flt_ws = AnswerStreamFilter()
+    ws_payload = "<think >draft <answer>leak</answer></think ><answer>real</answer>"
+    out_ws = flt_ws.feed(ws_payload) + flt_ws.flush()
+    assert out_ws == "real"
+
+
+def test_think_tag_regexes_linear_time_no_redos() -> None:
+    """Regression (PR-2 Gate 2): unclosed `<think` + spaces must not trigger O(n^2) ReDoS."""
+    import time
+
+    import pytest
+
+    from context_scout.whole_doc.packing import AnswerStreamFilter, parse_synthesis_response
+
+    adversarial = "<think" + " " * 20_000
+    t0 = time.perf_counter()
+    flt = AnswerStreamFilter()
+    assert flt.feed(adversarial) == ""
+    assert flt.flush() == ""
+    with pytest.raises(ValueError, match="Missing <answer>"):
+        parse_synthesis_response(adversarial, {"D1": "dsid_1"}, {"dsid_1"})
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25, f"Quadratic ReDoS in <think> regexes: {elapsed:.3f}s for 20k spaces"

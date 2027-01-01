@@ -23,13 +23,23 @@ from context_scout.agents.preflight_gate import (
     BoundGraphRepository,
     sync_custom_domain_corpus_if_needed,
 )
-from context_scout.ast_engine.deterministic_slicer import DeterministicSlicer
+from context_scout.ast_engine.deterministic_slicer import (
+    DeterministicSlicer,
+    QuoteVerificationError,
+)
 from context_scout.config import ScoutSettings, get_storage_backend
 from context_scout.db.repositories import InMemoryRLSRepository, PostgresRLSRepository
 from context_scout.mcp_servers.common import (
     MAX_PAYLOAD_ITEMS,
     bound_payload_dict,
     create_stateless_mcp_http_app,
+)
+from context_scout.mcp_servers.whole_doc_helpers import (
+    escape_sql_like as _escape_sql_like,
+)
+from context_scout.mcp_servers.whole_doc_helpers import (
+    has_active_doc_chunks,
+    verify_whole_doc_citation,
 )
 from context_scout.schemas.contracts import DocCitationSpan
 from context_scout.security.rbac import (
@@ -155,6 +165,10 @@ def create_doc_corpus_mcp_server(
 
             if is_pg_repo:
                 sync_custom_domain_corpus_if_needed(domain_id, require_manifest=True)
+                if not has_active_doc_chunks(effective_repo, principal, domain_id):
+                    return bound_payload_dict(
+                        {"domain_id": domain_id, "query": query, "count": 0, "hits": []}
+                    )
 
             if hasattr(bound_repo, "search_hybrid_rrf_doc_chunks"):
                 chunks, cal_hits = bound_repo.search_hybrid_rrf_doc_chunks(
@@ -236,6 +250,21 @@ def create_doc_corpus_mcp_server(
             if is_pg_repo:
                 sync_custom_domain_corpus_if_needed(domain_id, require_manifest=True)
 
+            # Check whole_documents FIRST under FORCE RLS (NFKC >= 0.98) so --no-chunks
+            # domains never trigger wasted dense embedding queries on empty doc_chunks.
+            conn_mgr = getattr(effective_repo, "connection_manager", None)
+            if conn_mgr is not None:
+                wd_verif = verify_whole_doc_citation(
+                    conn_mgr,
+                    principal,
+                    domain_id,
+                    chunk_id,
+                    verbatim_quote,
+                    slicer,
+                )
+                if wd_verif is not None:
+                    return bound_payload_dict(wd_verif)
+
             target_chunk = None
             if hasattr(bound_repo, "get_doc_chunks_by_ids"):
                 direct = [
@@ -245,7 +274,7 @@ def create_doc_corpus_mcp_server(
                 ]
                 if direct:
                     target_chunk = direct[0]
-            if target_chunk is None:
+            if target_chunk is None and has_active_doc_chunks(effective_repo, principal, domain_id):
                 visible_chunks = [
                     c
                     for c in bound_repo.search_visible_doc_chunks(
@@ -262,20 +291,6 @@ def create_doc_corpus_mcp_server(
                     None,
                 )
             if target_chunk is None:
-                # Auditor guardrail: Whole-doc fallback runs strictly under caller's FORCE RLS.
-                conn_mgr = getattr(effective_repo, "connection_manager", None)
-                if conn_mgr is not None:
-                    from context_scout.whole_doc.live_service import verify_whole_doc_quote
-
-                    return bound_payload_dict(
-                        verify_whole_doc_quote(
-                            conn_mgr,
-                            principal,
-                            domain_id,
-                            chunk_id,
-                            verbatim_quote,
-                        )
-                    )
                 return bound_payload_dict(
                     {
                         "domain_id": domain_id,
@@ -283,7 +298,23 @@ def create_doc_corpus_mcp_server(
                         "verified": False,
                         "is_valid": False,
                         "overlap_ratio": 0.0,
+                        "token_overlap_ratio": 0.0,
                         "reason": f"Chunk '{chunk_id}' not found or not visible to principal.",
+                    }
+                )
+
+            if not verbatim_quote or not verbatim_quote.strip():
+                return bound_payload_dict(
+                    {
+                        "domain_id": domain_id,
+                        "chunk_id": str(target_chunk.chunk_id),
+                        "doc_id": target_chunk.doc_id,
+                        "doc_title": target_chunk.doc_title,
+                        "verified": False,
+                        "is_valid": False,
+                        "matched_source_segment": "",
+                        "token_overlap_ratio": 0.0,
+                        "reason": "Verbatim quote cannot be empty.",
                     }
                 )
 
@@ -295,7 +326,22 @@ def create_doc_corpus_mcp_server(
                 section_heading=target_chunk.section_heading,
                 verbatim_quote=verbatim_quote,
             )
-            verif = slicer.verify_doc_citation(cit, target_chunk.verbatim_content)
+            try:
+                verif = slicer.verify_doc_citation(cit, target_chunk.verbatim_content)
+            except QuoteVerificationError as exc:
+                return bound_payload_dict(
+                    {
+                        "domain_id": domain_id,
+                        "chunk_id": str(target_chunk.chunk_id),
+                        "doc_id": target_chunk.doc_id,
+                        "doc_title": target_chunk.doc_title,
+                        "verified": False,
+                        "is_valid": False,
+                        "matched_source_segment": "",
+                        "token_overlap_ratio": 0.0,
+                        "reason": str(exc),
+                    }
+                )
             return bound_payload_dict(
                 {
                     "domain_id": domain_id,
@@ -338,14 +384,16 @@ def create_doc_corpus_mcp_server(
             if conn_mgr is not None:
                 from context_scout.whole_doc.channels import fetch_whole_docs_by_ids
 
+                escaped_doc_id = _escape_sql_like(doc_id)
                 with conn_mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as (
                     conn
                 ):
                     whole_doc_rows = conn.execute(
                         "SELECT doc_id FROM whole_documents "
-                        "WHERE domain_id = %s AND (doc_id = %s OR doc_title ILIKE %s) "
+                        "WHERE domain_id = %s "
+                        "AND (doc_id = %s OR doc_title ILIKE %s ESCAPE '\\') "
                         "LIMIT %s;",
-                        (domain_id, doc_id, f"%{doc_id}%", MAX_PAYLOAD_ITEMS),
+                        (domain_id, doc_id, f"%{escaped_doc_id}%", MAX_PAYLOAD_ITEMS),
                     ).fetchall()
                 whole_doc_ids = [str(r[0]) for r in whole_doc_rows if r and r[0]]
                 if whole_doc_ids:
@@ -390,6 +438,11 @@ def create_doc_corpus_mcp_server(
                                 "items": whole_doc_items,
                             }
                         )
+
+            if not has_active_doc_chunks(effective_repo, principal, domain_id):
+                return bound_payload_dict(
+                    {"domain_id": domain_id, "doc_id": doc_id, "count": 0, "items": []}
+                )
 
             visible_chunks = [
                 c

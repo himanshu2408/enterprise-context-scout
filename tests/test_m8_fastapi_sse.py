@@ -1102,3 +1102,205 @@ def test_client_fixture_isolates_and_cleans_execution_telemetry(
     finally:
         _cleanup_principal_telemetry(target_uid)
         _cleanup_principal_telemetry(canary_uid)
+
+
+def test_dead_resolve_federated_doc_chunks_removed() -> None:
+    """Dead legacy _resolve_federated_doc_chunks helper is removed from scout.py."""
+    from context_scout.api.routes import scout as scout_routes
+
+    assert not hasattr(scout_routes, "_resolve_federated_doc_chunks")
+
+
+@pytest.mark.postgres
+def test_scout_sse_whole_doc_emits_timestamps_traces_confidences_token_deltas_and_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SSE emits ISO-8601 timestamps, Stages 1-4 traces/confidences, token_delta & session save."""
+    import hashlib
+    from datetime import datetime
+
+    from context_scout.agents.domain_registry import DomainRegistry
+    from context_scout.agents.session_compactor import ScoutSessionManager
+    from context_scout.api.dependencies import (
+        get_domain_registry,
+        get_local_gemma_client,
+        get_principal_context,
+    )
+    from context_scout.api.main import create_app
+    from context_scout.db.repositories import PostgresRLSRepository
+    from context_scout.db.session import PoolRole, RLSConnectionManager
+    from context_scout.mcp_servers.common import PostgresScoutGraphAdapter
+    from context_scout.schemas.contracts import AuthorityRules, DomainPackManifest, PrincipalContext
+
+    settings = ScoutSettings()
+    tenant_id = uuid.uuid4()
+    domain_id = f"sse_wd_{uuid.uuid4().hex[:8]}"
+    session_id = f"sess_sse_{uuid.uuid4().hex[:10]}"
+    scopes = ["public_docs"]
+    quote = "PostgreSQL 17 enforces kernel-level tenant isolation via FORCE ROW LEVEL SECURITY."
+
+    ing_principal = PrincipalContext(
+        user_id="test_sse_wd_seeder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=[*scopes, "system:connector_ingest"],
+        tenant_id=tenant_id,
+    )
+    query_principal = PrincipalContext(
+        user_id=f"test_sse_wd_user_{uuid.uuid4().hex[:8]}",
+        role=RoleType.DOMAIN_RESEARCHER,
+        allowed_scopes=scopes,
+        tenant_id=tenant_id,
+    )
+
+    class _StreamingWholeDocLLM:
+        offline_mode = False
+        use_live_mlx = False
+        endpoint_url = "http://127.0.0.1:8000/v1"
+        model_id = "google/gemma-4-26B-A4B-it"
+        adapter_pool = None
+        adapter_router = None
+        gpu_quota_manager = None
+
+        def is_online(self) -> bool:
+            return True
+
+        def complete(
+            self,
+            prompt: str,
+            domain_id: str | None = None,
+            system_instruction: str | None = None,
+            max_tokens: int = 1024,
+        ) -> str:
+            _ = (prompt, domain_id, system_instruction, max_tokens)
+            return (
+                f"<evidence>- [D1] {quote}</evidence>\n"
+                "<answer>Kernel isolation uses FORCE RLS [D1].</answer>\n"
+                "<cited>D1</cited>\n"
+                "<abstained>false</abstained>"
+            )
+
+    monkeypatch.setenv("SCOUT_STORAGE_BACKEND", "postgres")
+    ing_mgr = RLSConnectionManager(
+        settings.db_app_url, use_pool=False, pool_role=PoolRole.INGESTION
+    )
+    query_mgr = RLSConnectionManager(settings.db_app_url, use_pool=False, pool_role=PoolRole.QUERY)
+    pg_repo = PostgresRLSRepository()
+
+    try:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            pg_repo.upsert_domain_pack(
+                conn,
+                DomainPackManifest(
+                    domain_id=domain_id,
+                    display_name="SSE Whole Doc Test",
+                    base_model_id="google/gemma-4-26B-A4B-it",
+                    lora_adapter_id=f"gemma4_26b_{domain_id}",
+                    lora_adapter_path=f"domains/{domain_id}/adapters/gemma4_26b_{domain_id}",
+                    lora_enabled=False,
+                    default_scopes=scopes,
+                    modalities=["document"],
+                    authority_rules=AuthorityRules(primary_truth_source="document"),
+                    mcp_read_tools_allowed=[
+                        "doc_corpus_mcp:search_hybrid_rrf",
+                        "doc_corpus_mcp:verify_citation_quote",
+                    ],
+                    output_contract="ImplementationContextPack",
+                    description="SSE whole-doc test domain",
+                ),
+            )
+            content = f"# Isolation\n\n{quote}\n"
+            conn.execute(
+                """
+                INSERT INTO whole_documents (
+                    tenant_id, domain_id, doc_id, source_type, doc_title, date_hint,
+                    content, merged_row_count, content_sha256, doc_len_tokens, allowed_scopes
+                ) VALUES (%s, %s, %s, 'enterprise_doc', %s, '2026-06-01', %s, 1, %s, %s, %s);
+                """,
+                (
+                    tenant_id,
+                    domain_id,
+                    "doc_isolation",
+                    "Isolation Spec",
+                    content,
+                    hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                    len(content.split()),
+                    scopes,
+                ),
+            )
+
+        adapter = PostgresScoutGraphAdapter(query_mgr, settings)
+        reg = DomainRegistry(Path("domains"), connection_manager=query_mgr)
+        reg.load_all(principal=query_principal)
+
+        test_app = create_app()
+        test_app.dependency_overrides[get_repository] = lambda: adapter
+        test_app.dependency_overrides[get_principal_context] = lambda: query_principal
+        test_app.dependency_overrides[get_local_gemma_client] = lambda: _StreamingWholeDocLLM()
+        test_app.dependency_overrides[get_domain_registry] = lambda: reg
+
+        with (
+            TestClient(test_app) as tc,
+            tc.stream(
+                "POST",
+                "/api/v1/scout/stream",
+                json={
+                    "query": "How does PostgreSQL 17 enforce tenant isolation?",
+                    "domain_id": domain_id,
+                    "session_id": session_id,
+                    "speed_tier": "fast",
+                },
+            ) as resp,
+        ):
+            assert resp.status_code == 200
+            raw = resp.read().decode("utf-8")
+
+        parsed_events: list[tuple[str, dict[str, Any]]] = []
+        cur_ev: str | None = None
+        for line in raw.splitlines():
+            if line.startswith("event: "):
+                cur_ev = line[len("event: ") :].strip()
+            elif line.startswith("data: ") and cur_ev:
+                parsed_events.append((cur_ev, json.loads(line[len("data: ") :])))
+                cur_ev = None
+
+        stage_updates = [data for ev, data in parsed_events if ev == "stage_update"]
+        token_deltas = [data for ev, data in parsed_events if ev == "token_delta"]
+        assert len(stage_updates) >= 4
+        for su in stage_updates:
+            assert su.get("timestamp"), "All stage_update events must include ISO-8601 timestamp"
+            datetime.fromisoformat(str(su["timestamp"]))
+
+        stages_by_num = {int(su["stage"]): su for su in stage_updates}
+        for st_num in (1, 2, 3, 4):
+            assert st_num in stages_by_num, f"Missing stage_update for Stage {st_num}"
+            assert stages_by_num[st_num].get("stage_trace") is not None, (
+                f"Stage {st_num} stage_update missing StageExecutionTrace"
+            )
+            assert stages_by_num[st_num].get("confidence") is not None, (
+                f"Stage {st_num} stage_update missing StageConfidence"
+            )
+
+        assert token_deltas, "Expected token_delta streaming events during Stage 3 synthesis"
+
+        preflight = ScoutSessionManager().preflight_session(
+            adapter,
+            query_principal,
+            session_id=session_id,
+            domain_id=domain_id,
+            user_prompt="Tell me more about it",
+            visible_files=[],
+        )
+        assert preflight.session_hit is True
+        assert preflight.prior_session is not None
+        assert preflight.prior_session.turn_count >= 1
+    finally:
+        with ing_mgr.scoped_transaction(ing_principal, enable_hnsw_iterative_scan=False) as conn:
+            conn.execute("DELETE FROM scout_sessions WHERE session_id = %s;", (session_id,))
+            conn.execute("DELETE FROM whole_documents WHERE domain_id = %s;", (domain_id,))
+            conn.execute("DELETE FROM domain_packs WHERE domain_id = %s;", (domain_id,))
+            conn.execute(
+                "DELETE FROM execution_telemetry WHERE principal_id = %s;",
+                (query_principal.user_id,),
+            )
+        ing_mgr.close()
+        query_mgr.close()

@@ -386,6 +386,9 @@ export async function executeScoutQuery(
   if (request.branch_id !== undefined) {
     bodyPayload.branch_id = request.branch_id;
   }
+  if (request.speed_tier !== undefined) {
+    bodyPayload.speed_tier = request.speed_tier;
+  }
 
   let res: Response;
   try {

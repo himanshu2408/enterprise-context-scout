@@ -454,7 +454,9 @@ def test_stage_confidences_and_sse_stream_wire_contract() -> None:
 def test_remediation_batch_regressions() -> None:
     """Covers #26 fixes: 64K budget, T05/T10 facets, slop cleanup, T12b abstention, federated."""
     from context_scout.agents.intent_router import evaluate_facet_grounding
-    from context_scout.api.routes.scout import _resolve_federated_doc_chunks
+    from context_scout.agents.scout_workflow import FederatedScoutCoordinator
+    from context_scout.agents.workflow_pkg.federated_probing import pool_federated_whole_docs
+    from context_scout.api.routes.evidence_router import route_evidence_query
     from context_scout.plugins.domains.data_engineering import (
         clean_brief_title,
         clean_display_text,
@@ -553,12 +555,83 @@ def test_remediation_batch_regressions() -> None:
     assert t12b.stage_confidences[3].confidence_score == 0.0
     assert t12b.stage_confidences[3].confidence_band == "low"
 
-    # 7. _resolve_federated_doc_chunks searches with query_text
-    fed_chunks = _resolve_federated_doc_chunks(
-        repo, principal, source_filter="all", query_text="Iceberg snapshots"
+    # 7. pool_federated_whole_docs & route_evidence_query search with query_text
+    from context_scout.whole_doc.contracts import CandidateRef, HydratedContext, HydratedDocument
+    from context_scout.whole_doc.live_service import WholeDocRetrievalResponse
+
+    observed_queries: list[str] = []
+
+    class _QueryCapturingWholeDocSvc:
+        def retrieve(
+            self,
+            q: str,
+            *,
+            principal: PrincipalContext,
+            domain_id: str,
+            top_k: int = 15,
+            reranker: object = None,
+        ) -> WholeDocRetrievalResponse:
+            _ = (principal, top_k, reranker)
+            observed_queries.append(q)
+            hdoc = HydratedDocument(
+                doc_id="iceberg_only",
+                alias="D1",
+                rank=1,
+                source_type="enterprise_doc",
+                title="Apache Iceberg Architecture",
+                date_hint="2026-01-01",
+                content=(
+                    "Apache Iceberg tracks table snapshots atomically using manifest lists "
+                    "and metadata JSON files for isolation."
+                ),
+            )
+            return WholeDocRetrievalResponse(
+                domain_id=domain_id,
+                query=q,
+                hydrated=HydratedContext(
+                    question=q,
+                    route="single_15",
+                    is_multidoc=False,
+                    raw_doc_tokens=20,
+                    doc_token_budget=16_000,
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    documents=[hdoc],
+                    alias_map={"D1": "iceberg_only"},
+                ),
+                candidates=[
+                    CandidateRef(doc_id="iceberg_only", rank=1, source_type="enterprise_doc")
+                ],
+                channels_used=["pg_whole_doc_lexical"],
+            )
+
+    pooled_ret, _dom_lookup, _probes = pool_federated_whole_docs(
+        _QueryCapturingWholeDocSvc(),
+        query="Iceberg snapshots",
+        principal=principal,
+        whole_doc_domains=["data_engineering_scout"],
+        reranker=None,
     )
-    assert isinstance(fed_chunks, dict)
-    assert len(fed_chunks) >= 1
+    assert observed_queries == ["Iceberg snapshots"]
+    assert pooled_ret is not None
+    assert len(pooled_ret.hydrated.documents) >= 1
+
+    fed_res, _fed_meta = route_evidence_query(
+        repo=repo,
+        principal=principal,
+        domain_id="federated_all",
+        query="Iceberg snapshots",
+        trace_id="trace_ws1_fed_query",
+        source_filter="all",
+        local_client=LocalGemmaClient(offline_mode=True),
+        coordinator_factory=lambda: FederatedScoutCoordinator(
+            registry=_make_de_registry(),
+            repo=repo,
+            local_client=LocalGemmaClient(offline_mode=True),
+        ),
+    )
+    assert isinstance(fed_res, ImplementationContextPack)
+    assert len(fed_res.supporting_doc_citations) >= 1
 
 
 def test_paragraph_blocks_and_t03_acronym_strictness() -> None:
