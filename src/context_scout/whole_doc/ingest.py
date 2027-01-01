@@ -27,6 +27,7 @@ from context_scout.agents.preflight_pkg.constants_and_state import (
 )
 from context_scout.config import ScoutSettings
 from context_scout.db.migrations_runner import run_alembic_upgrade
+from context_scout.db.repos.pg_lexical_bm25 import purge_lexical_for_domain
 from context_scout.db.repositories import PostgresRLSRepository
 from context_scout.db.schema import DocChunkRecord, DomainSyncManifestRecord
 from context_scout.db.session import PoolRole, RLSConnectionManager
@@ -372,6 +373,7 @@ def ingest_whole_docs(
             if replace_domain:
                 conn.execute("DELETE FROM whole_documents WHERE domain_id = %s;", (clean_domain,))
                 if write_chunks:
+                    purge_lexical_for_domain(conn, clean_domain)
                     conn.execute("DELETE FROM doc_chunks WHERE domain_id = %s;", (clean_domain,))
 
             # Upsert whole documents into whole_documents (body_fts auto-synced by PG17 trigger).

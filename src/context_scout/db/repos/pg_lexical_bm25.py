@@ -508,13 +508,19 @@ def _apply_stats_delta_python_sig(
     chunk_ids: Sequence[UUID],
     *,
     sign: int,
+    include_all_rows: bool = False,
 ) -> None:
     """Applies exact scope-partitioned stats delta (+1/-1) without pgcrypto dependency."""
     if not chunk_ids or sign not in (-1, 1):
         return
     cids = list(dict.fromkeys(chunk_ids))
+    active_filter = (
+        ""
+        if (include_all_rows and sign < 0)
+        else ("AND NOT dcl.is_stale AND NOT dcl.is_low_signal AND dcl.authority_weight > 0.0")
+    )
     rows = conn.execute(
-        """
+        f"""
         SELECT dcl.tenant_id,
                dcl.domain_id,
                dcl.allowed_scopes,
@@ -532,9 +538,7 @@ def _apply_stats_delta_python_sig(
                ) AS terms
         FROM doc_chunk_lexical dcl
         WHERE dcl.chunk_id = ANY(%s::uuid[])
-          AND NOT dcl.is_stale
-          AND NOT dcl.is_low_signal
-          AND dcl.authority_weight > 0.0;
+          {active_filter};
         """,
         (cids,),
     ).fetchall()
@@ -945,6 +949,90 @@ def sync_lexical_scopes_for_doc_id(
     return max(cur.rowcount or 0, 0)
 
 
+def sync_lexical_stale_for_chunk_ids(
+    conn: Connection[tuple[object, ...]],
+    domain_id: str,
+    chunk_ids: Sequence[UUID],
+) -> int:
+    """Marks doc_chunk_lexical stale for chunk_ids and decrements BM25 stats."""
+    clean_cids = list(dict.fromkeys(chunk_ids))
+    if not clean_cids:
+        return 0
+    rows = conn.execute(
+        "SELECT chunk_id FROM doc_chunk_lexical "
+        "WHERE domain_id = %s AND chunk_id = ANY(%s::uuid[]) AND NOT is_stale;",
+        (domain_id, clean_cids),
+    ).fetchall()
+    cids = [UUID(str(r[0])) for r in rows]
+    if not cids:
+        return 0
+    _apply_stats_delta_python_sig(conn, cids, sign=-1)
+    cur = conn.execute(
+        "UPDATE doc_chunk_lexical SET is_stale = TRUE "
+        "WHERE domain_id = %s AND chunk_id = ANY(%s::uuid[]);",
+        (domain_id, cids),
+    )
+    return max(cur.rowcount or 0, 0)
+
+
+def purge_lexical_for_doc_ids(
+    conn: Connection[tuple[object, ...]],
+    domain_id: str,
+    doc_ids: Sequence[str] = (),
+    *,
+    version_str: str | None = None,
+    chunk_ids: Sequence[UUID] = (),
+) -> int:
+    """Decrements BM25 stats (incl. stale/low-signal) and deletes doc_chunk_lexical rows."""
+    clean_cids = list(dict.fromkeys(chunk_ids))
+    clean_dids = [d for d in dict.fromkeys(doc_ids) if d]
+    cids: list[UUID] = []
+    if clean_cids:
+        rows = conn.execute(
+            "SELECT chunk_id FROM doc_chunk_lexical "
+            "WHERE domain_id = %s AND chunk_id = ANY(%s::uuid[]);",
+            (domain_id, clean_cids),
+        ).fetchall()
+        cids = [UUID(str(r[0])) for r in rows]
+    elif clean_dids:
+        ver_sql = " AND version_str = %s" if version_str is not None else ""
+        params: tuple[Any, ...] = (
+            (domain_id, domain_id, clean_dids, version_str)
+            if version_str is not None
+            else (domain_id, domain_id, clean_dids)
+        )
+        rows = conn.execute(
+            f"""
+            SELECT chunk_id FROM doc_chunk_lexical
+            WHERE domain_id = %s AND chunk_id IN (
+                SELECT chunk_id FROM doc_chunks
+                WHERE domain_id = %s AND doc_id = ANY(%s::text[]){ver_sql}
+            );
+            """,
+            params,
+        ).fetchall()
+        cids = [UUID(str(r[0])) for r in rows]
+    if not cids:
+        return 0
+    _apply_stats_delta_python_sig(conn, cids, sign=-1, include_all_rows=True)
+    cur = conn.execute(
+        "DELETE FROM doc_chunk_lexical WHERE domain_id = %s AND chunk_id = ANY(%s::uuid[]);",
+        (domain_id, cids),
+    )
+    return max(cur.rowcount or 0, 0)
+
+
+def purge_lexical_for_domain(
+    conn: Connection[tuple[object, ...]],
+    domain_id: str,
+) -> int:
+    """Purges doc_chunk_lexical, doc_term_stats, and doc_corpus_stats for domain_id under RLS."""
+    cur = conn.execute("DELETE FROM doc_chunk_lexical WHERE domain_id = %s;", (domain_id,))
+    conn.execute("DELETE FROM doc_term_stats WHERE domain_id = %s;", (domain_id,))
+    conn.execute("DELETE FROM doc_corpus_stats WHERE domain_id = %s;", (domain_id,))
+    return max(cur.rowcount or 0, 0)
+
+
 def purge_lexical_for_doc_filter(
     conn: Connection[tuple[object, ...]],
     domain_id: str,
@@ -953,19 +1041,10 @@ def purge_lexical_for_doc_filter(
     wiki_doc_variants: Sequence[str] = (),
 ) -> int:
     """Decrements BM25 stats and deletes matching doc_chunk_lexical rows before DELETE."""
-    cids: list[UUID] = []
     if doc_id:
-        rows = conn.execute(
-            """
-            SELECT chunk_id FROM doc_chunk_lexical
-            WHERE domain_id = %s AND chunk_id IN (
-                SELECT chunk_id FROM doc_chunks WHERE domain_id = %s AND doc_id = %s
-            );
-            """,
-            (domain_id, domain_id, doc_id),
-        ).fetchall()
-        cids = [UUID(str(r[0])) for r in rows]
-    elif wiki_doc_variants and len(wiki_doc_variants) == 2:
+        return purge_lexical_for_doc_ids(conn, domain_id, [doc_id])
+    cids: list[UUID] = []
+    if wiki_doc_variants and len(wiki_doc_variants) == 2:
         repo_a, repo_b = wiki_doc_variants
         rows = conn.execute(
             """
@@ -993,7 +1072,7 @@ def purge_lexical_for_doc_filter(
 
     if not cids:
         return 0
-    _apply_stats_delta_python_sig(conn, cids, sign=-1)
+    _apply_stats_delta_python_sig(conn, cids, sign=-1, include_all_rows=True)
     cur = conn.execute(
         "DELETE FROM doc_chunk_lexical WHERE domain_id = %s AND chunk_id = ANY(%s::uuid[]);",
         (domain_id, cids),
@@ -1102,9 +1181,12 @@ __all__ = [
     "fetch_visible_corpus_term_stats",
     "is_pg_bm25_enabled",
     "purge_lexical_for_doc_filter",
+    "purge_lexical_for_doc_ids",
+    "purge_lexical_for_domain",
     "search_lexical_exact_bm25",
     "split_compound_word",
     "sync_lexical_for_chunks",
     "sync_lexical_scopes_for_doc_id",
+    "sync_lexical_stale_for_chunk_ids",
     "sync_lexical_stale_for_doc_ids",
 ]

@@ -881,8 +881,20 @@ class ConfluenceConnectorPlugin(SourceConnectorPlugin):
             if is_postgres:
                 repository.insert_confluence_page(conn, page_rec)
                 if not is_rollback:
+                    from context_scout.db.repos.pg_lexical_bm25 import (
+                        purge_lexical_for_doc_ids,
+                        sync_lexical_stale_for_chunk_ids,
+                    )
+
+                    staled_cids: list[UUID] = []
                     with conn.cursor() as cur:
                         if is_same_version:
+                            purge_lexical_for_doc_ids(
+                                conn,
+                                domain_id,
+                                [target_id],
+                                version_str=str(page.version_number),
+                            )
                             cur.execute(
                                 """
                                 DELETE FROM doc_chunks
@@ -903,7 +915,8 @@ class ConfluenceConnectorPlugin(SourceConnectorPlugin):
                                        THEN CAST(version_str AS integer) < %s
                                        ELSE FALSE
                                   END
-                              );
+                              )
+                            RETURNING chunk_id;
                             """,
                             (
                                 f"Superseded by page version {page.version_number}",
@@ -912,7 +925,14 @@ class ConfluenceConnectorPlugin(SourceConnectorPlugin):
                                 page.version_number,
                             ),
                         )
-                        stale_flagged += cur.rowcount or 0
+                        staled_rows = cur.fetchall() if hasattr(cur, "fetchall") else []
+                        if staled_rows:
+                            staled_cids = [UUID(str(r[0])) for r in staled_rows if r and r[0]]
+                            stale_flagged += len(staled_cids)
+                        else:
+                            stale_flagged += max(cur.rowcount or 0, 0)
+                    if staled_cids:
+                        sync_lexical_stale_for_chunk_ids(conn, domain_id, staled_cids)
             else:
                 if principal is not None:
                     repository.insert_confluence_page(principal, page_rec)

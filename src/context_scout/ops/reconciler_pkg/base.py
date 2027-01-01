@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -21,6 +22,8 @@ class _StateReconcilerBase:
     """Shared typed attributes for StateReconciler domain mixins."""
 
     _settings: ScoutSettings
+    _domains_dir: Path
+    _explicit_domains_dir: bool
     repository: PostgresRLSRepository | InMemoryRLSRepository
     connection_manager: RLSConnectionManager | None
     zoekt_clients: list[Any]

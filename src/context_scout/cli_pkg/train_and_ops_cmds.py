@@ -292,16 +292,21 @@ def cmd_purge_artifact(
     jira_issue_key: str | None = None,
     object_keys: Sequence[str] = (),
     allowed_scopes: Sequence[str] = ("public",),
+    include_derived_wiki: bool = True,
+    purge_domain: bool = False,
     repository: Any | None = None,
     connection_manager: Any | None = None,
     zoekt_index: Any | None = None,
     object_store: Any | None = None,
+    permission_cache: Any | None = None,
+    domains_dir: Path | None = None,
     settings: ScoutSettings | None = None,
 ) -> dict[str, Any]:
     """Execute <60s multi-store purge + zero-residue verification across PG17/Zoekt/Store."""
     from context_scout.db.session import PoolRole, RLSConnectionManager
     from context_scout.ops.artifact_purger import ArtifactPurgeCoordinator
     from context_scout.schemas.contracts import DEFAULT_TENANT_ID
+    from context_scout.security.permission_mirror import CachedPermissionMirrorService
     from context_scout.storage.object_store import get_artifact_object_store
 
     cfg = settings or _resolve_scout_settings()()
@@ -322,11 +327,18 @@ def cmd_purge_artifact(
                 pool_role=PoolRole.INGESTION,
             )
 
+    if permission_cache is None:
+        redis_url = (cfg.redis_url or "").strip() or None
+        permission_cache = CachedPermissionMirrorService(redis_url=redis_url)
+
     coordinator = ArtifactPurgeCoordinator(
         repository=repository,
         connection_manager=connection_manager,
         zoekt_index=zoekt_index,
         object_store=object_store or get_artifact_object_store(cfg),
+        permission_cache=permission_cache,
+        domains_dir=domains_dir or cfg.domains_dir,
+        settings=cfg,
     )
     report = coordinator.purge(
         principal,
@@ -339,6 +351,8 @@ def cmd_purge_artifact(
         confluence_page_id=confluence_page_id,
         jira_issue_key=jira_issue_key,
         object_keys=object_keys,
+        include_derived_wiki=include_derived_wiki,
+        purge_domain=purge_domain,
     )
     return report.to_dict()
 
@@ -358,12 +372,14 @@ def cmd_reconcile_state(
     task_queue: Any | None = None,
     embedder: Any | None = None,
     permission_cache: Any | None = None,
+    domains_dir: Path | None = None,
     settings: ScoutSettings | None = None,
 ) -> dict[str, Any]:
     """Reconcile PG17 state, Zoekt shards, GCS/S3 manifests, embeddings, & LoRA watermarks."""
     from context_scout.db.session import PoolRole, RLSConnectionManager
     from context_scout.ops.state_reconciler import StateReconciler
     from context_scout.schemas.contracts import DEFAULT_TENANT_ID
+    from context_scout.security.permission_mirror import CachedPermissionMirrorService
     from context_scout.storage.object_store import get_artifact_object_store
 
     cfg = settings or _resolve_scout_settings()()
@@ -384,6 +400,10 @@ def cmd_reconcile_state(
                 pool_role=PoolRole.INGESTION,
             )
 
+    if permission_cache is None:
+        redis_url = (cfg.redis_url or "").strip() or None
+        permission_cache = CachedPermissionMirrorService(redis_url=redis_url)
+
     reconciler = StateReconciler(
         repository=repository,
         connection_manager=connection_manager,
@@ -394,6 +414,7 @@ def cmd_reconcile_state(
         task_queue=task_queue,
         embedder=embedder,
         permission_cache=permission_cache,
+        domains_dir=domains_dir,
         settings=cfg,
         prune_orphan_objects=prune_orphan_objects,
     )

@@ -9,12 +9,14 @@ import re
 import textwrap
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from context_scout.agents.claim_verifier import ClaimVerifier
 from context_scout.agents.gemini_executor import (
     BudgetExceededError,
     GeminiImplementationExecutor,
@@ -31,8 +33,13 @@ from context_scout.api.schemas import (
     HandoffPreviewRequest,
     HandoffPreviewResponse,
 )
+from context_scout.ast_engine.deterministic_slicer import (
+    DeterministicSlicer,
+    QuoteVerificationError,
+)
 from context_scout.config import ModelGovernancePolicy
 from context_scout.schemas.contracts import (
+    DocCitationSpan,
     ImplementationContextPack,
     ModificationIntent,
     PrincipalContext,
@@ -40,6 +47,7 @@ from context_scout.schemas.contracts import (
     VerbatimCodeSlice,
 )
 from context_scout.security.audit_chain import get_audit_chain_service
+from context_scout.security.rbac import scoped_db_session
 from context_scout.telemetry.cost_governance import PaidComputeCostEstimator
 
 logger = logging.getLogger(__name__)
@@ -86,11 +94,17 @@ def _synthesize_in_memory_pack_diff(pack: ImplementationContextPack) -> str:
     if target_slice is None:
         doc_rel = "CONTEXT_BRIEF.md"
         for cit in pack.supporting_doc_citations:
-            if ":" in cit.source_uri:
-                cand = cit.source_uri.split(":")[-1].strip()
-                if cand:
+            uri = cit.source_uri.strip()
+            if not uri or uri.startswith(("doc://", "http://", "https://")):
+                continue
+            if ":" in uri:
+                cand = uri.split(":", 1)[-1].strip()
+                if cand and not cand.startswith("//"):
                     doc_rel = _sanitize_relative_path(cand)
                     break
+            else:
+                doc_rel = _sanitize_relative_path(uri)
+                break
         brief_title = (
             pack.domain_knowledge_brief.brief_title
             if pack.domain_knowledge_brief is not None
@@ -298,6 +312,257 @@ def _verify_diff_structure_in_memory(
     )
 
 
+def _scopes_intersect(record_scopes: Sequence[str], principal_scopes: Sequence[str]) -> bool:
+    return bool(
+        record_scopes and principal_scopes and set(record_scopes).intersection(principal_scopes)
+    )
+
+
+def _collect_citation_sources_for_principal(
+    repo: Any,
+    principal: PrincipalContext,
+    domain_id: str,
+    cit: DocCitationSpan,
+) -> dict[str, str]:
+    """Fetches authoritative doc_chunks / whole_documents content strictly under caller RLS."""
+    sources: dict[str, str] = {}
+    conn_mgr = getattr(repo, "connection_manager", None)
+    if conn_mgr is not None:
+        with scoped_db_session(conn_mgr, principal) as conn:
+            try:
+                chunk_uuid: str | None = str(uuid.UUID(str(cit.chunk_id)))
+            except ValueError:
+                chunk_uuid = None
+            if chunk_uuid is not None:
+                if domain_id == "federated_all":
+                    rows = conn.execute(
+                        "SELECT chunk_id::text, verbatim_content FROM doc_chunks "
+                        "WHERE chunk_id = %s::uuid AND doc_id = %s AND NOT is_stale;",
+                        (chunk_uuid, cit.doc_id),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT chunk_id::text, verbatim_content FROM doc_chunks "
+                        "WHERE domain_id = %s AND chunk_id = %s::uuid "
+                        "AND doc_id = %s AND NOT is_stale;",
+                        (domain_id, chunk_uuid, cit.doc_id),
+                    ).fetchall()
+                for r in rows:
+                    if r[1]:
+                        sources[f"doc_chunk:{r[0]}"] = str(r[1])
+
+            if domain_id == "federated_all":
+                doc_rows = conn.execute(
+                    "SELECT chunk_id::text, verbatim_content FROM doc_chunks "
+                    "WHERE doc_id = %s AND NOT is_stale LIMIT 50;",
+                    (cit.doc_id,),
+                ).fetchall()
+                whole_rows = conn.execute(
+                    "SELECT doc_id, content FROM whole_documents WHERE doc_id = %s LIMIT 10;",
+                    (cit.doc_id,),
+                ).fetchall()
+            else:
+                doc_rows = conn.execute(
+                    "SELECT chunk_id::text, verbatim_content FROM doc_chunks "
+                    "WHERE domain_id = %s AND doc_id = %s AND NOT is_stale LIMIT 50;",
+                    (domain_id, cit.doc_id),
+                ).fetchall()
+                whole_rows = conn.execute(
+                    "SELECT doc_id, content FROM whole_documents "
+                    "WHERE domain_id = %s AND doc_id = %s LIMIT 10;",
+                    (domain_id, cit.doc_id),
+                ).fetchall()
+            for r in doc_rows:
+                if r[1]:
+                    sources.setdefault(f"doc_chunk:{r[0]}", str(r[1]))
+            for r in whole_rows:
+                if r[1]:
+                    sources[f"whole_doc:{r[0]}"] = str(r[1])
+        return sources
+
+    if hasattr(repo, "_docs"):
+        for d in repo._docs.values():
+            if (
+                d.tenant_id == principal.tenant_id
+                and (domain_id == "federated_all" or d.domain_id == domain_id)
+                and not d.is_stale
+                and d.doc_id == cit.doc_id
+                and (str(d.chunk_id) == cit.chunk_id or cit.doc_id == d.doc_id)
+                and _scopes_intersect(d.allowed_scopes, principal.allowed_scopes)
+                and d.verbatim_content
+            ):
+                sources[f"doc_chunk:{d.chunk_id}"] = d.verbatim_content
+    elif hasattr(repo, "get_doc_chunks_by_ids") and domain_id != "federated_all":
+        try:
+            cid_uuid = uuid.UUID(str(cit.chunk_id))
+            for d in repo.get_doc_chunks_by_ids(principal, domain_id, [cid_uuid]):
+                if d.doc_id == cit.doc_id and d.verbatim_content:
+                    sources[f"doc_chunk:{d.chunk_id}"] = d.verbatim_content
+        except ValueError:
+            pass
+    if not sources and hasattr(repo, "list_visible_doc_chunks") and domain_id != "federated_all":
+        for d in repo.list_visible_doc_chunks(principal, domain_id):
+            if d.doc_id == cit.doc_id and d.verbatim_content:
+                sources[f"doc_chunk:{d.chunk_id}"] = d.verbatim_content
+
+    for attr_name in ("_whole_docs", "_whole_documents"):
+        whole_store = getattr(repo, attr_name, None)
+        if not isinstance(whole_store, Mapping):
+            continue
+        for wd in whole_store.values():
+            is_map = isinstance(wd, Mapping)
+            wd_tid = wd.get("tenant_id") if is_map else getattr(wd, "tenant_id", None)
+            wd_dom = wd.get("domain_id", "") if is_map else getattr(wd, "domain_id", "")
+            wd_did = wd.get("doc_id", "") if is_map else getattr(wd, "doc_id", "")
+            wd_scopes = (
+                wd.get("allowed_scopes", ()) if is_map else getattr(wd, "allowed_scopes", ())
+            )
+            wd_content = wd.get("content", "") if is_map else getattr(wd, "content", "")
+            if (
+                wd_tid == principal.tenant_id
+                and (domain_id == "federated_all" or wd_dom == domain_id)
+                and wd_did == cit.doc_id
+                and _scopes_intersect(list(wd_scopes), principal.allowed_scopes)
+                and wd_content
+            ):
+                sources[f"whole_doc:{wd_did}"] = str(wd_content)
+    return sources
+
+
+def _verify_pack_evidence_server_side(
+    pack: ImplementationContextPack,
+    principal: PrincipalContext,
+    repo: Any,
+    audit: Any,
+) -> None:
+    """Enforces OWASP ASI09 server-side verification for code slices and doc citations."""
+    for sl in pack.code_slices:
+        raw_path = sl.file_path.strip()
+        if (
+            not raw_path
+            or raw_path.startswith("/")
+            or "\\" in raw_path
+            or "\x00" in raw_path
+            or any(part in {".", ".."} for part in PurePosixPath(raw_path).parts)
+        ):
+            audit.record_event(
+                principal=principal,
+                domain_id=pack.domain_id,
+                event_type="handoff.preview",
+                severity="WARNING",
+                resource_uri="/api/v1/handoff/preview",
+                outcome="deny",
+                payload={"reason": "unsafe_slice_path", "trace_id": pack.trace_id},
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Handoff preview rejected (OWASP ASI09): unsafe code slice file_path.",
+            )
+        stripped_lines = _strip_numbered_slice_lines(sl.verbatim_code_with_lines)
+        if not any(ln.strip() for ln in stripped_lines):
+            audit.record_event(
+                principal=principal,
+                domain_id=pack.domain_id,
+                event_type="handoff.preview",
+                severity="WARNING",
+                resource_uri="/api/v1/handoff/preview",
+                outcome="deny",
+                payload={"reason": "empty_code_slice", "trace_id": pack.trace_id},
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Handoff preview rejected (OWASP ASI09): code_slices cannot be empty.",
+            )
+
+    if any(v is False for v in pack.preflight_report.check_results.values()):
+        audit.record_event(
+            principal=principal,
+            domain_id=pack.domain_id,
+            event_type="handoff.preview",
+            severity="WARNING",
+            resource_uri="/api/v1/handoff/preview",
+            outcome="deny",
+            payload={"reason": "preflight_check_failed", "trace_id": pack.trace_id},
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Handoff preview rejected (OWASP ASI09): preflight check_results failed.",
+        )
+
+    citations_to_verify: list[DocCitationSpan] = list(pack.supporting_doc_citations)
+    if pack.domain_knowledge_brief is not None:
+        seen = {(c.chunk_id, c.doc_id, c.verbatim_quote) for c in citations_to_verify}
+        for b_cit in pack.domain_knowledge_brief.verified_citations:
+            key = (b_cit.chunk_id, b_cit.doc_id, b_cit.verbatim_quote)
+            if key not in seen:
+                citations_to_verify.append(b_cit)
+                seen.add(key)
+
+    if not citations_to_verify:
+        return
+
+    claim_verifier = ClaimVerifier()
+    slicer = DeterministicSlicer()
+    for cit in citations_to_verify:
+        sources = _collect_citation_sources_for_principal(repo, principal, pack.domain_id, cit)
+        if not sources:
+            audit.record_event(
+                principal=principal,
+                domain_id=pack.domain_id,
+                event_type="handoff.preview",
+                severity="WARNING",
+                resource_uri="/api/v1/handoff/preview",
+                outcome="deny",
+                payload={
+                    "reason": "citation_unauthorized_or_missing",
+                    "doc_id": cit.doc_id,
+                    "trace_id": pack.trace_id,
+                },
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Handoff preview rejected (OWASP ASI09): citation '{cit.doc_id}' "
+                    "(chunk_id='{}') is missing, stale, or unauthorized under principal "
+                    "RLS scopes."
+                ).format(cit.chunk_id),
+            )
+
+        rec = claim_verifier.verify_single_claim(cit.verbatim_quote, sources)
+        verified = rec.is_verified
+        if not verified and not rec.is_homoglyph_attack:
+            for src_text in sources.values():
+                try:
+                    if slicer.verify_doc_citation(cit, src_text, min_overlap_ratio=1.0).is_valid:
+                        verified = True
+                        break
+                except QuoteVerificationError:
+                    continue
+        if not verified:
+            audit.record_event(
+                principal=principal,
+                domain_id=pack.domain_id,
+                event_type="handoff.preview",
+                severity="WARNING",
+                resource_uri="/api/v1/handoff/preview",
+                outcome="deny",
+                payload={
+                    "reason": "citation_quote_unverified",
+                    "doc_id": cit.doc_id,
+                    "failure_code": rec.failure_code.value,
+                    "trace_id": pack.trace_id,
+                },
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Handoff preview rejected (OWASP ASI09): verbatim quote verification failed "
+                    f"for doc_id='{cit.doc_id}' ({rec.failure_code.value}: "
+                    f"{rec.failure_reason or 'mismatch'})."
+                ),
+            )
+
+
 @router.post("/handoff/preview", response_model=HandoffPreviewResponse)
 def preview_handoff(
     request: HandoffPreviewRequest,
@@ -349,10 +614,11 @@ def preview_handoff(
             status_code=400,
             detail="Handoff preview rejected: preflight_report.passed must be true (ASI09).",
         )
-    if (
-        request.pack.supporting_doc_citations
-        and not request.pack.preflight_report.citations_verified_100_pct
-    ):
+    has_doc_citations = bool(request.pack.supporting_doc_citations) or bool(
+        request.pack.domain_knowledge_brief is not None
+        and request.pack.domain_knowledge_brief.verified_citations
+    )
+    if has_doc_citations and not request.pack.preflight_report.citations_verified_100_pct:
         audit.record_event(
             principal=principal,
             domain_id=request.pack.domain_id,
@@ -369,6 +635,7 @@ def preview_handoff(
                 "citations_verified_100_pct=true (ASI09)."
             ),
         )
+    _verify_pack_evidence_server_side(request.pack, principal, repo, audit)
 
     try:
         validated_model = ModelGovernancePolicy.default().validate_model_id(request.model_id)

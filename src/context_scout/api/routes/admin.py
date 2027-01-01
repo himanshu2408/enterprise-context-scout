@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
@@ -30,9 +31,26 @@ from context_scout.security.audit_chain import (
     AuditChainVerificationReport,
     get_audit_chain_service,
 )
+from context_scout.security.permission_mirror import CachedPermissionMirrorService
+from context_scout.storage.object_store import get_artifact_object_store
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 logger = logging.getLogger(__name__)
+
+_ADMIN_PERM_CACHE_LOCK = threading.Lock()
+_ADMIN_PERM_CACHE: CachedPermissionMirrorService | None = None
+_ADMIN_PERM_CACHE_REDIS_URL: str | None = None
+
+
+def _get_admin_permission_cache(settings: ScoutSettings) -> CachedPermissionMirrorService:
+    global _ADMIN_PERM_CACHE, _ADMIN_PERM_CACHE_REDIS_URL
+    redis_url = (settings.redis_url or "").strip() or None
+    with _ADMIN_PERM_CACHE_LOCK:
+        if _ADMIN_PERM_CACHE is not None and redis_url == _ADMIN_PERM_CACHE_REDIS_URL:
+            return _ADMIN_PERM_CACHE
+        _ADMIN_PERM_CACHE = CachedPermissionMirrorService(redis_url=redis_url)
+        _ADMIN_PERM_CACHE_REDIS_URL = redis_url
+        return _ADMIN_PERM_CACHE
 
 
 class AdminPurgeRequest(BaseModel):
@@ -49,6 +67,7 @@ class AdminPurgeRequest(BaseModel):
     jira_issue_key: str | None = None
     object_keys: list[str] = Field(default_factory=list)
     include_derived_wiki: bool = True
+    purge_domain: bool = False
 
     @field_validator(
         "domain_id",
@@ -94,6 +113,7 @@ class AdminPurgeResponse(BaseModel):
     sla_seconds: float
     sla_met: bool
     warnings: list[str] = Field(default_factory=list)
+    whole_doc_bm25s_action: str = "none"
 
 
 def _require_compliance_or_purge_rbac(
@@ -126,9 +146,17 @@ def get_admin_purge_coordinator(
     repo: Annotated[Any, Depends(get_repository)],
 ) -> ArtifactPurgeCoordinator:
     """Builds an RLS-scoped ArtifactPurgeCoordinator (never uses db_admin_url)."""
-    if isinstance(repo, InMemoryRLSRepository):
-        return ArtifactPurgeCoordinator(repository=repo)
     settings = getattr(repo, "settings", None) or ScoutSettings()
+    object_store = get_artifact_object_store(settings)
+    permission_cache = _get_admin_permission_cache(settings)
+    if isinstance(repo, InMemoryRLSRepository):
+        return ArtifactPurgeCoordinator(
+            repository=repo,
+            object_store=object_store,
+            permission_cache=permission_cache,
+            domains_dir=settings.domains_dir,
+            settings=settings,
+        )
     ingestion_mgr = get_ingestion_pool(settings)
     zoekt_client: Any = None
     zoekt_ep = (settings.zoekt_endpoint or "").strip()
@@ -145,6 +173,10 @@ def get_admin_purge_coordinator(
         repository=PostgresRLSRepository(),
         connection_manager=ingestion_mgr,
         zoekt_index=zoekt_client,
+        object_store=object_store,
+        permission_cache=permission_cache,
+        domains_dir=settings.domains_dir,
+        settings=settings,
     )
 
 
@@ -194,6 +226,7 @@ def purge_artifacts(
             jira_issue_key=request.jira_issue_key,
             object_keys=request.object_keys,
             include_derived_wiki=request.include_derived_wiki,
+            purge_domain=request.purge_domain,
         )
     except PermissionError as exc:
         raise HTTPException(

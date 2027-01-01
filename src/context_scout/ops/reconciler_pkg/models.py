@@ -57,6 +57,20 @@ class AdapterWatermarkDrift:
 
 
 @dataclass(frozen=True)
+class WholeDocAndLexicalDrift:
+    """Summary of whole_documents, doc graph, lexical stats, and whole_doc_bm25s reconciliation."""
+
+    whole_docs_mirrored: int = 0
+    whole_docs_pruned: int = 0
+    whole_docs_acl_synced: int = 0
+    doc_graph_orphans_deleted: int = 0
+    doc_graph_acls_synced: int = 0
+    lexical_rows_repaired: int = 0
+    lexical_stats_rebuilt: bool = False
+    bm25s_action: str = "none"
+
+
+@dataclass(frozen=True)
 class StateReconciliationReport:
     """Structured audit report produced by StateReconciler.reconcile()."""
 
@@ -77,6 +91,9 @@ class StateReconciliationReport:
     permission_cache_invalidated: bool
     elapsed_seconds: float
     warnings: list[str] = field(default_factory=list)
+    whole_doc_lexical_drift: WholeDocAndLexicalDrift = field(
+        default_factory=WholeDocAndLexicalDrift
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

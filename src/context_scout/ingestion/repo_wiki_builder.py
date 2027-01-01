@@ -520,6 +520,13 @@ class RepoWikiBuilder:
         ver_str = chunks[0].version_str
 
         if is_pg:
+            from context_scout.db.repos.pg_lexical_bm25 import (
+                purge_lexical_for_doc_ids,
+                sync_lexical_stale_for_chunk_ids,
+            )
+
+            purge_lexical_for_doc_ids(conn, domain_id, doc_ids, version_str=ver_str)
+            staled_cids: list[UUID] = []
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -536,10 +543,15 @@ class RepoWikiBuilder:
                     WHERE domain_id = %s
                       AND doc_id = ANY(%s)
                       AND version_str <> %s
-                      AND NOT is_stale;
+                      AND NOT is_stale
+                    RETURNING chunk_id;
                     """,
                     (f"Superseded by commit {ver_str}", domain_id, doc_ids, ver_str),
                 )
+                staled_rows = cur.fetchall() if hasattr(cur, "fetchall") else []
+                staled_cids = [UUID(str(r[0])) for r in staled_rows if r and r[0]]
+            if staled_cids:
+                sync_lexical_stale_for_chunk_ids(conn, domain_id, staled_cids)
             repository.insert_doc_chunks_batch(conn, chunks)
             from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
 

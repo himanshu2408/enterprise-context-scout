@@ -1151,3 +1151,444 @@ def test_purger_worker_and_repos_reject_blank_and_ambiguous_selectors(
                 pg_repo.purge_domain_artifacts(conn, ephemeral_pg_domain, **pg_bad_kwargs)
         rem = pg_repo.list_visible_code_file_records(conn, ephemeral_pg_domain)
         assert [f.file_id for f in rem] == [pg_file_id]
+
+
+@pytest.mark.postgres
+def test_single_file_commit_blob_purge_preserves_derived_repo_wiki(
+    ephemeral_pg_domain: str,
+) -> None:
+    """Single-file, single-commit, or single-blob purge must NOT wipe repo_wiki:*."""
+    from context_scout.db.schema import CodeFileRecord, DocChunkRecord, RepositoryRecord
+    from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
+
+    settings = ScoutSettings()
+    mgr = RLSConnectionManager(settings.db_app_url, use_pool=False)
+    pg_repo = PostgresRLSRepository()
+    principal = PrincipalContext(
+        user_id="wiki_preserve_responder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=["public_eng", "system:connector_ingest"],
+    )
+    repo_name = "acme/wiki-preserve"
+    repo_id = uuid4()
+    c1, c2, c3 = "1" * 40, "2" * 40, "3" * 40
+    b1, b2, b3 = "a" * 40, "b" * 40, "c" * 40
+    wiki_doc_id = f"repo_wiki:{repo_name}:overview"
+    vec = [0.2] * 768
+
+    with mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as conn:
+        pg_repo.insert_repository(
+            conn,
+            RepositoryRecord(
+                repo_id=repo_id,
+                domain_id=ephemeral_pg_domain,
+                repo_name=repo_name,
+                source_type="github",
+                remote_url=f"https://github.local/{repo_name}",
+                default_branch="main",
+                allowed_scopes=["public_eng"],
+                head_commit_sha=c3,
+                tenant_id=principal.tenant_id,
+            ),
+        )
+        for idx, (fpath, csha, bsha) in enumerate(
+            (("src/a.py", c1, b1), ("src/b.py", c2, b2), ("src/c.py", c3, b3)),
+            start=1,
+        ):
+            pg_repo.insert_code_file(
+                conn,
+                CodeFileRecord(
+                    file_id=uuid4(),
+                    domain_id=ephemeral_pg_domain,
+                    repo_name=repo_name,
+                    file_path=fpath,
+                    language="python",
+                    git_commit_sha=csha,
+                    git_blob_sha=bsha,
+                    raw_content=f"def fn_{idx}():\n    return {idx}\n",
+                    line_count=2,
+                    allowed_scopes=["public_eng"],
+                    repo_id=repo_id,
+                    tenant_id=principal.tenant_id,
+                ),
+            )
+        wiki_chunk = DocChunkRecord(
+            chunk_id=uuid4(),
+            domain_id=ephemeral_pg_domain,
+            doc_id=wiki_doc_id,
+            doc_title="Derived Repo Wiki",
+            source_uri=f"repo://{repo_name}/README.md",
+            market_scope=None,
+            published_date=datetime.now(UTC).date(),
+            authority_weight=1.0,
+            section_heading="Overview",
+            contextual_header="Overview",
+            verbatim_content="Architecture wiki overview preserved on granular purges.",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=vec,
+            source_type="repo_wiki",
+            tenant_id=principal.tenant_id,
+        )
+        pg_repo.insert_doc_chunk(conn, wiki_chunk)
+        mirror_chunks_to_whole_docs(conn, [wiki_chunk], tenant_id=principal.tenant_id)
+        pg_repo.upsert_doc_summary(
+            conn,
+            tenant_id=principal.tenant_id,
+            domain_id=ephemeral_pg_domain,
+            doc_id=wiki_doc_id,
+            source_type="repo_wiki",
+            doc_title="Derived Repo Wiki",
+            summary_text="Wiki overview summary.",
+            embedding=vec,
+            acl_allow_principals=["public_eng"],
+        )
+
+        # 1. Single-file purge with include_derived_wiki=True preserves wiki
+        pg_repo.purge_domain_artifacts(
+            conn,
+            ephemeral_pg_domain,
+            repo_name=repo_name,
+            file_path="src/a.py",
+            include_derived_wiki=True,
+        )
+        assert [
+            f.file_path for f in pg_repo.list_visible_code_file_records(conn, ephemeral_pg_domain)
+        ] == ["src/b.py", "src/c.py"]
+        assert conn.execute(
+            "SELECT COUNT(*) FROM doc_chunks WHERE domain_id = %s AND doc_id = %s;",
+            (ephemeral_pg_domain, wiki_doc_id),
+        ).fetchone() == (1,)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM whole_documents WHERE domain_id = %s AND doc_id = %s;",
+            (ephemeral_pg_domain, wiki_doc_id),
+        ).fetchone() == (1,)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM doc_summaries WHERE domain_id = %s AND doc_id = %s;",
+            (ephemeral_pg_domain, wiki_doc_id),
+        ).fetchone() == (1,)
+
+        # 2. Single-commit purge with include_derived_wiki=True preserves wiki
+        pg_repo.purge_domain_artifacts(
+            conn,
+            ephemeral_pg_domain,
+            commit_sha=c2,
+            include_derived_wiki=True,
+        )
+        assert [
+            f.file_path for f in pg_repo.list_visible_code_file_records(conn, ephemeral_pg_domain)
+        ] == ["src/c.py"]
+        assert conn.execute(
+            "SELECT COUNT(*) FROM doc_chunks WHERE domain_id = %s AND doc_id = %s;",
+            (ephemeral_pg_domain, wiki_doc_id),
+        ).fetchone() == (1,)
+
+        # 3. Single-blob purge with include_derived_wiki=True preserves wiki
+        pg_repo.purge_domain_artifacts(
+            conn,
+            ephemeral_pg_domain,
+            blob_sha=b3,
+            include_derived_wiki=True,
+        )
+        assert pg_repo.list_visible_code_file_records(conn, ephemeral_pg_domain) == []
+        assert conn.execute(
+            "SELECT COUNT(*) FROM doc_chunks WHERE domain_id = %s AND doc_id = %s;",
+            (ephemeral_pg_domain, wiki_doc_id),
+        ).fetchone() == (1,)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM whole_documents WHERE domain_id = %s AND doc_id = %s;",
+            (ephemeral_pg_domain, wiki_doc_id),
+        ).fetchone() == (1,)
+
+
+@pytest.mark.postgres
+def test_purger_removes_or_rebuilds_whole_doc_bm25s_and_checks_30_table_residue(
+    ephemeral_pg_domain: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Purger handles whole_doc_bm25s and checks lexical/graph/whole_doc/ast_edges/commits."""
+    from context_scout.db.schema import (
+        ASTEdgeRecord,
+        ASTSymbolRecord,
+        CodeFileRecord,
+        DocChunkRecord,
+        RepoCommitRecord,
+        RepositoryRecord,
+    )
+    from context_scout.whole_doc.channels import BM25sLexicalChannel, clear_bm25s_channel_cache
+    from context_scout.whole_doc.ingest import _build_bm25s_index_atomic
+    from context_scout.whole_doc.sync_bridge import mirror_chunks_to_whole_docs
+
+    domains_dir = tmp_path / "domains"
+    monkeypatch.setenv("SCOUT_DOMAINS_DIR", str(domains_dir))
+    bm25s_dir = domains_dir / ephemeral_pg_domain / "whole_doc_bm25s"
+    _build_bm25s_index_atomic(
+        index_dir=bm25s_dir,
+        doc_ids=["doc-leaked", "doc-keep"],
+        contents=[
+            "Secret token LeakedBm25sSecret99 must be purged completely.",
+            "Public architecture documentation SafeKeepDocToken88 remains searchable.",
+        ],
+    )
+    clear_bm25s_channel_cache()
+
+    settings = ScoutSettings()
+    mgr = RLSConnectionManager(settings.db_app_url, use_pool=False)
+    pg_repo = PostgresRLSRepository()
+    principal = PrincipalContext(
+        user_id="bm25s_purge_responder",
+        role=RoleType.COMPLIANCE_OFFICER,
+        allowed_scopes=["public_eng", "system:connector_ingest"],
+    )
+    vec = [0.2] * 768
+
+    with mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as conn:
+        c_leaked = DocChunkRecord(
+            chunk_id=uuid4(),
+            domain_id=ephemeral_pg_domain,
+            doc_id="doc-leaked",
+            doc_title="Leaked Doc",
+            source_uri="doc://leaked",
+            market_scope=None,
+            published_date=datetime.now(UTC).date(),
+            authority_weight=1.0,
+            section_heading="Secret",
+            contextual_header="Secret",
+            verbatim_content="Secret token LeakedBm25sSecret99 must be purged completely.",
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=vec,
+            source_type="enterprise_doc",
+            tenant_id=principal.tenant_id,
+        )
+        c_keep = DocChunkRecord(
+            chunk_id=uuid4(),
+            domain_id=ephemeral_pg_domain,
+            doc_id="doc-keep",
+            doc_title="Keep Doc",
+            source_uri="doc://keep",
+            market_scope=None,
+            published_date=datetime.now(UTC).date(),
+            authority_weight=1.0,
+            section_heading="Overview",
+            contextual_header="Overview",
+            verbatim_content=(
+                "Public architecture documentation SafeKeepDocToken88 remains searchable."
+            ),
+            metadata_json={},
+            allowed_scopes=["public_eng"],
+            embedding=vec,
+            source_type="enterprise_doc",
+            tenant_id=principal.tenant_id,
+        )
+        pg_repo.insert_doc_chunks_batch(conn, [c_leaked, c_keep])
+        mirror_chunks_to_whole_docs(conn, [c_leaked, c_keep], tenant_id=principal.tenant_id)
+        pg_repo.upsert_doc_summary(
+            conn,
+            tenant_id=principal.tenant_id,
+            domain_id=ephemeral_pg_domain,
+            doc_id="doc-leaked",
+            summary_text="Leaked summary.",
+            embedding=vec,
+            acl_allow_principals=["public_eng"],
+        )
+        pg_repo.upsert_doc_entities(
+            conn,
+            tenant_id=principal.tenant_id,
+            domain_id=ephemeral_pg_domain,
+            entities=[
+                {
+                    "doc_id": "doc-leaked",
+                    "entity_norm": "leaked-entity",
+                    "entity_kind": "service",
+                    "acl_allow_principals": ["public_eng"],
+                }
+            ],
+        )
+        pg_repo.upsert_doc_edges(
+            conn,
+            tenant_id=principal.tenant_id,
+            domain_id=ephemeral_pg_domain,
+            edges=[
+                {
+                    "src_doc_id": "doc-leaked",
+                    "dst_doc_id": "doc-keep",
+                    "edge_kind": "REFERENCES",
+                    "acl_allow_principals": ["public_eng"],
+                }
+            ],
+        )
+
+        # Verify _count_pg_residue counts all doc-linked PG17 tables
+        purger = ArtifactPurgeCoordinator(repository=pg_repo, connection_manager=mgr)
+        doc_res = purger._count_pg_residue(
+            conn,
+            domain_id=ephemeral_pg_domain,
+            repo_name=None,
+            file_path=None,
+            commit_sha=None,
+            blob_sha=None,
+            doc_id="doc-leaked",
+            confluence_page_id=None,
+            jira_issue_key=None,
+        )
+        assert doc_res == 6
+
+    # Purge doc-leaked and verify whole_doc_bm25s no longer contains doc-leaked
+    report = purger.purge(principal, ephemeral_pg_domain, doc_id="doc-leaked")
+    assert report.sla_met is True
+    assert report.residue_found == 0
+    assert report.residue_details["pg17"] == 0
+
+    if bm25s_dir.exists() and (bm25s_dir / "doc_ids.json").is_file():
+        remaining_ids = json.loads((bm25s_dir / "doc_ids.json").read_text(encoding="utf-8"))
+        assert "doc-leaked" not in remaining_ids
+        assert "doc-keep" in remaining_ids
+        chan = BM25sLexicalChannel(index_dir=bm25s_dir, require_acl_filter=True)
+        assert "doc-leaked" not in chan.search(
+            "LeakedBm25sSecret99",
+            tenant_id=str(principal.tenant_id),
+            principal_scopes=["public_eng"],
+            top_k=5,
+            allowed_doc_ids={"doc-keep", "doc-leaked"},
+        )
+        assert "doc-keep" in chan.search(
+            "SafeKeepDocToken88",
+            tenant_id=str(principal.tenant_id),
+            principal_scopes=["public_eng"],
+            top_k=5,
+            allowed_doc_ids={"doc-keep"},
+        )
+
+    # Purge remaining doc-keep -> whole_doc_bm25s removed or emptied cleanly
+    report_keep = purger.purge(principal, ephemeral_pg_domain, doc_id="doc-keep")
+    assert report_keep.residue_found == 0
+    if bm25s_dir.exists() and (bm25s_dir / "doc_ids.json").is_file():
+        assert json.loads((bm25s_dir / "doc_ids.json").read_text(encoding="utf-8")) == []
+
+    # Verify _count_pg_residue also includes ast_edges and repo_commits
+    repo_id = uuid4()
+    file_id = uuid4()
+    sym1_id = uuid4()
+    sym2_id = uuid4()
+    commit_sha = "f" * 40
+    with mgr.scoped_transaction(principal, enable_hnsw_iterative_scan=False) as conn:
+        pg_repo.insert_repository(
+            conn,
+            RepositoryRecord(
+                repo_id=repo_id,
+                domain_id=ephemeral_pg_domain,
+                repo_name="acme/res-check",
+                source_type="github",
+                remote_url="https://github.local/acme/res-check",
+                default_branch="main",
+                allowed_scopes=["public_eng"],
+                head_commit_sha=commit_sha,
+                tenant_id=principal.tenant_id,
+            ),
+        )
+        pg_repo.insert_repo_commit(
+            conn,
+            RepoCommitRecord(
+                commit_id=uuid4(),
+                repo_id=repo_id,
+                commit_sha=commit_sha,
+                parent_shas=[],
+                author_name="dev",
+                author_email="dev@acme.local",
+                commit_message="seed",
+                committed_at=datetime.now(UTC),
+                tenant_id=principal.tenant_id,
+            ),
+        )
+        pg_repo.insert_code_file(
+            conn,
+            CodeFileRecord(
+                file_id=file_id,
+                domain_id=ephemeral_pg_domain,
+                repo_name="acme/res-check",
+                file_path="src/r.py",
+                language="python",
+                git_commit_sha=commit_sha,
+                git_blob_sha="e" * 40,
+                raw_content="def a(): return b()\ndef b(): return 1\n",
+                line_count=2,
+                allowed_scopes=["public_eng"],
+                repo_id=repo_id,
+                tenant_id=principal.tenant_id,
+            ),
+        )
+        pg_repo.insert_ast_symbol(
+            conn,
+            ASTSymbolRecord(
+                symbol_id=sym1_id,
+                file_id=file_id,
+                domain_id=ephemeral_pg_domain,
+                qualified_name="acme/res-check::src.r::a",
+                symbol_kind="function",
+                start_line=1,
+                end_line=1,
+                signature_skeleton="def a()",
+                contextual_summary="a",
+                allowed_scopes=["public_eng"],
+                embedding=vec,
+                repo_id=repo_id,
+                tenant_id=principal.tenant_id,
+            ),
+        )
+        pg_repo.insert_ast_symbol(
+            conn,
+            ASTSymbolRecord(
+                symbol_id=sym2_id,
+                file_id=file_id,
+                domain_id=ephemeral_pg_domain,
+                qualified_name="acme/res-check::src.r::b",
+                symbol_kind="function",
+                start_line=2,
+                end_line=2,
+                signature_skeleton="def b()",
+                contextual_summary="b",
+                allowed_scopes=["public_eng"],
+                embedding=vec,
+                repo_id=repo_id,
+                tenant_id=principal.tenant_id,
+            ),
+        )
+        pg_repo.insert_ast_edge(
+            conn,
+            ASTEdgeRecord(
+                edge_id=uuid4(),
+                domain_id=ephemeral_pg_domain,
+                source_symbol_id=sym1_id,
+                target_qualified_name="acme/res-check::src.r::b",
+                target_symbol_id=sym2_id,
+                edge_kind="CALLS",
+                allowed_scopes=["public_eng"],
+                tenant_id=principal.tenant_id,
+            ),
+        )
+        file_res = purger._count_pg_residue(
+            conn,
+            domain_id=ephemeral_pg_domain,
+            repo_name="acme/res-check",
+            file_path="src/r.py",
+            commit_sha=None,
+            blob_sha=None,
+            doc_id=None,
+            confluence_page_id=None,
+            jira_issue_key=None,
+        )
+        assert file_res == 4  # code_files + 2 ast_symbols + 1 ast_edges
+        commit_res = purger._count_pg_residue(
+            conn,
+            domain_id=ephemeral_pg_domain,
+            repo_name=None,
+            file_path=None,
+            commit_sha=commit_sha,
+            blob_sha=None,
+            doc_id=None,
+            confluence_page_id=None,
+            jira_issue_key=None,
+        )
+        assert commit_res == 2  # code_files + repo_commits

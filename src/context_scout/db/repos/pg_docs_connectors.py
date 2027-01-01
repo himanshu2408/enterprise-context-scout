@@ -182,6 +182,28 @@ class _PgDocsAndConnectorsMixin(_PgDocChunksSearchMixin):
                 (reason, domain_id, doc_ids),
             )
             chunks_flagged = max(cur.rowcount or 0, 0)
+            cur.execute(
+                """
+                DELETE FROM doc_summaries
+                WHERE domain_id = %s AND doc_id = ANY(%s::text[]);
+                """,
+                (domain_id, doc_ids),
+            )
+            cur.execute(
+                """
+                DELETE FROM doc_entities
+                WHERE domain_id = %s AND doc_id = ANY(%s::text[]);
+                """,
+                (domain_id, doc_ids),
+            )
+            cur.execute(
+                """
+                DELETE FROM doc_edges
+                WHERE domain_id = %s
+                  AND (src_doc_id = ANY(%s::text[]) OR dst_doc_id = ANY(%s::text[]));
+                """,
+                (domain_id, doc_ids, doc_ids),
+            )
         sync_lexical_stale_for_doc_ids(conn, domain_id, doc_ids)
         from context_scout.whole_doc.sync_bridge import delete_whole_doc_records
 
@@ -197,6 +219,7 @@ class _PgDocsAndConnectorsMixin(_PgDocChunksSearchMixin):
     ) -> int:
         """Synchronizes changed allowed_scopes across confluence_pages and active doc_chunks."""
         doc_id = f"confluence:{confluence_page_id}"
+        clean_scopes = list(dict.fromkeys(str(s).strip() for s in allowed_scopes if str(s).strip()))
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -204,7 +227,7 @@ class _PgDocsAndConnectorsMixin(_PgDocChunksSearchMixin):
                 SET allowed_scopes = %s
                 WHERE domain_id = %s AND confluence_page_id = %s;
                 """,
-                (allowed_scopes, domain_id, confluence_page_id),
+                (clean_scopes, domain_id, confluence_page_id),
             )
             cur.execute(
                 """
@@ -212,13 +235,135 @@ class _PgDocsAndConnectorsMixin(_PgDocChunksSearchMixin):
                 SET allowed_scopes = %s
                 WHERE domain_id = %s AND doc_id = %s AND NOT is_stale;
                 """,
-                (allowed_scopes, domain_id, doc_id),
+                (clean_scopes, domain_id, doc_id),
             )
             updated_cnt = max(cur.rowcount or 0, 0)
-        sync_lexical_scopes_for_doc_id(conn, domain_id, doc_id, allowed_scopes)
+            if not clean_scopes:
+                cur.execute(
+                    "DELETE FROM doc_summaries WHERE domain_id = %s AND doc_id = %s;",
+                    (domain_id, doc_id),
+                )
+                cur.execute(
+                    "DELETE FROM doc_entities WHERE domain_id = %s AND doc_id = %s;",
+                    (domain_id, doc_id),
+                )
+                cur.execute(
+                    """
+                    DELETE FROM doc_edges
+                    WHERE domain_id = %s AND (src_doc_id = %s OR dst_doc_id = %s);
+                    """,
+                    (domain_id, doc_id, doc_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE doc_summaries
+                    SET acl_allow_principals = %s
+                    WHERE domain_id = %s AND doc_id = %s;
+                    """,
+                    (clean_scopes, domain_id, doc_id),
+                )
+                cur.execute(
+                    """
+                    UPDATE doc_entities
+                    SET acl_allow_principals = %s
+                    WHERE domain_id = %s AND doc_id = %s;
+                    """,
+                    (clean_scopes, domain_id, doc_id),
+                )
+                edge_rows = cur.execute(
+                    """
+                    SELECT src_doc_id, dst_doc_id, edge_kind
+                    FROM doc_edges
+                    WHERE domain_id = %s AND (src_doc_id = %s OR dst_doc_id = %s);
+                    """,
+                    (domain_id, doc_id, doc_id),
+                ).fetchall()
+                if edge_rows:
+                    other_ids = list(
+                        dict.fromkeys(
+                            (str(r[1]) if str(r[0]) == doc_id else str(r[0]))
+                            for r in edge_rows
+                            if (str(r[1]) if str(r[0]) == doc_id else str(r[0])) != doc_id
+                        )
+                    )
+                    scopes_by_doc: dict[str, set[str]] = {}
+                    if other_ids:
+                        for row_doc_id, row_scopes in cur.execute(
+                            """
+                            SELECT doc_id, allowed_scopes
+                            FROM doc_chunks
+                            WHERE domain_id = %s AND doc_id = ANY(%s::text[]) AND NOT is_stale;
+                            """,
+                            (domain_id, other_ids),
+                        ).fetchall():
+                            if isinstance(row_scopes, (list, tuple)):
+                                scopes_by_doc.setdefault(str(row_doc_id), set()).update(
+                                    str(s).strip() for s in row_scopes if str(s).strip()
+                                )
+                        missing_ids = [oid for oid in other_ids if oid not in scopes_by_doc]
+                        if missing_ids:
+                            for row_doc_id, row_scopes in cur.execute(
+                                """
+                                SELECT doc_id, allowed_scopes
+                                FROM whole_documents
+                                WHERE domain_id = %s AND doc_id = ANY(%s::text[]);
+                                """,
+                                (domain_id, missing_ids),
+                            ).fetchall():
+                                if isinstance(row_scopes, (list, tuple)):
+                                    scopes_by_doc.setdefault(str(row_doc_id), set()).update(
+                                        str(s).strip() for s in row_scopes if str(s).strip()
+                                    )
+                        missing_ids = [oid for oid in other_ids if oid not in scopes_by_doc]
+                        if missing_ids:
+                            for row_doc_id, row_scopes in cur.execute(
+                                """
+                                SELECT doc_id, acl_allow_principals
+                                FROM doc_summaries
+                                WHERE domain_id = %s AND doc_id = ANY(%s::text[]);
+                                """,
+                                (domain_id, missing_ids),
+                            ).fetchall():
+                                if isinstance(row_scopes, (list, tuple)):
+                                    scopes_by_doc.setdefault(str(row_doc_id), set()).update(
+                                        str(s).strip() for s in row_scopes if str(s).strip()
+                                    )
+                    clean_set = set(clean_scopes)
+                    for src_id, dst_id, edge_kind in edge_rows:
+                        src_s, dst_s, kind_s = str(src_id), str(dst_id), str(edge_kind)
+                        other_id = dst_s if src_s == doc_id else src_s
+                        other_set = (
+                            clean_set if other_id == doc_id else scopes_by_doc.get(other_id, set())
+                        )
+                        intersected = sorted(clean_set & other_set)
+                        if intersected:
+                            cur.execute(
+                                """
+                                UPDATE doc_edges
+                                SET acl_allow_principals = %s
+                                WHERE domain_id = %s
+                                  AND src_doc_id = %s
+                                  AND dst_doc_id = %s
+                                  AND edge_kind = %s;
+                                """,
+                                (intersected, domain_id, src_s, dst_s, kind_s),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                DELETE FROM doc_edges
+                                WHERE domain_id = %s
+                                  AND src_doc_id = %s
+                                  AND dst_doc_id = %s
+                                  AND edge_kind = %s;
+                                """,
+                                (domain_id, src_s, dst_s, kind_s),
+                            )
+        sync_lexical_scopes_for_doc_id(conn, domain_id, doc_id, clean_scopes)
         from context_scout.whole_doc.sync_bridge import sync_whole_doc_allowed_scopes
 
-        sync_whole_doc_allowed_scopes(conn, domain_id, doc_id, allowed_scopes)
+        sync_whole_doc_allowed_scopes(conn, domain_id, doc_id, clean_scopes)
         return updated_cnt
 
     def insert_jira_issue(

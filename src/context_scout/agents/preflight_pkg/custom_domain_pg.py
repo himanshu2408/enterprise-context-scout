@@ -28,6 +28,10 @@ from context_scout.agents.preflight_pkg.constants_and_state import (
     register_custom_corpus_index,
 )
 from context_scout.config import ScoutSettings
+from context_scout.db.repos.pg_lexical_bm25 import (
+    purge_lexical_for_doc_ids,
+    purge_lexical_for_domain,
+)
 from context_scout.db.repositories import (
     ASTEdgeRecord,
     ASTSymbolRecord,
@@ -270,6 +274,7 @@ def persist_custom_domain_to_pg(
             conn.execute("DELETE FROM ast_edges WHERE domain_id = %s", (domain_id,))
             conn.execute("DELETE FROM ast_symbols WHERE domain_id = %s", (domain_id,))
             conn.execute("DELETE FROM code_files WHERE domain_id = %s", (domain_id,))
+            purge_lexical_for_domain(conn, domain_id)
             conn.execute("DELETE FROM doc_chunks WHERE domain_id = %s", (domain_id,))
             from context_scout.whole_doc.sync_bridge import delete_domain_whole_doc_records
 
@@ -282,6 +287,7 @@ def persist_custom_domain_to_pg(
                 (domain_id, deleted_file_ids),
             )
         if deleted_doc_ids:
+            purge_lexical_for_doc_ids(conn, domain_id, chunk_ids=deleted_doc_ids)
             removed_rows = conn.execute(
                 "DELETE FROM doc_chunks WHERE domain_id = %s AND chunk_id = ANY(%s) "
                 "RETURNING doc_id;",
