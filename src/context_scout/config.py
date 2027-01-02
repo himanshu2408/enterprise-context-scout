@@ -671,7 +671,16 @@ class ScoutSettings(BaseSettings):
 
     min_retrieval_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
     embedding_dimensions: int = Field(default=768, ge=128, le=4096)
-    local_max_kv_tokens: int = Field(default=32_768, ge=4_096, le=131_072)
+    local_max_kv_tokens: int = Field(
+        default=32_768,
+        ge=4_096,
+        le=131_072,
+        validation_alias=AliasChoices(
+            "local_max_kv_tokens",
+            "SCOUT_LOCAL_MAX_KV_TOKENS",
+            "SCOUT_LOCAL_MAX_KV_SIZE",
+        ),
+    )
     local_mlx_endpoint: str = Field(default="http://127.0.0.1:8000/v1")
     use_live_mlx: bool = Field(
         default=False,
@@ -1077,7 +1086,7 @@ def detect_hardware_profile(
                 quantization = "4-bit (PyTorch)"
 
     # 4. Compute safe KV token budget scaled to available memory unless explicitly overridden
-    if "SCOUT_LOCAL_MAX_KV_TOKENS" in os.environ:
+    if "SCOUT_LOCAL_MAX_KV_SIZE" in os.environ or "SCOUT_LOCAL_MAX_KV_TOKENS" in os.environ:
         safe_kv = cfg.local_max_kv_tokens
     elif mem_gb < 24.0:
         safe_kv = 8_192

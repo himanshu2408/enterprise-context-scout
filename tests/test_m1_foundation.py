@@ -378,3 +378,30 @@ def test_rls_connection_manager_fast_connect_timeout_env(
     ):
         pass
     assert (time.monotonic() - t0) < 4.0
+
+
+def test_local_max_kv_size_alias_precedence_and_hardware_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ECS-320: SCOUT_LOCAL_MAX_KV_SIZE fallback, TOKENS precedence, and hw profile."""
+    from context_scout.config import detect_hardware_profile
+
+    monkeypatch.delenv("SCOUT_LOCAL_MAX_KV_TOKENS", raising=False)
+    monkeypatch.delenv("SCOUT_LOCAL_MAX_KV_SIZE", raising=False)
+    monkeypatch.setenv("SCOUT_HARDWARE_MEMORY_GB", "16")
+
+    # 1. SCOUT_LOCAL_MAX_KV_SIZE populates ScoutSettings.local_max_kv_tokens
+    monkeypatch.setenv("SCOUT_LOCAL_MAX_KV_SIZE", "24576")
+    settings_size = ScoutSettings()
+    assert settings_size.local_max_kv_tokens == 24_576
+
+    # 2. detect_hardware_profile honors SCOUT_LOCAL_MAX_KV_SIZE (bypassing <24GB 8192 cap)
+    hw_size = detect_hardware_profile(settings_size)
+    assert hw_size["max_kv_tokens"] == 24_576
+
+    # 3. SCOUT_LOCAL_MAX_KV_TOKENS takes precedence over SCOUT_LOCAL_MAX_KV_SIZE
+    monkeypatch.setenv("SCOUT_LOCAL_MAX_KV_TOKENS", "16384")
+    settings_both = ScoutSettings()
+    assert settings_both.local_max_kv_tokens == 16_384
+    hw_both = detect_hardware_profile(settings_both)
+    assert hw_both["max_kv_tokens"] == 16_384

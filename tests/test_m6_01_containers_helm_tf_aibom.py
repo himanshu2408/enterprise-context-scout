@@ -338,6 +338,11 @@ def test_helm_chart_values_templates_and_security_invariants() -> None:
     pdb_text = (templates_dir / "pdb.yaml").read_text(encoding="utf-8")
     assert "kind: PodDisruptionBudget" in pdb_text
 
+    # ECS-320 (Trivy KSV-0109): ConfigMap must expose SCOUT_LOCAL_MAX_KV_SIZE and omit *TOKEN* key.
+    configmap_text = (templates_dir / "configmap.yaml").read_text(encoding="utf-8")
+    assert "SCOUT_LOCAL_MAX_KV_SIZE:" in configmap_text
+    assert "SCOUT_LOCAL_MAX_KV_TOKENS" not in configmap_text
+
     # All workload templates must enforce restricted PodSecurity + Cloud SQL proxy on api/worker.
     assert base_values["podSecurityContext"]["runAsUser"] == 65532
     assert base_values["podSecurityContext"]["runAsNonRoot"] is True
@@ -391,6 +396,15 @@ def test_helm_chart_values_templates_and_security_invariants() -> None:
             assert tpl_proc.returncode == 0, (
                 f"helm template failed ({values_file}): {tpl_proc.stderr}"
             )
+            rendered_docs = [
+                doc for doc in yaml.safe_load_all(tpl_proc.stdout) if isinstance(doc, dict)
+            ]
+            configmaps = [doc for doc in rendered_docs if doc.get("kind") == "ConfigMap"]
+            assert configmaps, f"Expected rendered ConfigMap in helm template ({values_file})"
+            for cm in configmaps:
+                cm_data = cm.get("data") or {}
+                assert "SCOUT_LOCAL_MAX_KV_SIZE" in cm_data
+                assert "SCOUT_LOCAL_MAX_KV_TOKENS" not in cm_data
 
 
 # ---------------------------------------------------------------------------
@@ -445,6 +459,19 @@ def test_terraform_modules_ast_valid_and_no_static_sa_keys(tmp_path: Path) -> No
     assert 'variable "iap_oauth2_client_id"' in gcp_vars
     assert 'variable "iap_oauth2_client_secret"' in gcp_vars
     assert "sensitive   = true" in gcp_vars or "sensitive = true" in gcp_vars
+
+    # ECS-321 (Trivy AZU-0042): AKS cluster must set role_based_access_control_enabled = true.
+    azure_main = (tf_root / "azure-aks" / "main.tf").read_text(encoding="utf-8")
+    aks_match = re.search(
+        r'resource\s+"azurerm_kubernetes_cluster"\s+"primary"\s*\{.*?(?=\nresource\s+|\Z)',
+        azure_main,
+        re.DOTALL,
+    )
+    assert aks_match is not None, "azure-aks/main.tf missing azurerm_kubernetes_cluster.primary"
+    assert re.search(
+        r"(?m)^\s*role_based_access_control_enabled\s*=\s*true\b",
+        aks_match.group(0),
+    ), "azurerm_kubernetes_cluster.primary must set role_based_access_control_enabled = true"
 
     tf_bin = shutil.which("terraform")
     if os.environ.get("CI", "").lower() == "true":

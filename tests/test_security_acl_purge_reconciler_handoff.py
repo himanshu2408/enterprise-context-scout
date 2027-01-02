@@ -811,6 +811,13 @@ def test_admin_purge_route_and_cli_ops_purge_wire_object_store_and_redis_cache(
     tenant_id = uuid4()
     dom_id = make_ephemeral_pg_domain_id("w2b_admin_cli_purge")
 
+    # Warm cached repository singleton BEFORE setting SCOUT_GCS_BUCKET to guard against stale
+    # repo.settings masking runtime object-store or Redis configuration in shared processes.
+    from context_scout.api.dependencies import get_repository, reset_shared_repository
+
+    reset_shared_repository()
+    _ = get_repository()
+
     resp2_srv = _LoopbackRESP2SetServer()
     gcs_srv = _LoopbackGCSServer()
     bucket_name = "scout-w2b-purge-bucket"
@@ -946,6 +953,7 @@ def test_admin_purge_route_and_cli_ops_purge_wire_object_store_and_redis_cache(
         assert not gcs_store.exists(obj_key_2, expected_tenant_id=tenant_id)
         assert resp2_srv._kv.get(victim_redis_key) is None
     finally:
+        reset_shared_repository()
         gcs_srv.close()
         resp2_srv.close_server()
         with psycopg.connect(settings.db_admin_url) as admin_conn:

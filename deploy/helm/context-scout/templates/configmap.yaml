@@ -15,7 +15,7 @@ data:
   SCOUT_RERANKER_MODEL_ID: {{ .Values.config.rerankerModelId | quote }}
   SCOUT_SHIELD_MODEL_ID: {{ .Values.config.shieldModelId | quote }}
   SCOUT_EMBEDDING_DIMENSIONS: {{ .Values.config.embeddingDimensions | quote }}
-  SCOUT_LOCAL_MAX_KV_TOKENS: {{ .Values.config.localMaxKvTokens | quote }}
+  SCOUT_LOCAL_MAX_KV_SIZE: {{ .Values.config.localMaxKvTokens | quote }}
   SCOUT_LORA_SLOTS_CAPACITY: {{ .Values.config.loraSlotsCapacity | quote }}
   {{- if not .Values.secrets.redisUrlKey }}
   SCOUT_REDIS_URL: {{ default (printf "redis://%s-redis:6379/0" (include "context-scout.fullname" .)) .Values.config.redisUrl | quote }}
