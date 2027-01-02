@@ -75,13 +75,14 @@ resource "azurerm_key_vault_key" "cmek" {
 # -----------------------------------------------------------------------------
 
 resource "azurerm_kubernetes_cluster" "primary" {
-  name                      = var.cluster_name
-  location                  = azurerm_resource_group.scout.location
-  resource_group_name       = azurerm_resource_group.scout.name
-  dns_prefix                = var.cluster_name
-  private_cluster_enabled   = true
-  oidc_issuer_enabled       = true
-  workload_identity_enabled = true
+  name                              = var.cluster_name
+  location                          = azurerm_resource_group.scout.location
+  resource_group_name               = azurerm_resource_group.scout.name
+  dns_prefix                        = var.cluster_name
+  private_cluster_enabled           = true
+  role_based_access_control_enabled = true
+  oidc_issuer_enabled               = true
+  workload_identity_enabled         = true
 
   default_node_pool {
     name           = "cpupool"

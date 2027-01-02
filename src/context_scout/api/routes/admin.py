@@ -146,7 +146,8 @@ def get_admin_purge_coordinator(
     repo: Annotated[Any, Depends(get_repository)],
 ) -> ArtifactPurgeCoordinator:
     """Builds an RLS-scoped ArtifactPurgeCoordinator (never uses db_admin_url)."""
-    settings = getattr(repo, "settings", None) or ScoutSettings()
+    # Always read fresh settings so cached repo singletons never mask updated store/cache env.
+    settings = ScoutSettings()
     object_store = get_artifact_object_store(settings)
     permission_cache = _get_admin_permission_cache(settings)
     if isinstance(repo, InMemoryRLSRepository):
